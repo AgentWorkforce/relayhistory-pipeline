@@ -5,6 +5,7 @@ import {
   SESSION_ANALYSIS_JOB_RESOURCES,
   SESSION_BUFFERED_ERASURE_DELETE_RESOURCES,
   SESSION_BUFFERED_SEARCH_FEED_RESOURCES,
+  SESSION_OVERLAP_ALERTS_RESOURCES,
   SESSION_PIPELINE_SCHEDULE_GROUPS,
   SESSION_SEARCH_JOBS_RESOURCES,
   SESSION_SEMANTIC_COPY_RESOURCES,
@@ -32,6 +33,7 @@ describe("session pipeline: optional schedule groups are declared one at a time 
       bufferedSearchFeed: SESSION_BUFFERED_SEARCH_FEED_RESOURCES,
       bufferedErasureDelete: SESSION_BUFFERED_ERASURE_DELETE_RESOURCES,
       searchJobs: SESSION_SEARCH_JOBS_RESOURCES,
+      overlapAlerts: SESSION_OVERLAP_ALERTS_RESOURCES,
     };
     for (const g of SESSION_PIPELINE_SCHEDULE_GROUPS) expect(declaredScheduleResources({ schedules: { [g]: true } })).toEqual([...expected[g]]);
     const all = Object.fromEntries(SESSION_PIPELINE_SCHEDULE_GROUPS.map((g) => [g, true as const]));
