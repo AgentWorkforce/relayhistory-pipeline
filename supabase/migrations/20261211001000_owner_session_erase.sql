@@ -27,9 +27,10 @@
 -- resolved). Only `owner` erases. Every other verdict returns {"authorized":false,"reason":...} and writes NOTHING:
 -- no receipt, event, fence, scope, run or binding row. The route answers all four with one uniform 403.
 --
--- Atomic: the entry takes the global erase gate (advisory lock 961996,50000) exclusively BEFORE the proof and holds
--- it to the end of the transaction, across the operator begin it then calls. Every writer of a proof source takes
--- that gate shared first, so none can land between the proof and the fence:
+-- Atomic: before it authorizes, the entry takes the global erase gate (advisory lock 961996,50000) exclusively and
+-- holds it to the end of the transaction, across the authoritative proof and the operator begin it then calls. (A
+-- request that an unlocked first read already refuses never takes the gate: see ingest_owner_erase_begin_any.)
+-- Every writer of a proof source takes that gate shared first, so none can land between the proof and the fence:
 --   claims, commits, ACKs   through sessions.ingest_lock_fences, whose INSERT fires 050010's statement trigger
 --                           ingest_erase_fence_owner_lock on sessions.ingest_fence_owners;
 --   pointer, directory      050010's statement triggers on sessions.session_index and sessions.session_directory;
@@ -119,14 +120,55 @@ BEGIN
  RETURN 'foreign';
 END $proof$;
 
+-- The authorization decision for one exact target and caller. A plain read, used twice by the entry below: once
+-- WITHOUT the erase gate, only to refuse early, and once under it, as the authority. Returns `bound` (a binding for
+-- this caller: a retry), `owner` (the live proof), or a refusal: `absent`, `foreign`, `mixed`, `unknown`.
+--   * a binding for another caller is `foreign`, whatever request id is presented;
+--   * no binding, and a receipt, fence or scope already there (an operator erase, or one through an alias): the
+--     ownership rows the proof needs are gone, so it is `unknown`, never assumed;
+--   * an alias closure the operator erase would refuse (RH010 oversized, RH013 ambiguous) is `unknown`: nothing more
+--     than the uniform refusal is said before ownership is known.
+CREATE FUNCTION sessions.ingest_owner_erase_decide(p_org text,p_ws text,p_source text,p_session text,p_owner text) RETURNS text
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,pg_temp AS $decide$
+DECLARE v_bound text;v_ids text[];v_verdict text;
+BEGIN
+ SELECT b.owner_user_id INTO v_bound FROM sessions.session_erasure_owner_bindings AS b
+  WHERE b.org_id=p_org AND b.workspace_id=p_ws AND b.source=p_source AND b.session_id=p_session;
+ IF FOUND THEN RETURN CASE WHEN v_bound IS NOT DISTINCT FROM p_owner THEN 'bound' ELSE 'foreign' END;END IF;
+ BEGIN
+  v_ids:=sessions.ingest_operator_erase_ids(p_org,p_ws,p_source,p_session);
+ EXCEPTION WHEN SQLSTATE 'RH010' OR SQLSTATE 'RH013' THEN RETURN 'unknown';
+ END;
+ IF EXISTS(SELECT 1 FROM sessions.session_erasure_receipts AS r
+    WHERE r.org_id=p_org AND r.workspace_id=p_ws AND r.source=p_source AND r.session_id=ANY(v_ids))
+  OR EXISTS(SELECT 1 FROM sessions.session_erasure_fences AS f
+    WHERE f.org_id=p_org AND f.workspace_id=p_ws AND f.source=p_source AND f.session_id=ANY(v_ids))
+  OR EXISTS(SELECT 1 FROM sessions.session_erasure_scopes AS sc
+    WHERE sc.org_id=p_org AND sc.workspace_id=p_ws AND sc.source=p_source AND sc.target_session_id=ANY(v_ids)) THEN
+  RETURN 'unknown';
+ END IF;
+ v_verdict:=sessions.ingest_owner_erase_proof(p_org,p_ws,p_source,v_ids,p_owner);
+ RETURN CASE WHEN v_verdict IN('owner','absent','foreign','mixed','unknown') THEN v_verdict ELSE 'unknown' END;
+END $decide$;
+
 -- One body for both storage variants: p_namespace NULL is the S3/R2 runtime (050020), else the Azure namespace
 -- (174327). Not granted: the two entries below are the only callers.
+--
+-- Who takes the erase gate. The gate is global: every claim, commit, ACK, pointer or directory write and write
+-- obligation of every org shares it, and an exclusive waiter queues ahead of new shared holders. This entry is
+-- reachable by any member through Control, so a request that will be REFUSED must never take it:
+--   1. the decision is first read WITHOUT the gate. A refusal returns at once (failing closed on a possibly stale
+--      read is safe). No lock, no write;
+--   2. a bound owner's retry of an erase that is not `failed` returns its receipt, also without the gate (the same
+--      read the owner GET makes; the Azure runtime's retry-destination checks are repeated here);
+--   3. only a request whose unlocked decision is `owner`, or a bound owner retrying a `failed` erase, takes the gate
+--      exclusively. The decision is then made AGAIN under it, and that one is the authority: a stale `owner` is
+--      refused there, still before any write.
 CREATE FUNCTION sessions.ingest_owner_erase_begin_any(p_org text,p_ws text,p_source text,p_session text,p_owner text,
   p_request text,p_bucket text,p_key_root text,p_store_ref text,p_namespace text) RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SET search_path=pg_catalog,pg_temp AS $owner_begin$
 DECLARE v_org text;v_ws text;v_source text;v_session text;v_owner text;v_request text;
- v_ids text[];v_verdict text;v_bound text;v_receipt jsonb;
- c_refused CONSTANT text[]:=ARRAY['absent','foreign','mixed','unknown'];
+ v_decision text;v_receipt jsonb;
 BEGIN
  IF current_setting('transaction_isolation')<>'read committed' THEN
   RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='owner erase: read-committed transaction required';END IF;
@@ -137,42 +179,36 @@ BEGIN
  v_owner:=sessions.ingest_identifier(to_jsonb(p_owner),false);
  v_request:=sessions.ingest_identifier(to_jsonb(p_request),false);
 
- -- The gate first, exclusively, and held to the end of the transaction: the proof and the operator begin below
- -- see one state, and no claim, commit, index write or write obligation (all shared holders) lands between them.
- PERFORM pg_advisory_xact_lock(961996,50000);
+ -- 1. Unlocked. Authorization before any receipt is read or resumed; a refusal ends here.
+ v_decision:=sessions.ingest_owner_erase_decide(v_org,v_ws,v_source,v_session,v_owner);
+ IF v_decision NOT IN('bound','owner') THEN RETURN jsonb_build_object('authorized',false,'reason',v_decision);END IF;
 
- -- Authorization before any receipt is read or resumed.
- SELECT b.owner_user_id INTO v_bound FROM sessions.session_erasure_owner_bindings AS b
-  WHERE b.org_id=v_org AND b.workspace_id=v_ws AND b.source=v_source AND b.session_id=v_session;
- IF FOUND THEN
-  -- A retry by the bound owner; anyone else is foreign, whatever request id they present.
-  IF v_bound IS DISTINCT FROM v_owner THEN RETURN jsonb_build_object('authorized',false,'reason','foreign');END IF;
- ELSE
-  -- No binding. A receipt or fence already there (an operator erase, or one through an alias) removed the
-  -- ownership rows the proof needs: ownership can no longer be shown, so it is not assumed.
-  BEGIN
-   v_ids:=sessions.ingest_operator_erase_ids(v_org,v_ws,v_source,v_session);
-  EXCEPTION WHEN SQLSTATE 'RH010' OR SQLSTATE 'RH013' THEN
-   -- An oversized or ambiguous alias closure is refused before ownership is known: say nothing more than 403.
-   RETURN jsonb_build_object('authorized',false,'reason','unknown');
-  END;
-  IF EXISTS(SELECT 1 FROM sessions.session_erasure_receipts AS r
-     WHERE r.org_id=v_org AND r.workspace_id=v_ws AND r.source=v_source AND r.session_id=ANY(v_ids))
-   OR EXISTS(SELECT 1 FROM sessions.session_erasure_fences AS f
-     WHERE f.org_id=v_org AND f.workspace_id=v_ws AND f.source=v_source AND f.session_id=ANY(v_ids))
-   OR EXISTS(SELECT 1 FROM sessions.session_erasure_scopes AS sc
-     WHERE sc.org_id=v_org AND sc.workspace_id=v_ws AND sc.source=v_source AND sc.target_session_id=ANY(v_ids)) THEN
-   RETURN jsonb_build_object('authorized',false,'reason','unknown');
-  END IF;
-  -- No user fence row is locked here: sessions.ingest_lock_fences would INSERT the caller's row, a write on a
-  -- path that may refuse. It is not needed: every claim, commit and ACK reaches its user lock through that same
-  -- INSERT, whose statement trigger (050010 ingest_erase_fence_owner_lock) takes the gate shared first, so none of
-  -- them runs while this transaction holds it exclusively.
-  v_verdict:=sessions.ingest_owner_erase_proof(v_org,v_ws,v_source,v_ids,v_owner);
-  IF v_verdict=ANY(c_refused) OR v_verdict IS DISTINCT FROM 'owner' THEN
-   RETURN jsonb_build_object('authorized',false,'reason',CASE WHEN v_verdict=ANY(c_refused) THEN v_verdict ELSE 'unknown' END);
+ -- 2. A bound owner's retry of an erase in progress or completed: the receipt, with no gate and no write.
+ IF v_decision='bound' THEN
+  v_receipt:=sessions.ingest_operator_erase_render(v_org,v_ws,v_source,v_session);
+  IF v_receipt IS NOT NULL AND v_receipt->>'status'<>'failed' THEN
+   -- The Azure begin's own answer to a retry (174327), unchanged: the run and its scope must be this destination's.
+   IF p_namespace IS NOT NULL AND (
+     NOT EXISTS(SELECT 1 FROM sessions.session_erasure_runs AS q WHERE q.org_id=v_org AND q.workspace_id=v_ws AND q.source=v_source AND q.session_id=v_session
+       AND q.storage_namespace_sha256=p_namespace AND q.bucket=p_bucket AND q.key_root=p_key_root AND q.store_ref=p_store_ref)
+     OR NOT EXISTS(SELECT 1 FROM sessions.session_erasure_scopes AS sc WHERE sc.org_id=v_org AND sc.workspace_id=v_ws AND sc.source=v_source
+       AND sc.session_id=v_session AND sc.target_session_id=v_session)) THEN
+    RAISE EXCEPTION USING ERRCODE='RH013',MESSAGE='owner erase: qualified retry missing';
+   END IF;
+   RETURN jsonb_build_object('authorized',true,'receipt',v_receipt);
   END IF;
  END IF;
+
+ -- 3. The gate, exclusively, held to the end of the transaction: the decision below and the operator begin see one
+ -- state, and no claim, commit, index write, write obligation or turn registration (all shared holders) lands
+ -- between them.
+ PERFORM pg_advisory_xact_lock(961996,50000);
+ -- No user fence row is locked here: sessions.ingest_lock_fences would INSERT the caller's row, a write on a path
+ -- that may still refuse. It is not needed: every claim, commit and ACK reaches its user lock through that same
+ -- INSERT, whose statement trigger (050010 ingest_erase_fence_owner_lock) takes the gate shared first, so none of
+ -- them runs while this transaction holds it exclusively.
+ v_decision:=sessions.ingest_owner_erase_decide(v_org,v_ws,v_source,v_session,v_owner);
+ IF v_decision NOT IN('bound','owner') THEN RETURN jsonb_build_object('authorized',false,'reason',v_decision);END IF;
 
  -- Authorized. The operator begin, unchanged, in this transaction; its refusals are its own.
  IF p_namespace IS NULL THEN
@@ -269,6 +305,7 @@ BEGIN
 END $owner_capability$;
 
 REVOKE ALL ON FUNCTION sessions.ingest_owner_erase_proof(text,text,text,text[],text),
+  sessions.ingest_owner_erase_decide(text,text,text,text,text),
   sessions.ingest_owner_erase_begin_any(text,text,text,text,text,text,text,text,text,text),
   sessions.ingest_owner_erase_begin(text,text,text,text,text,text,text,text,text),
   sessions.ingest_owner_erase_begin_azure(text,text,text,text,text,text,text,text,text,text),

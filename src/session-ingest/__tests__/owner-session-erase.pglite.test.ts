@@ -372,23 +372,70 @@ describe("owner erase SQL: the durable binding, request ids and the operator rou
 });
 
 describe("owner erase SQL: the gate, the operator's own refusals, the variants, privileges and readiness", () => {
-  test("the erase gate is taken exclusively before the proof and is still held when the call returns, on a refusal too", async () => {
-    for (const seedOwner of [true, false]) {
+  /** The advisory locks on the global erase gate this transaction holds after one owner begin inside it. */
+  async function gateAfter(d: Awaited<ReturnType<typeof database>>, owner: string, request: string) {
+    await d.db.exec("BEGIN; SET LOCAL ROLE bulls96_session_ingest");
+    try {
+      const r = (await d.db.query<{ r: any }>("SELECT sessions.ingest_owner_erase_begin($1,$2,$3,$4,$5,$6,$7,$8,$9) r", [...KEY, owner, request, ...STORE])).rows[0]!.r;
+      await d.db.exec("RESET ROLE");
+      const locks = (await d.db.query<{ mode: string; granted: boolean }>("SELECT mode,granted FROM pg_locks WHERE locktype='advisory' AND classid=961996 AND objid=50000")).rows;
+      return { r, locks };
+    } finally { await d.db.exec("ROLLBACK"); }
+  }
+
+  test("an authorized erase takes the gate exclusively and still holds it when the call returns", async () => {
+    const d = await database();
+    await d.pointer();
+    const { r, locks } = await gateAfter(d, OWNER, "req-1");
+    expect(r.authorized).toBe(true);
+    // (It also holds the operator begin's own locks; the exclusive gate is the one that matters.)
+    expect(locks).toContainEqual({ mode: "ExclusiveLock", granted: true });
+    expect(locks.every((l) => l.granted)).toBe(true);
+    // Rolled back: nothing of it remains.
+    expect(await d.counts()).toEqual(ZERO);
+  });
+
+  test("a refused request never takes the gate, shared or exclusive: absent, foreign, mixed, unknown, and a stranger after the erase", async () => {
+    const seeds: Record<string, (d: Awaited<ReturnType<typeof database>>) => Promise<unknown>> = {
+      absent: async () => {},
+      foreign: (d) => d.pointer(OTHER),
+      mixed: async (d) => { await d.pointer(OWNER); await d.pointer(OTHER, SESSION, { machine: "m-2" }); },
+      unknown: async (d) => { await d.pointer(OWNER); await d.operatorBegin(); },
+      "foreign (bound to another)": async (d) => { await d.pointer(OTHER); await d.ownerBegin(OTHER); },
+    };
+    for (const [name, seed] of Object.entries(seeds)) {
       const d = await database();
-      await d.pointer(seedOwner ? OWNER : OTHER);
-      await d.db.exec("BEGIN; SET LOCAL ROLE bulls96_session_ingest");
-      try {
-        const r = (await d.db.query<{ r: any }>("SELECT sessions.ingest_owner_erase_begin($1,$2,$3,$4,$5,$6,$7,$8,$9) r", [...KEY, OWNER, "req-1", ...STORE])).rows[0]!.r;
-        expect(r.authorized).toBe(seedOwner);
-        await d.db.exec("RESET ROLE");
-        const locks = (await d.db.query<{ mode: string; granted: boolean }>("SELECT mode,granted FROM pg_locks WHERE locktype='advisory' AND classid=961996 AND objid=50000")).rows;
-        // (An authorized call also holds the operator begin's own locks; the exclusive gate is the one that matters.)
-        expect(locks).toContainEqual({ mode: "ExclusiveLock", granted: true });
-        expect(locks.every((l) => l.granted)).toBe(true);
-      } finally { await d.db.exec("ROLLBACK"); }
-      // Rolled back: nothing of it remains.
-      expect(await d.counts()).toEqual(ZERO);
+      await seed(d);
+      const before = await d.counts();
+      const { r, locks } = await gateAfter(d, OWNER, "req-x");
+      expect({ name, authorized: r.authorized, reason: r.reason, locks }).toEqual({ name, authorized: false, reason: name.split(" ")[0], locks: [] });
+      expect(await d.counts()).toEqual(before);
     }
+  });
+
+  test("a bound owner's retry of an erase that is not failed returns the receipt without the gate and without a write", async () => {
+    const d = await database();
+    await d.pointer();
+    const first = await d.ownerBegin(OWNER, { request: "req-1" });
+    const before = await d.counts();
+    const { r, locks } = await gateAfter(d, OWNER, "req-2");
+    expect(r).toEqual({ authorized: true, receipt: first.receipt });
+    expect(locks).toEqual([]);
+    expect(await d.counts()).toEqual(before);
+  });
+
+  test("a bound owner's retry of a FAILED erase takes the gate and retries it in place", async () => {
+    const d = await database();
+    await d.pointer();
+    await d.ownerBegin(OWNER, { request: "req-1" });
+    await d.db.exec("SET session_replication_role = replica");
+    await d.db.query(`UPDATE sessions.session_erasure_receipts SET status='failed',failure='{"step":"fence","code":"RH010","retryable":true}'::jsonb`);
+    await d.db.exec("SET session_replication_role = origin");
+    const { r, locks } = await gateAfter(d, OWNER, "req-2");
+    expect(r).toMatchObject({ authorized: true, receipt: { status: "in_progress", failure: null } });
+    expect(locks).toContainEqual({ mode: "ExclusiveLock", granted: true });
+    // A stranger's retry of the same failed erase is refused, without the gate.
+    expect(await gateAfter(d, OTHER, "req-3")).toEqual({ r: REFUSED("foreign"), locks: [] });
   });
 
   test("a repeatable-read transaction is refused before anything is read", async () => {
@@ -437,6 +484,11 @@ describe("owner erase SQL: the gate, the operator's own refusals, the variants, 
     expect((await d.db.query("SELECT storage_namespace_sha256 FROM sessions.session_erasure_runs")).rows).toEqual([{ storage_namespace_sha256: NAMESPACE }]);
     expect((await d.db.query("SELECT owner_user_id FROM sessions.session_erasure_owner_bindings")).rows).toEqual([{ owner_user_id: OWNER }]);
     expect(await d.ownerReceipt()).toMatchObject({ authorized: true });
+    // The bound owner's retry answers without the gate, and still only for the run's own destination, as the Azure
+    // operator begin answers a retry.
+    expect(await azure(OWNER)).toMatchObject({ authorized: true, receipt: { status: "in_progress" } });
+    expect(await code(azure(OWNER, "c".repeat(64)))).toBe("RH013");
+    expect(await code(d.rpc("ingest_owner_erase_begin_azure", [...KEY, OWNER, "req-other", "other-bucket", STORE[1], STORE[2], NAMESPACE]))).toBe("RH013");
   });
 
   test("privileges: only the ingest role calls the four entries; the proof and the shared body are not callable by it", async () => {
@@ -454,6 +506,7 @@ describe("owner erase SQL: the gate, the operator's own refusals, the variants, 
     }
     expect(await as("bulls96_session_ingest", "SELECT sessions.ingest_owner_erase_proof($1,$2,$3,ARRAY[$4],$5)", [...KEY, OWNER])).toBe("42501");
     expect(await as("bulls96_session_ingest", "SELECT sessions.ingest_owner_erase_begin_any($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL)", [...KEY, OWNER, "r", ...STORE])).toBe("42501");
+    expect(await as("bulls96_session_ingest", "SELECT sessions.ingest_owner_erase_decide($1,$2,$3,$4,$5)", [...KEY, OWNER])).toBe("42501");
     expect(await as("bulls96_session_ingest", "SELECT 1 FROM sessions.session_erasure_owner_bindings", [])).toBe("42501");
     // The owner of the functions calling an entry directly is not the ingest role: refused by the role guard.
     expect(await code(d.db.query("SELECT sessions.ingest_owner_erase_begin($1,$2,$3,$4,$5,$6,$7,$8,$9)", [...KEY, OWNER, "r", ...STORE]))).toBe("42501");

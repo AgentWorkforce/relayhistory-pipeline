@@ -91,9 +91,21 @@ export function sqlSessionWriteGuard(run: SqlRun): SessionWriteGuard {
   };
 }
 
-export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdentity): EraseLedger {
+/**
+ * How long one process reuses the owner capability's answer. The readiness function checks that no org holds a
+ * buffered batch, which has no supporting index, and Control polls the capability from every instance (every 10 to
+ * 60 s each); cached, the database is asked at most once a minute per ingest process. Only a boolean answer is
+ * kept, true or false; an error is never cached. Staleness is bounded by this and is safe either way: a stale
+ * `false` hides the button a minute longer, and a stale `true` leads only to an owner request that the database
+ * still decides (403, or 503 unsupported_storage).
+ */
+export const OWNER_CAPABILITY_CACHE_MS = 60_000;
+
+export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdentity, options: { nowMs?: () => number } = {}): EraseLedger {
   const identity = Object.freeze({ ...configuredIdentity });
   const digest = namespace(identity);
+  const nowMs = options.nowMs ?? Date.now;
+  let capability: { sessionDeleteOwn: boolean; atMs: number } | undefined;
   const bound = (name: "authorize" | "release" | "purge" | "step", values: unknown[]) =>
     call(run, digest === undefined ? fn[name] : azureFn[name], digest === undefined ? values : [...values, digest, identity.storeRef]);
   return {
@@ -123,9 +135,13 @@ export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdenti
       return ownerResult(await call(run, fn.ownerRead, [...params(key), ownerUserId]), key);
     },
     async ownerCapability() {
+      const at = nowMs();
+      // A clock that went backwards is not trusted: ask again.
+      if (capability && at >= capability.atMs && at - capability.atMs < OWNER_CAPABILITY_CACHE_MS) return { sessionDeleteOwn: capability.sessionDeleteOwn };
       const value = await call(run, fn.ownerCapability, [digest !== undefined]);
       if (!value || typeof value !== "object" || typeof (value as { sessionDeleteOwn?: unknown }).sessionDeleteOwn !== "boolean") throw new SessionEraseServiceError();
-      return { sessionDeleteOwn: (value as { sessionDeleteOwn: boolean }).sessionDeleteOwn };
+      capability = { sessionDeleteOwn: (value as { sessionDeleteOwn: boolean }).sessionDeleteOwn, atMs: at };
+      return { sessionDeleteOwn: capability.sessionDeleteOwn };
     },
     async next(lease) {
       const value = await call(run, digest === undefined ? fn.next : azureFn.next,

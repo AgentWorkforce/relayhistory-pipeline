@@ -245,3 +245,45 @@ describe("capabilities", () => {
     expect((await r.post(ownerPath(), body())).status).toBe(503);
   });
 });
+
+describe("capability cache (sqlEraseLedger)", () => {
+  test("one database read per 60 s per process, true or false; an error is never cached; a clock that goes back asks again", async () => {
+    const { OWNER_CAPABILITY_CACHE_MS, sqlEraseLedger } = await import("../runtime.ts");
+    let now = 1_000_000, reads = 0;
+    let answer: unknown = { sessionDeleteOwn: true };
+    const run = async (text: string) => {
+      expect(text).toContain("sessions.ingest_owner_erase_capability(");
+      reads++;
+      if (answer instanceof Error) throw answer;
+      return { rows: [{ result: answer }] };
+    };
+    const ledger = sqlEraseLedger(run, { bucket: "bucket", keyRoot: "96bulls", storeRef: "a".repeat(64) }, { nowMs: () => now });
+    expect(await ledger.ownerCapability!()).toEqual({ sessionDeleteOwn: true });
+    answer = { sessionDeleteOwn: false };
+    now += OWNER_CAPABILITY_CACHE_MS - 1;
+    expect(await ledger.ownerCapability!()).toEqual({ sessionDeleteOwn: true }); // still the cached answer
+    expect(reads).toBe(1);
+    now += 1;
+    expect(await ledger.ownerCapability!()).toEqual({ sessionDeleteOwn: false }); // expired: asked again, false cached too
+    now += 10;
+    answer = { sessionDeleteOwn: true };
+    expect(await ledger.ownerCapability!()).toEqual({ sessionDeleteOwn: false });
+    expect(reads).toBe(2);
+    // An error after expiry is thrown and not cached: the next call asks again.
+    now += OWNER_CAPABILITY_CACHE_MS;
+    answer = new Error("connection refused");
+    await expect(ledger.ownerCapability!()).rejects.toMatchObject({ code: "unavailable" });
+    answer = { sessionDeleteOwn: true };
+    expect(await ledger.ownerCapability!()).toEqual({ sessionDeleteOwn: true });
+    expect(reads).toBe(4);
+    // The clock went backwards: the cached answer is not trusted.
+    now -= 5_000;
+    answer = { sessionDeleteOwn: false };
+    expect(await ledger.ownerCapability!()).toEqual({ sessionDeleteOwn: false });
+    expect(reads).toBe(5);
+    // A non-boolean answer is a fault and is not cached.
+    now += OWNER_CAPABILITY_CACHE_MS;
+    answer = { sessionDeleteOwn: "yes" };
+    await expect(ledger.ownerCapability!()).rejects.toMatchObject({ code: "unavailable" });
+  });
+});

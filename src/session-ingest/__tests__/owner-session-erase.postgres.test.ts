@@ -7,7 +7,10 @@
  *  - a writer already inside (holding the gate shared, its row uncommitted): the owner erase WAITS, and when the
  *    writer commits the proof sees its row and refuses, writing nothing;
  *  - an owner erase already inside (authorized, uncommitted): a writer WAITS, and when the erase commits the writer
- *    is refused by the fence. Neither order lets a write land between the proof and the fence.
+ *    is refused by the fence. Neither order lets a write land between the proof and the fence;
+ *  - a request that will be REFUSED never waits on the gate (and so never queues ahead of ingest): with a writer
+ *    holding it, absent, foreign and mixed requests, a stranger's retry, the owner GET and the capability all answer
+ *    at once; so does a bound owner's retry of an erase that is not failed.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import pg from "pg";
@@ -156,6 +159,40 @@ describe.skipIf(!url)("owner erase and concurrent writers on actual PostgreSQL",
     await owner.query("ROLLBACK");
     expect(await pending).toBe(true);
     expect(Number(await written(observer, session))).toBe(0);
+    });
+  }, 60_000);
+
+  test("refused requests, the bound owner's retry and the read-only entries never wait on the gate while a writer holds it", async () => {
+    await scene(async ({ observer, writer, owner }) => {
+      const sessions = { absent: "s-gate-absent", foreign: "s-gate-foreign", mixed: "s-gate-mixed", bound: "s-gate-bound" };
+      await pointer(observer, sessions.foreign, OTHER);
+      await pointer(observer, sessions.mixed, OWNER);
+      await observer.query("INSERT INTO sessions.ingest_session_ownership(org_id,workspace_id,user_id,origin_id,source,session_id) VALUES($1,$2,$3,'origin-1',$4,$5)", [ORG, WS, OTHER, SOURCE, sessions.mixed]);
+      await pointer(observer, sessions.bound, OWNER);
+      await owner.query("SET ROLE bulls96_session_ingest");
+      expect(await ownerBegin(owner, sessions.bound)).toMatchObject({ authorized: true }); // erased and bound, before the writer arrives
+      // A writer inside the gate (shared), its transaction open for the whole of what follows.
+      await writer.query("BEGIN; SET LOCAL ROLE bulls96_session_ingest");
+      expect(await writeBegin(writer, "s-gate-unrelated", crypto.randomUUID())).toBe(true);
+      // A statement that had to wait for the gate would hit this timeout: every call below must return well inside it.
+      await owner.query("SET statement_timeout = '1500ms'");
+      const started = Date.now();
+      expect(await ownerBegin(owner, sessions.absent)).toEqual({ authorized: false, reason: "absent" });
+      expect(await ownerBegin(owner, sessions.foreign)).toEqual({ authorized: false, reason: "foreign" });
+      expect(await ownerBegin(owner, sessions.mixed)).toEqual({ authorized: false, reason: "mixed" });
+      expect(await ownerBegin(owner, sessions.bound)).toMatchObject({ authorized: true, receipt: { status: "in_progress" } }); // the bound owner's retry
+      expect((await owner.query<{ r: any }>("SELECT sessions.ingest_owner_erase_begin($1,$2,$3,$4,$5,$6,$7,$8,$9) r", [ORG, WS, SOURCE, sessions.bound, OTHER, "req-stranger", ...STORE])).rows[0]!.r)
+        .toEqual({ authorized: false, reason: "foreign" });
+      expect((await owner.query<{ r: any }>("SELECT sessions.ingest_owner_erase_receipt($1,$2,$3,$4,$5) r", [ORG, WS, SOURCE, sessions.bound, OWNER])).rows[0]!.r).toMatchObject({ authorized: true });
+      expect((await owner.query<{ r: any }>("SELECT sessions.ingest_owner_erase_capability(false) r")).rows[0]!.r).toEqual({ sessionDeleteOwn: true });
+      expect(Date.now() - started).toBeLessThan(1_500);
+      // None of them is, or ever was, queued on the gate; the writer still holds it.
+      expect((await observer.query(`SELECT 1 FROM pg_locks WHERE ${GATE} AND pid=$1`, [owner.pid])).rows).toHaveLength(0);
+      expect((await observer.query(`SELECT 1 FROM pg_locks WHERE ${GATE} AND pid=$1 AND granted`, [writer.pid])).rows).toHaveLength(1);
+      // The control: a request that WOULD be authorized does wait (and is cut off by the same timeout here).
+      await pointer(observer, "s-gate-owner", OWNER);
+      await expect(ownerBegin(owner, "s-gate-owner")).rejects.toMatchObject({ code: "57014" });
+      await writer.query("COMMIT");
     });
   }, 60_000);
 });

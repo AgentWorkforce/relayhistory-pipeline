@@ -338,9 +338,27 @@ erase service: its owner paths keep the 501 stub and its capability is `false`.
 ### 11.3 The ownership proof
 
 One proof, in the erase's own transaction, **before any receipt is read or resumed and before any fence or
-other write**. The transaction takes the global erase gate (advisory lock `961996,50000`) exclusively first
-and holds it to its end, across the operator begin it then calls. Every claim, commit, index write and write
-obligation takes that gate shared, so none can land between the proof and the fence.
+other write**. Before it authorizes, the transaction takes the global erase gate (advisory lock
+`961996,50000`) exclusively and holds it to its end, across the authoritative proof and the operator begin it
+then calls. Every claim, commit, index write, write obligation and turn registration takes that gate shared,
+so none can land between the proof and the fence.
+
+**Which requests take the gate.** The gate is global: every org's ingest shares it, and an exclusive waiter
+queues ahead of new shared holders, so taking it briefly stalls all ingest behind the longest writer in flight.
+A member can reach this route through Control, so a request that will be refused never takes it:
+
+| Request | Gate | Writes |
+|---|---|---|
+| any request the first, unlocked read refuses (absent, foreign, mixed, unknown) | **never** | none |
+| GET (the receipt) and `capabilities` | never | none |
+| a bound owner's retried POST while the erase is `in_progress` or `completed` | never | none (the receipt is returned) |
+| a POST whose unlocked read says the caller is the sole owner | **exclusive**, once | the erase, if the proof still holds under the gate; none if it does not |
+| a bound owner's retried POST after a `failed` erase | exclusive, once | the retry |
+
+The unlocked read only decides whether to try. Refusing on it is safe (it fails closed); authorizing always
+needs the proof made again under the gate. So the gate is reachable only by a member who really is the sole
+owner of the target, once per session, plus retries of a failed erase. **Control must still rate-limit owner
+POSTs per caller:** a member with many sessions of their own can take the gate once for each.
 
 The proof covers the session's whole alias closure (`sessions.ingest_operator_erase_ids`, the closure the
 operator erase fences). The S3/R2 runtime and the Azure namespace use the same closure and the same sources:
@@ -411,7 +429,10 @@ them: it gets the 403.
 A refusal is logged once: `route: "owner.session_erase"`, the method, `status: 403`,
 `outcome: "not_session_owner"`, the `reason` (one of the verdicts, or `unbound` on GET), and
 `target_sha256` (SHA-256 of the JSON array `[orgId, workspaceId, source, sessionId]`). No id, request id or
-user is logged, and no refusal row is stored.
+user is logged, and no refusal row is stored. The digest is unsalted. It identifies a target only to someone who already
+knows all four ids; it is meant for correlating refusals, not as a secret. Session ids here are high-entropy
+(UUID-like) values, so the digest cannot be reversed by guessing; a deployment whose session ids were short or
+guessable should treat these log lines as it treats the ids themselves.
 
 ### 11.6 Capabilities
 
@@ -429,6 +450,10 @@ Otherwise `false`. A database that cannot be asked is 503 `unavailable`, never a
 owner path proves nothing about readiness, and the capability never authorizes a session.
 
 The request carries no org (it is authenticated by the shared secret only), so the answer is deployment-wide.
+
+Each ingest process reuses its answer for 60 s (`OWNER_CAPABILITY_CACHE_MS`): the storage-mode check reads
+`sessions.ingest_batches` without a supporting index, and Control polls from every instance. Only a boolean
+answer is reused, never an error. A stale `true` only leads to an owner request the database still decides.
 
 ### 11.7 Storage fence
 

@@ -39,6 +39,7 @@ export const ownerSessionErase: LaneManifest = {
   grantSources: [{ path: MIGRATION, roles: ["bulls96_session_ingest"] }],
   functions: {
     "sessions.ingest_owner_erase_proof(text,text,text,text[],text)": { secdef: false, grants: [] },
+    "sessions.ingest_owner_erase_decide(text,text,text,text,text)": { secdef: false, grants: [] },
     "sessions.ingest_owner_erase_begin_any(text,text,text,text,text,text,text,text,text,text)": { secdef: false, grants: [] },
     "sessions.ingest_owner_erase_begin(text,text,text,text,text,text,text,text,text)": GRANTED,
     "sessions.ingest_owner_erase_begin_azure(text,text,text,text,text,text,text,text,text,text)": GRANTED,
