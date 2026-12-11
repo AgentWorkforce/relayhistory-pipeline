@@ -5,7 +5,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
-import { CANDIDATE_KEYS, EXPORT_PHASES, NO_HEAD_PARITY_MAX_AGE_SECONDS, VERDICT_PAGE, acceptedProofKey, exportAcceptedStages, failureCode, exportLockKey, scopedExportSql, type ExportOptions, type ExportSql } from "../accepted-stage-export.ts";
+import { CANDIDATE_KEYS, EXPORT_IO_CONCURRENCY_REFUSED, EXPORT_PHASES, NO_HEAD_PARITY_MAX_AGE_SECONDS, SLOT_KEYS_PAGE, VERDICT_PAGE, VERDICT_PAGE_SLOT_SET, acceptedProofKey, exportAcceptedStages, failureCode, exportLockKey, scopedExportSql, type ExportOptions, type ExportSql } from "../accepted-stage-export.ts";
 import { ACCEPTED_SUFFIX, SUPERSEDED_SUFFIX, acceptedCompleteKey, acquireDrainLock, drainBufferedBatches, parseAcceptedComplete, parseAcceptedMarker } from "../buffered-drain.ts";
 import { applyFenceChange, fenceEpoch, orgFenceAuthorityKey, s3LedgerKeys, s3LedgerObjects, sessionKeyHash } from "../ledger-s3.ts";
 import { BUFFER_STAGE_MAX_BYTES, prepareBufferedStage, putBufferedStage, stagedKey } from "../staging.ts";
@@ -729,7 +729,7 @@ describe("accepted-stage export (0005 step 0b): SQL's own verdict per stage", ()
     expect(() => parseExportArgs(["--bucket", "my-bucket", "--execute"])).toThrow("--kms-key-arn");
     expect(() => parseExportArgs(["--bucket", "my-bucket", "--dry-run", "--org", "../x"])).toThrow("--org");
     expect(parseExportArgs(["--dry-run", "--bucket", "my-bucket"])).toEqual({ mode: "dry_run", bucket: "my-bucket", region: "us-east-1", orgs: [], pageSize: 1_000, concurrency: 8, statementTimeoutMs: 30_000,
-      requestTimeoutMs: 30_000, progressEvery: 10, prefetch: true, noHeadParityOrgs: [], noHeadParityMaxAgeSeconds: null });
+      requestTimeoutMs: 30_000, progressEvery: 10, prefetch: true, noHeadParityOrgs: [], noHeadParityMaxAgeSeconds: null, slotRead: "probe" });
   });
 
   test("lander P2-1: a rerun that fails for an org revokes its completion; the drain refuses the org until a clean export", async () => {
@@ -1757,5 +1757,240 @@ describe("export throughput: concurrent stale pass, bounded reads, progress, one
     expect(parseExportArgs([...base, "--request-timeout-ms", "5000", "--progress-every", "0", "--no-prefetch"])).toMatchObject({ requestTimeoutMs: 5000, progressEvery: 0, prefetch: false });
     expect(() => parseExportArgs([...base, "--request-timeout-ms", "999"])).toThrow("--request-timeout-ms");
     expect(() => parseExportArgs([...base, "--progress-every", "x"])).toThrow("--progress-every");
+  });
+});
+
+describe("set-based slot read (slotRead: \"set\"): the same verdict, the slots in one read", () => {
+  /** VERDICT_PAGE's text is pinned: this change adds a second statement and must not alter the default one. */
+  test("the default statement is byte-identical to the one before; the set statement differs only in the slot read", () => {
+    expect(sha(VERDICT_PAGE)).toBe("3d49f3f9f0a008c06d6ba69fe690459dbc42ba9746c0b2a9aaeff23acc344182");
+    // The liveness conjunction after `ad.body_accepted` is the same text in both.
+    const predicate = (text: string) => text.slice(text.indexOf("AND ad.source_control_version = st.adm_version"), text.indexOf("AND ns.current_session IS NOT DISTINCT FROM rc.session_id") + "AND ns.current_session IS NOT DISTINCT FROM rc.session_id".length);
+    expect(predicate(VERDICT_PAGE_SLOT_SET)).toBe(predicate(VERDICT_PAGE));
+    expect(predicate(VERDICT_PAGE).length).toBeGreaterThan(900);
+    expect(VERDICT_PAGE_SLOT_SET).not.toContain("EXISTS (\n            SELECT 1 FROM sessions.ingest_lazy_ack_decisions");
+    expect(VERDICT_PAGE_SLOT_SET.match(/sessions\.ingest_lazy_native_slots/gu)).toHaveLength(1);
+    expect(VERDICT_PAGE_SLOT_SET.match(/sessions\.ingest_lazy_ack_decisions/gu)).toHaveLength(1);
+    // Everything else: removing the added CTEs, joins and column gives back the default text around the probe.
+    for (const kept of ["WITH pol AS MATERIALIZED", "), gate AS MATERIALIZED (", "), kept AS MATERIALIZED (", "ORDER BY st.stage_key"]) expect(VERDICT_PAGE_SLOT_SET).toContain(kept);
+  });
+
+  /** Both statements over the same keys in ONE repeatable-read snapshot, as the export runs the set one. */
+  async function both(keys: string[], o: { dropKeys?: number } = {}) {
+    await db.exec("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    try {
+      const probe = (await db.query<Record<string, unknown>>(VERDICT_PAGE, [null, keys, null, null])).rows;
+      const slotKeys = (await db.query<{ keys: string[] }>(SLOT_KEYS_PAGE, [null, keys])).rows[0]!.keys;
+      const passed = o.dropKeys ? slotKeys.slice(o.dropKeys) : slotKeys;
+      const set = (await db.query<Record<string, unknown>>(VERDICT_PAGE_SLOT_SET, [null, keys, null, null, passed])).rows;
+      return { probe, set, slotKeys };
+    } finally { await db.exec("ROLLBACK"); }
+  }
+  const withoutFlag = (rows: Record<string, unknown>[]) => rows.map(({ slot_keys_complete: _c, ...rest }) => rest);
+  const sql = async (text: string, params: unknown[] = []) => {
+    await db.exec("SET session_replication_role = replica");
+    try { await db.query(text, params); } finally { await db.exec("SET session_replication_role = origin"); }
+  };
+
+  /**
+   * One page holding every way a record's ACK decision and native slot can be right or wrong, one stage each (the
+   * stage's first record is the mutated one, its second untouched, so partly-live stages are covered too).
+   */
+  async function mixedPage() {
+    const stage = (session: string, o: Parameters<typeof seed>[2] = {}) =>
+      seed(A, [{ source: "claude", session, records: [{ id: `${session}-a`, rev: 1 }, { id: `${session}-b`, rev: 1 }] }, { source: "claude", session: `${session}-2`, records: [{ id: `${session}-c`, rev: 1 }] }], o);
+    const slotOf = "(SELECT ad.native_key_sha256 FROM sessions.ingest_lazy_ack_decisions ad JOIN sessions.ingest_stage_intents s ON s.claim_token = ad.claim_token WHERE s.stage_key = $1 AND ad.ord = 0)";
+    const ackOf = "claim_token = (SELECT s.claim_token FROM sessions.ingest_stage_intents s WHERE s.stage_key = $1) AND ord = 0";
+    const stages: Record<string, Seeded> = {};
+    stages.clean = await stage("clean");
+    stages.notAccepted = await seed(A, [{ source: "claude", session: "na", records: [{ id: "na-a", rev: 1, accepted: false }, { id: "na-b", rev: 1 }] }]);
+    stages.allNotAccepted = await seed(A, [{ source: "claude", session: "ana", records: [{ id: "ana-a", rev: 1, accepted: false }] }]);
+    for (const [name, mutation] of Object.entries({
+      slotOwner: `UPDATE sessions.ingest_lazy_native_slots SET current_owner = 'someone-else' WHERE key_sha256 = ${slotOf}`,
+      slotDigest: `UPDATE sessions.ingest_lazy_native_slots SET current_digest = repeat('f', 64) WHERE key_sha256 = ${slotOf}`,
+      slotRevision: `UPDATE sessions.ingest_lazy_native_slots SET current_revision = 9 WHERE key_sha256 = ${slotOf}`,
+      slotSession: `UPDATE sessions.ingest_lazy_native_slots SET current_session = 'another-session' WHERE key_sha256 = ${slotOf}`,
+      slotSourceNull: `UPDATE sessions.ingest_lazy_native_slots SET current_source = NULL, current_owner = NULL, current_revision = NULL, current_digest = NULL, current_reset_epoch = NULL, current_fence_epoch = NULL WHERE key_sha256 = ${slotOf}`,
+      slotSeat: `UPDATE sessions.ingest_lazy_native_slots SET current_seat_key = NULL WHERE key_sha256 = ${slotOf}`,
+      slotRecord: `UPDATE sessions.ingest_lazy_native_slots SET record_id = 'another-record' WHERE key_sha256 = ${slotOf}`,
+      slotOrigin: `UPDATE sessions.ingest_lazy_native_slots SET origin_id = 'another-origin' WHERE key_sha256 = ${slotOf}`,
+      slotOrg: `UPDATE sessions.ingest_lazy_native_slots SET org_id = 'another-org' WHERE key_sha256 = ${slotOf}`,
+      ackCandidateKey: `UPDATE sessions.ingest_lazy_ack_decisions SET candidate_key_sha256 = repeat('e', 64) WHERE ${ackOf}`,
+      ackDigest: `UPDATE sessions.ingest_lazy_ack_decisions SET candidate_digest = repeat('e', 64) WHERE ${ackOf}`,
+      ackVersion: `UPDATE sessions.ingest_lazy_ack_decisions SET source_control_version = 7 WHERE ${ackOf}`,
+      ackReset: `UPDATE sessions.ingest_lazy_ack_decisions SET reset_epoch = 3 WHERE ${ackOf}`,
+      ackFence: `UPDATE sessions.ingest_lazy_ack_decisions SET fence_epoch = 5 WHERE ${ackOf}`,
+      ackMissing: `DELETE FROM sessions.ingest_lazy_ack_decisions WHERE ${ackOf}`,
+    })) {
+      stages[name] = await stage(name.toLowerCase());
+      await sql(mutation, [stages[name]!.key]);
+    }
+    // A slot row that does not exist at all: the decision points at a key no slot has.
+    stages.slotMissing = await stage("slotmissing");
+    await sql(`UPDATE sessions.ingest_lazy_ack_decisions SET native_key_sha256 = (SELECT ns.key_sha256 FROM sessions.ingest_lazy_native_slots ns ORDER BY 1 LIMIT 1) WHERE ${ackOf}`, [stages.slotMissing.key]);
+    return stages;
+  }
+
+  test("equivalence on a mixed page: every stage's row is identical to VERDICT_PAGE's, live and kept lines included", async () => {
+    const stages = await mixedPage();
+    const keys = Object.values(stages).map((s) => s.key).sort();
+    const { probe, set, slotKeys } = await both(keys);
+    expect(probe).toHaveLength(keys.length);
+    expect(set.every((r) => r.slot_keys_complete === true)).toBe(true);
+    expect(withoutFlag(set)).toEqual(probe);
+    // The page is a real mix, so the equality above is not vacuous: fully live, partly live and not live stages.
+    const keptOf = (key: string) => (probe.find((r) => r.stage_key === key)!.kept as { ords: number[] }[]).flatMap((k) => k.ords).sort();
+    expect(keptOf(stages.clean!.key)).toEqual([0, 1, 2]);
+    expect(keptOf(stages.notAccepted!.key)).toEqual([1]);
+    expect(keptOf(stages.allNotAccepted!.key)).toEqual([]);
+    for (const name of ["slotOwner", "slotDigest", "slotRevision", "slotSession", "slotSourceNull", "slotSeat", "slotRecord", "slotOrigin", "slotOrg",
+      "ackCandidateKey", "ackDigest", "ackVersion", "ackReset", "ackFence", "ackMissing"])
+      expect({ name, kept: keptOf(stages[name]!.key) }).toEqual({ name, kept: [1, 2] });
+    // Only accepted decisions' keys are asked for, each once.
+    expect(new Set(slotKeys).size).toBe(slotKeys.length);
+    expect(slotKeys.length).toBeGreaterThan(40);
+  });
+
+  test("equivalence without the lazy policy, with a closed gate, and for two users on one page", async () => {
+    const one = await seed(A, [{ source: "claude", session: "s1", records: [{ id: "a", rev: 1 }] }]);
+    const other = await seed(C, [{ source: "claude", session: "s2", records: [{ id: "b", rev: 1 }] }]);
+    const gated = await seed({ ...A, userId: "user-gated" }, [{ source: "claude", session: "s3", records: [{ id: "c", rev: 1 }] }], { prove: false });
+    const keys = [one.key, other.key, gated.key].sort();
+    const lazy = await both(keys);
+    expect(withoutFlag(lazy.set)).toEqual(lazy.probe);
+    expect(lazy.probe.find((r) => r.stage_key === gated.key)!.gate_reason).not.toBeNull(); // a closed gate, in both
+    // No lazy policy: neither statement consults a decision or a slot, and no key is asked for.
+    const policy = (await db.query<Record<string, unknown>>("SELECT * FROM sessions.ingest_lazy_policy")).rows[0]!;
+    await sql("DELETE FROM sessions.ingest_lazy_policy");
+    try {
+      const plain = await both(keys);
+      expect(plain.slotKeys).toEqual([]);
+      expect(withoutFlag(plain.set)).toEqual(plain.probe);
+      expect(plain.set.every((r) => r.slot_keys_complete === true)).toBe(true);
+    } finally {
+      await sql(`INSERT INTO sessions.ingest_lazy_policy SELECT * FROM jsonb_populate_record(NULL::sessions.ingest_lazy_policy, $1::jsonb)`, [JSON.stringify(policy)]);
+    }
+  });
+
+  test("a slot key that was not passed is reported, never judged as an absent slot in silence", async () => {
+    const s = await seed(A, [{ source: "claude", session: "s1", records: [{ id: "a", rev: 1 }, { id: "b", rev: 1 }] }]);
+    const complete = await both([s.key]);
+    expect(complete.set.map((r) => r.slot_keys_complete)).toEqual([true]);
+    const missing = await both([s.key], { dropKeys: 1 });
+    expect(missing.set.map((r) => r.slot_keys_complete)).toEqual([false]);
+    // What the guard prevents: with a key missing the row itself would differ from the true verdict.
+    expect(withoutFlag(missing.set)).not.toEqual(missing.probe);
+  });
+
+  test("the export with slotRead set writes exactly the sidecars and summary of the default read", async () => {
+    const stages = await mixedPage();
+    const stores = { probe: scratch(), set: scratch() };
+    for (const store of Object.values(stores)) await backfillFence(store, A);
+    const probeLog: string[] = [], setLog: string[] = [];
+    const probe = await run(stores.probe, { pageSize: 7 }, probeLog);
+    const set = await run(stores.set, { pageSize: 7, slotRead: "set" }, setLog);
+    expect(set).toEqual(probe);
+    expect(probe.rows).toBe(Object.keys(stages).length);
+    expect(probe.live).toBeGreaterThan(0);
+    expect(probe.not_live).toBeGreaterThan(0);
+    // (Each scratch store's backfilled fence has its own random instance id; everything else must be equal.)
+    const comparable = async (store: ObjectStore, key: string) => {
+      const v = (await verdict(store, key))!;
+      return { ...v, fence: v.fence ? { ...v.fence, instance: "-" } : v.fence };
+    };
+    for (const s of Object.values(stages)) expect(await comparable(stores.set, s.key)).toEqual(await comparable(stores.probe, s.key));
+    // The default run never issues the new statements; the set run issues one key read and one verdict per page.
+    const pages = Math.ceil(Object.keys(stages).length / 7);
+    expect(probeLog.filter((t) => t === SLOT_KEYS_PAGE.trim() || t === VERDICT_PAGE_SLOT_SET.trim())).toHaveLength(0);
+    expect(probeLog.filter((t) => t === VERDICT_PAGE.trim())).toHaveLength(pages);
+    expect(setLog.filter((t) => t === SLOT_KEYS_PAGE.trim())).toHaveLength(pages);
+    expect(setLog.filter((t) => t === VERDICT_PAGE_SLOT_SET.trim())).toHaveLength(pages);
+    expect(setLog.filter((t) => t === VERDICT_PAGE.trim())).toHaveLength(0);
+    // The key read and its verdict share one transaction: nothing but the verdict between them.
+    const at = setLog.indexOf(SLOT_KEYS_PAGE.trim());
+    expect(setLog[at + 1]).toBe(VERDICT_PAGE_SLOT_SET.trim());
+    expect(setLog.slice(0, at).lastIndexOf("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")).toBeGreaterThan(setLog.slice(0, at).lastIndexOf("ROLLBACK"));
+    expect(setLog).toContain("SET LOCAL plan_cache_mode = force_custom_plan");
+    expect(probeLog).not.toContain("SET LOCAL plan_cache_mode = force_custom_plan");
+  });
+
+  test("incomplete or unreadable keys refuse the page before anything of it is written", async () => {
+    const s = await seed(A, [{ source: "claude", session: "s1", records: [{ id: "a", rev: 1 }, { id: "b", rev: 1 }] }]);
+    for (const [code, corrupt] of [
+      ["export_slot_keys_incomplete", (rows: Record<string, unknown>[]) => [{ keys: (rows[0]!.keys as string[]).slice(1) }]],
+      ["export_slot_keys_unreadable", () => [{ keys: "not-an-array" }]],
+      ["export_slot_keys_unreadable", () => []],
+      ["export_slot_keys_unreadable", () => [{ keys: [1, 2] }]],
+    ] as const) {
+      const store = scratch();
+      await backfillFence(store, A);
+      const sqlFake: ExportSql = { async query(text, params) {
+        const rows = (await db.query(text, params as unknown[])).rows as Record<string, unknown>[];
+        return { rows: text.trim() === SLOT_KEYS_PAGE.trim() ? corrupt(rows) as Record<string, unknown>[] : rows };
+      } };
+      await expect(exportAcceptedStages({ sql: sqlFake, store, keyRoot: ROOT, dryRun: false, slotRead: "set", nowMs: () => 1_893_542_400_000 })).rejects.toMatchObject({ code });
+      expect(await exists(store, s.key + ACCEPTED_SUFFIX)).toBe(false);
+      expect(await exists(store, acceptedCompleteKey(ROOT, A.orgId))).toBe(true); // the revocation an execute run starts with, never a completion
+      expect(parseAcceptedComplete(await readText(store, acceptedCompleteKey(ROOT, A.orgId)))).toBeNull();
+    }
+  });
+
+  test("the set statement reads the decisions and the slots once each, with no per-record subplan on either", async () => {
+    const seeded: Seeded[] = [];
+    for (let i = 0; i < 6; i++) seeded.push(await seed(A, [{ source: "claude", session: `s${i}`, records: [{ id: `r${i}a`, rev: 1 }, { id: `r${i}b`, rev: 1 }] }]));
+    const keys = seeded.map((x) => x.key);
+    const slotKeys = (await db.query<{ keys: string[] }>(SLOT_KEYS_PAGE, [null, keys])).rows[0]!.keys;
+    expect(slotKeys).toHaveLength(12);
+    const explain = async (text: string, params: unknown[]) => (await db.query<{ "QUERY PLAN": string }>(`EXPLAIN ${text}`, params)).rows.map((r) => r["QUERY PLAN"]).join("\n");
+    const set = await explain(VERDICT_PAGE_SLOT_SET, [null, keys, null, null, slotKeys]);
+    expect(set.match(/ on ingest_lazy_native_slots ns/gu)).toHaveLength(1);
+    expect(set.match(/ on ingest_lazy_ack_decisions ad/gu)).toHaveLength(1);
+    // The slots are filtered by the bound array, not joined row by row.
+    expect(set).toMatch(/key_sha256 = ANY \(/u);
+    const scanLine = set.split("\n").findIndex((l) => l.includes(" on ingest_lazy_native_slots ns"));
+    expect(set.split("\n").slice(0, scanLine + 1).join("\n")).toContain("CTE slots");
+    // The default statement still has them inside a subplan of the judged rows.
+    const probe = await explain(VERDICT_PAGE, [null, keys, null, null]);
+    expect(probe).toMatch(/SubPlan[\s\S]* on ingest_lazy_native_slots ns/u);
+  });
+
+  test("options: slotRead is probe or set; ioConcurrency needs set and 1..1000; the setting is tried in a savepoint and a refusal is tolerated once", async () => {
+    const store = scratch();
+    await backfillFence(store, A);
+    await seed(A, [{ source: "claude", session: "s1", records: [{ id: "a", rev: 1 }] }]);
+    await expect(run(store, { slotRead: "bitmap" as never })).rejects.toThrow("export_slot_read_invalid");
+    await expect(run(store, { ioConcurrency: 16 })).rejects.toThrow("export_io_concurrency_invalid");
+    await expect(run(store, { slotRead: "set", pageSize: 501 })).rejects.toThrow("export_slot_read_page_size");
+    await expect(run(scratch(), { slotRead: "set", pageSize: 500, dryRun: true })).resolves.toMatchObject({ rows: 1 });
+    for (const bad of [0, 1001, 1.5, Number.NaN]) await expect(run(store, { slotRead: "set", ioConcurrency: bad })).rejects.toThrow("export_io_concurrency_invalid");
+    // A server that refuses the setting: rolled back to the savepoint, said once, the run completes the same.
+    const log: string[] = [], lines: string[] = [];
+    let refusals = 0;
+    const refusing: ExportSql = { async query(text, params) {
+      log.push(text.trim());
+      if (/^SET LOCAL effective_io_concurrency/u.test(text)) { refusals++; throw Object.assign(new Error("permission denied to set parameter"), { code: "42501" }); }
+      return { rows: (await db.query(text, params as unknown[])).rows as Record<string, unknown>[] };
+    } };
+    const summary = await exportAcceptedStages({ sql: refusing, store, keyRoot: ROOT, dryRun: true, slotRead: "set", ioConcurrency: 32, nowMs: () => 1_893_542_400_000, progress: (l) => lines.push(l), progressEvery: 0 });
+    expect(summary).toMatchObject({ rows: 1, live: 1, failed: 0 });
+    expect(refusals).toBe(1);
+    expect(log.filter((t) => t === "SAVEPOINT export_io")).toHaveLength(1);
+    expect(log.filter((t) => t === "ROLLBACK TO SAVEPOINT export_io")).toHaveLength(1);
+    expect(log[log.indexOf("SAVEPOINT export_io") + 1]).toBe("SET LOCAL effective_io_concurrency = 32");
+    expect(lines.filter((l) => l === EXPORT_IO_CONCURRENCY_REFUSED)).toHaveLength(1);
+    // Without ioConcurrency the server's setting is never touched.
+    const plain: string[] = [];
+    await run(scratch(), { slotRead: "set", dryRun: true }, plain);
+    expect(plain.some((t) => /effective_io_concurrency|SAVEPOINT/u.test(t))).toBe(false);
+  });
+
+  test("the CLI flags: --slot-read probe|set and --io-concurrency (set only)", () => {
+    const base = ["--dry-run", "--bucket", "my-bucket"];
+    expect(parseExportArgs(base)).toMatchObject({ slotRead: "probe" });
+    expect(parseExportArgs(base)).not.toHaveProperty("ioConcurrency");
+    expect(parseExportArgs([...base, "--slot-read", "set", "--io-concurrency", "32"])).toMatchObject({ slotRead: "set", ioConcurrency: 32 });
+    expect(() => parseExportArgs([...base, "--slot-read", "fast"])).toThrow("--slot-read must be probe or set");
+    expect(() => parseExportArgs([...base, "--io-concurrency", "32"])).toThrow("--io-concurrency is only for --slot-read set");
+    expect(() => parseExportArgs([...base, "--slot-read", "set", "--io-concurrency", "0"])).toThrow();
   });
 });

@@ -149,6 +149,21 @@ export interface ExportOptions {
    * also be in `orgs` (a scoped run); maxAgeSeconds in [1, NO_HEAD_PARITY_MAX_AGE_SECONDS]. Unset: off.
    */
   noHeadParity?: { orgs: string[]; maxAgeSeconds: number };
+  /**
+   * How a verdict page reads the lazy native slots. "probe" (the default: exactly the behaviour before) is
+   * VERDICT_PAGE, one lookup per record. "set" is VERDICT_PAGE_SLOT_SET: the page's slot keys are read first
+   * (SLOT_KEYS_PAGE) and passed back as a bound array, in the same read-only transaction, so the slots come in one
+   * set read; every transaction of the run then uses a custom plan (the planner must see the array). The verdict is
+   * the same row for row; a page whose keys were incomplete is refused (export_slot_keys_incomplete), never judged.
+   */
+  slotRead?: "probe" | "set";
+  /**
+   * With slotRead "set": effective_io_concurrency for the run's read-only transactions (1..1000), so a bitmap heap
+   * scan reads ahead. Unset (the default): the server's setting is left alone. A server that refuses the setting is
+   * tolerated: the transaction continues with the server's own value (EXPORT_IO_CONCURRENCY_REFUSED on the progress
+   * line, once).
+   */
+  ioConcurrency?: number;
 }
 
 /**
@@ -160,6 +175,10 @@ export const EXPORT_TRANSIENT_ATTEMPTS = TRANSIENT_ATTEMPTS;
 export const exportTransientBackoffMs = transientBackoffMs;
 /** Per object-store read attempt (ExportOptions.requestTimeoutMs). */
 export const EXPORT_REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
+/** The largest ExportOptions.pageSize with slotRead "set" (about 130 records a stage on production: ~4 MB of keys). */
+export const EXPORT_SLOT_SET_MAX_PAGE = 500;
+/** The one progress line of a run whose server refused ExportOptions.ioConcurrency (the run continues without it). */
+export const EXPORT_IO_CONCURRENCY_REFUSED = "accepted-stage-export io_concurrency refused by the server; continuing with its own setting";
 /** A progress line every this many verdict pages (ExportOptions.progressEvery). */
 export const EXPORT_PROGRESS_EVERY = 10;
 /** The export's read timeout and transient retry (transient-reads.ts, shared with the buffered drain). */
@@ -241,7 +260,7 @@ export const GATE_REASONS = ["privacy_fenced", "policy_invalid", "head_unproven"
 export type GateReason = (typeof GATE_REASONS)[number];
 
 export class ExportError extends Error {
-  constructor(readonly code: "export_claim_sessions_gate_off") {
+  constructor(readonly code: "export_claim_sessions_gate_off" | "export_slot_keys_unreadable" | "export_slot_keys_incomplete") {
     super(code);
     this.name = "ExportError";
   }
@@ -564,6 +583,102 @@ SELECT st.stage_key, st.stage_sha256, st.claim_token::text AS claim_token, st.or
   LEFT JOIN kept_json AS kj ON kj.stage_token = st.stage_token
  ORDER BY st.stage_key`;
 
+/** The per-record probe of VERDICT_PAGE that VERDICT_PAGE_SLOT_SET replaces (matched exactly: see slotSetVerdict). */
+const SLOT_PROBE = `          AND (NOT st.lazy OR EXISTS (
+            SELECT 1 FROM sessions.ingest_lazy_ack_decisions AS ad
+              JOIN sessions.ingest_lazy_native_slots AS ns ON ns.key_sha256 = ad.native_key_sha256
+             WHERE ad.claim_token = st.claim_token AND ad.ord = gr.ord AND ad.body_accepted
+`;
+const SLOT_PROBE_END = `               AND ns.current_session IS NOT DISTINCT FROM rc.session_id)), false) AS live
+`;
+const SLOT_JOIN = `          AND (NOT st.lazy OR coalesce(ad.claim_token IS NOT NULL AND ns.key_sha256 IS NOT NULL AND ad.body_accepted
+`;
+const SLOT_JOIN_END = `               AND ns.current_session IS NOT DISTINCT FROM rc.session_id, false)), false) AS live
+`;
+const JUDGED_HEAD = `), judged AS MATERIALIZED (
+`;
+const JUDGED_FV_JOIN = `    LEFT JOIN sessions.ingest_fence_versions AS fv
+`;
+const VERDICT_SELECT_TAIL = `       coalesce(kj.kept, '[]'::jsonb) AS kept
+`;
+
+/**
+ * VERDICT_PAGE with the lazy ACK decisions and native slots of the page read as SETS instead of once per record.
+ *
+ * Why: under the lazy policy VERDICT_PAGE probes, for every record of every stage (about 13,000 a page on
+ * production), its ACK decision and that decision's native slot, one index lookup after another. Each slot is a
+ * random page of a table far larger than memory, so a cold page spent about 10 of its 12 s waiting for those reads
+ * one at a time. Read as \`key_sha256 = ANY($5)\` the slots can come through a bitmap heap scan, whose heap reads
+ * PostgreSQL issues ahead of itself (effective_io_concurrency). The keys must be a bound array: the planner sizes
+ * an array it cannot see as ten elements and would keep the one-at-a-time index scan.
+ *
+ * The same verdict, row for row (the equivalence the tests check against VERDICT_PAGE on mixed pages):
+ * - VERDICT_PAGE's test is \`EXISTS (SELECT 1 FROM ack_decisions ad JOIN native_slots ns ON ns.key_sha256 =
+ *   ad.native_key_sha256 WHERE ad.claim_token = st.claim_token AND ad.ord = gr.ord AND P)\`, P a conjunction over
+ *   ad, ns and the record. (claim_token, ord) is the decisions' primary key and key_sha256 the slots', so that join
+ *   has AT MOST ONE row per record: the EXISTS is true exactly when that one decision exists, its one slot exists,
+ *   and P is true (not false, not null) on them.
+ * - Here \`acks\` holds every decision of the page's claims and \`slots\` every slot named by $5; \`judged\` LEFT JOINs
+ *   each record to its decision on the primary key and that decision to its slot on the primary key, so no record
+ *   row is multiplied or dropped, and tests \`coalesce(ad row present AND ns row present AND P, false)\`: the same
+ *   three conditions. P is VERDICT_PAGE's text, unchanged (the replacement below touches only the lines around it).
+ * - $5 must name the slot of every body-accepted decision of the page (SLOT_KEYS_PAGE, read in the SAME repeatable
+ *   read transaction, so over the same snapshot). A decision that is not body-accepted fails P whatever its slot,
+ *   so its key is not needed. A key missing from $5 would read as "slot absent" and judge a live record not live;
+ *   the statement therefore reports \`slot_keys_complete\`, false if any accepted decision's key is not in $5, and
+ *   the export refuses the page (export_slot_keys_incomplete) before writing anything.
+ * - Not under the lazy policy \`acks\` reads nothing (and VERDICT_PAGE's probe is never needed): \`NOT st.lazy\`
+ *   decides alone, in both.
+ */
+function slotSetVerdict(base: string): string {
+  const once = (text: string, find: string, put: string) => {
+    if (text.split(find).length !== 2) throw new Error("export_slot_set_text_drift");
+    return text.replace(find, () => put);
+  };
+  let text = once(base, SLOT_PROBE, SLOT_JOIN);
+  text = once(text, SLOT_PROBE_END, SLOT_JOIN_END);
+  text = once(text, JUDGED_HEAD, `), acks AS MATERIALIZED (
+  -- Every ACK decision of the page's claims, by the primary key's leading column (one range per claim).
+  SELECT ad.claim_token, ad.ord, ad.native_key_sha256, ad.body_accepted, ad.source_control_version,
+         ad.candidate_key_sha256, ad.candidate_digest, ad.reset_epoch, ad.fence_epoch, ad.seat_key_sha256
+    FROM (SELECT DISTINCT st.claim_token FROM stg AS st WHERE st.lazy) AS c
+    JOIN sessions.ingest_lazy_ack_decisions AS ad ON ad.claim_token = c.claim_token
+), slots AS MATERIALIZED (
+  -- The page's native slots in one read, by primary key, from the bound array.
+  SELECT ns.key_sha256, ns.org_id, ns.workspace_id, ns.origin_id, ns.record_id, ns.current_owner, ns.current_seat_key,
+         ns.current_digest, ns.current_revision, ns.current_source, ns.current_session
+    FROM sessions.ingest_lazy_native_slots AS ns
+   WHERE ns.key_sha256 = ANY($5::text[])
+), slot_keys AS MATERIALIZED (
+  -- False if any body-accepted decision's slot key was not passed in $5 (the page is then refused, never judged).
+  SELECT NOT EXISTS (SELECT 1 FROM acks AS a LEFT JOIN unnest($5::text[]) AS k(key) ON k.key = a.native_key_sha256
+                      WHERE a.body_accepted AND k.key IS NULL) AS complete
+${JUDGED_HEAD}`);
+  text = once(text, JUDGED_FV_JOIN, `    LEFT JOIN acks AS ad ON ad.claim_token = st.claim_token AND ad.ord = gr.ord
+    LEFT JOIN slots AS ns ON ns.key_sha256 = ad.native_key_sha256
+${JUDGED_FV_JOIN}`);
+  return once(text, VERDICT_SELECT_TAIL, `${VERDICT_SELECT_TAIL.slice(0, -1)},
+       (SELECT sk.complete FROM slot_keys AS sk) AS slot_keys_complete
+`);
+}
+/** VERDICT_PAGE with the set-based slot read ($5: the page's slot keys from SLOT_KEYS_PAGE). Opt-in: ExportOptions.slotRead. */
+export const VERDICT_PAGE_SLOT_SET = slotSetVerdict(VERDICT_PAGE);
+
+/**
+ * The slot keys VERDICT_PAGE_SLOT_SET needs for a page: the native slot of every body-accepted ACK decision of the
+ * page's candidate stages' claims ($1 org scope, $2 stage keys, as VERDICT_PAGE's \`cand\`). One row, \`keys\`. Empty
+ * when the lazy policy is absent (VERDICT_PAGE_SLOT_SET reads no decision then either).
+ */
+export const SLOT_KEYS_PAGE = `
+SELECT coalesce(array_agg(DISTINCT ad.native_key_sha256), '{}'::text[]) AS keys
+  FROM sessions.ingest_lazy_ack_decisions AS ad
+ WHERE ad.body_accepted
+   AND EXISTS (SELECT 1 FROM sessions.ingest_lazy_policy AS lp WHERE lp.singleton)
+   AND ad.claim_token IN (
+    SELECT s.claim_token${CANDIDATE_FROM}
+     AND ($1::text[] IS NULL OR o.org_id = ANY($1::text[]))
+     AND s.stage_key = ANY($2::text[]))`;
+
 /**
  * `fn` over `items`, at most `limit` at a time. On the first throw no new item starts, and every item already started
  * settles before that first error is rethrown: nothing of this call is still running when it returns or throws.
@@ -676,6 +791,15 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
     } catch { /* diagnostics only: never fails the run */ }
   };
   const prefetch = opts.prefetch ?? true;
+  const slotRead = opts.slotRead ?? "probe";
+  if (slotRead !== "probe" && slotRead !== "set") throw new Error("export_slot_read_invalid");
+  const slotSet = slotRead === "set";
+  // The page's slot keys travel as one bound array (64 characters a record): bounded, so a mistyped page size cannot
+  // turn it into a statement parameter of hundreds of megabytes.
+  if (slotSet && pageSize > EXPORT_SLOT_SET_MAX_PAGE) throw new Error("export_slot_read_page_size");
+  const ioConcurrency = opts.ioConcurrency;
+  if (ioConcurrency !== undefined && (!slotSet || !Number.isInteger(ioConcurrency) || ioConcurrency < 1 || ioConcurrency > 1000)) throw new Error("export_io_concurrency_invalid");
+  let ioConcurrencyRefused = false;
   const sleep = (ms: number) => timed("retry_sleep", () => baseSleep(ms));
   // Every read of the run, the lease's included, is bounded in time (timedReads); writes are not.
   const timedStore = timedReads(opts.store, requestTimeoutMs);
@@ -710,7 +834,21 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
       const ro = (await query("sql_show", "SHOW transaction_read_only")).rows[0]?.transaction_read_only;
       if (ro !== "on") throw new Error("export_not_read_only");
       await query("sql_set", `SET LOCAL statement_timeout = ${statementTimeoutMs}`);
-      if (orgScope) await query("sql_set", "SET LOCAL plan_cache_mode = force_custom_plan");
+      // The set read's bound array is only as good as the plan made for it: always a custom plan then.
+      if (orgScope || slotSet) await query("sql_set", "SET LOCAL plan_cache_mode = force_custom_plan");
+      if (ioConcurrency !== undefined && !ioConcurrencyRefused) {
+        // In a savepoint: a server that does not allow the setting (a managed role, or a platform without read-ahead)
+        // must not cost the transaction. Tried once per run; refused, the server's own value stays.
+        await query("sql_set", "SAVEPOINT export_io");
+        try {
+          await query("sql_set", `SET LOCAL effective_io_concurrency = ${ioConcurrency}`);
+          await query("sql_set", "RELEASE SAVEPOINT export_io");
+        } catch {
+          ioConcurrencyRefused = true;
+          await query("sql_set", "ROLLBACK TO SAVEPOINT export_io");
+          try { progress(EXPORT_IO_CONCURRENCY_REFUSED); } catch { /* diagnostics only: never fails the run */ }
+        }
+      }
       return await work();
     } finally {
       await query("sql_rollback", "ROLLBACK").catch(() => {});
@@ -985,7 +1123,13 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
       const rows = (await timed("wall_verdict", () => readOnly(async () => {
         const t0 = clock();
         try {
-          return await sql.query(scopedExportSql(VERDICT_PAGE, orgScope !== null), [orgScope, page.map((r) => String(r.stage_key)), nhpOrgs, nhpAge]);
+          const stageKeys = page.map((r) => String(r.stage_key));
+          if (!slotSet) return await sql.query(scopedExportSql(VERDICT_PAGE, orgScope !== null), [orgScope, stageKeys, nhpOrgs, nhpAge]);
+          // The page's slot keys, then the verdict over them: two statements of ONE repeatable-read snapshot (both are
+          // this page's verdict cost, so both are in its sample).
+          const keys = (await sql.query(scopedExportSql(SLOT_KEYS_PAGE, orgScope !== null), [orgScope, stageKeys])).rows[0]?.keys;
+          if (!Array.isArray(keys) || !keys.every((k) => typeof k === "string")) throw new ExportError("export_slot_keys_unreadable");
+          return await sql.query(scopedExportSql(VERDICT_PAGE_SLOT_SET, orgScope !== null), [orgScope, stageKeys, nhpOrgs, nhpAge, keys]);
         } finally {
           verdictMs = Math.round(clock() - t0);
           addPhase("sql_verdict", verdictMs);
@@ -1000,6 +1144,8 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
         verdictSums.users += pageUsers.size;
         verdictSums.ms += verdictMs;
       }
+      // A slot key the verdict needed was not passed: the page was not judged on complete data. Stop before writing it.
+      if (slotSet && rows.some((r) => r.slot_keys_complete !== true)) throw new ExportError("export_slot_keys_incomplete");
       // The v2 gate turned off mid-export: stop before writing this page.
       if (rows.some((r) => r.v2 !== true)) throw new ExportError("export_claim_sessions_gate_off");
       if (prefetch && p + 1 < totalPages) {
