@@ -4,7 +4,7 @@
 #   dispatches (every dispatch's argv), extra_runs.json (runs created outside the runner, newest last).
 # Switches (files): fail_var_read, fail_stop_read, concurrent_writer, edit_before_write, dispatch_fail,
 #   dispatch_fail_after_create, no_url, foreign_actor, busy, secret_delete_fail, secret_set_fail_<env>, stale_quiet,
-#   late_start, env_gate, queue_during_write, no_logs, no_artifact, foreign_log_receipt, receipt_<mode>, conclusion_<mode>. Receipt placeholders: __RUN__, __SHA__, __STOP__ (the
+#   late_start, env_gate, queue_during_write, no_logs, no_artifact, foreign_log_receipt, wrong_binding_log, receipt_<mode>, conclusion_<mode>. Receipt placeholders: __RUN__, __SHA__, __STOP__ (the
 #   stop_deploy_run input), __QUIET__ (the quiet_run input), __NOWMS__ (now in epoch ms; 1000 s earlier with
 #   stale_quiet). busy_<workflow file>_<state>: the run count need_idle_all reads; fail_idle_read: that read fails.
 set -u
@@ -105,6 +105,8 @@ PY
       if [ -e "$F/foreign_log_receipt" ]; then   # a malformed line and another run's receipt in the log; the artifact is right
         printf 'job\tstep\tT backlog_ops_receipt {not json\n' >> "$F/runs/$id.log"
         printf 'job\tstep\tT backlog_ops_receipt %s\n' "$(sed "s/\"run\":\"$id\"/\"run\":\"1\"/" "$F/runs/$id.receipt")" >> "$F/runs/$id.log"
+      elif [ -e "$F/wrong_binding_log" ]; then   # the log's receipt matches the envelope but names another stop run
+        printf 'job\tstep\tT backlog_ops_receipt %s\n' "$(sed 's/"stop_deploy_run":"[0-9]*"/"stop_deploy_run":"7"/' "$F/runs/$id.receipt")" >> "$F/runs/$id.log"
       else printf 'job\tstep\tT backlog_ops_receipt %s\n' "$(cat "$F/runs/$id.receipt")" >> "$F/runs/$id.log"; fi
     fi
     if [ "$wf" != backlog-ops.yml ] && [ "$mode" = deploy ]; then

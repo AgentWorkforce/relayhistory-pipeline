@@ -85,7 +85,10 @@ result is already recorded refuses before acting. A phase whose intent has no re
 `record <key> <run id|none>`:
 
 - if the attempt's run id is known, only that run can be recorded (verified, awaited, receipt-checked), never `none`;
-- if no run id is known, `none` is accepted only when GitHub refused the dispatch with a 4xx, at least 120 s have
+- if the attempt stopped before any request left the host (a pre-dispatch refusal: `main` moved, or a run queued in
+  the shared group, which can happen after a plan phase's idempotent stop-list write), the runner records
+  `<key>_not_sent` and `none` is accepted at once; rerun the phase;
+- otherwise, if no run id is known, `none` is accepted only when GitHub refused the dispatch with a 4xx, at least 120 s have
   passed since the intent, and a complete run listing (paged back past the intent, minus 60 s for skew) shows no run
   with that phase's title. Otherwise the attempt stays **held**: a run is never adopted by inference (stop and
   unstop plans share a title) and an uncertain dispatch is never replayed. To get out of a held attempt, abort the
@@ -97,6 +100,12 @@ result is already recorded refuses before acting. A phase whose intent has no re
 
 After `cleanup` (complete or aborted) the chain is closed and every phase but `preflight` refuses; a successor's
 open cohort is never touched by it.
+
+Evidence of a run (its receipt) is fetched without destroying what is held: new material is staged beside the old,
+and a receipt is used only when its whole envelope (contract, workflow mode, sha, run id, scope and, for
+`marker-execute`, the dispatched `stop_deploy_run` and `quiet_run`) belongs to this exact dispatch, from the log's
+receipt lines or else the run's artifact. Held material that does not belong is set aside as
+`*.json.rejected.<time>` for inspection and never counted.
 
 ## Binding the attestations
 
