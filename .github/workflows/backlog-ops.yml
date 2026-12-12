@@ -18,6 +18,13 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('backlog ops {0
 # dispatcher's ATTEST clause naming the scope id; the tool proves SQL unmoved, the revision layout and the re-arm
 # sweeper from the BACKLOG_OPS_REARM_* configuration; docs/backlog-ops-workflow.md "The marker without the hold").
 # Empty-ledger marker runs omit both backfills and prove the scoped SQL ledger has no backlog or backfill state.
+# marker-execute also binds stop_deploy_run (the deploy that stopped the scope's HTTP admission, checked as for
+# admission-quiet-dry) and quiet_run (a fresh passing admission-quiet-dry of this workflow on the same stop), typed as
+# STOP <s> QUIET <q> before ATTEST: this job downloads the readback and the quiet receipt, and the credential step,
+# right before the marker tool starts, proves the stop still in force and the live INGEST_S3_FENCE_MIRROR on (the
+# execute environment's read-only SECRET BACKLOG_OPS_CLOUDFLARE_READ_TOKEN, refused while unset; and this job's
+# GITHUB_TOKEN; neither reaches the tool), and again after it (a failure then is bound into the receipt with
+# reconcile_required).
 # The optional org scope is the
 # environment SECRET BACKLOG_OPS_ORGS (a secret, not a variable, so this public repository's logs mask it): unset or
 # empty runs every org; an execute refuses unless its bound runs carry the same scope (src/session-ingest/backlog-ops.ts).
@@ -94,15 +101,19 @@ on:
         type: string
         default: ""
       stop_deploy_run:
-        description: admission-quiet-dry only (required) - the successful deploy-private-ingest-worker deploy run (under 24h old) that stopped admission; stop_at is its live readback's createdOn; empty otherwise
+        description: admission-quiet-dry and marker-execute only (required) - the successful deploy-private-ingest-worker deploy run (under 24h old) that stopped admission; stop_at is its live readback's createdOn; empty otherwise
         type: string
         default: ""
       quiet_seconds:
         description: admission-quiet-dry only - seconds between the two reads (300-1800, digits); empty = 600
         type: string
         default: ""
+      quiet_run:
+        description: marker-execute only (required) - a successful admission-quiet-dry run of this workflow at the same sha, by the same dispatcher, on the same stop_deploy_run, its last read under 10 min old when the marker writes; empty otherwise
+        type: string
+        default: ""
       confirmation:
-        description: 'Execute: <MODE uppercase> <sha> DRY <dry_run> [BACKFILL <backfill_run>] [FULL <full_backfill_run>] [EXPORT <export_run>] [REMATERIALIZE] [VERIFY_AFTER] (catch-up: BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry_run> FULL <full_backfill_run>; marker: MARKER-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> ATTEST <scope id from the marker-dry receipt> worker_http_admission_off,control_mirror_on; empty-ledger marker: omit BACKFILL and FULL, add EMPTY-LEDGER before ATTEST). Dry modes: empty'
+        description: 'Execute: <MODE uppercase> <sha> DRY <dry_run> [BACKFILL <backfill_run>] [FULL <full_backfill_run>] [EXPORT <export_run>] [REMATERIALIZE] [VERIFY_AFTER] (catch-up: BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry_run> FULL <full_backfill_run>; marker: MARKER-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> STOP <stop_deploy_run> QUIET <quiet_run> ATTEST <scope id from the marker-dry receipt> worker_http_admission_off,control_mirror_on; empty-ledger marker: omit BACKFILL and FULL, add EMPTY-LEDGER before STOP). Dry modes: empty'
         type: string
         default: ""
   pull_request:
@@ -190,6 +201,7 @@ env:
   BACKLOG_OPS_SLOT_PACE_MS: ${{ inputs.slot_pace_ms }}
   BACKLOG_OPS_STOP_DEPLOY_RUN: ${{ inputs.stop_deploy_run }}
   BACKLOG_OPS_QUIET_SECONDS: ${{ inputs.quiet_seconds }}
+  BACKLOG_OPS_QUIET_RUN: ${{ inputs.quiet_run }}
   BACKLOG_OPS_CONFIRMATION: ${{ inputs.confirmation }}
 
 jobs:
@@ -280,7 +292,8 @@ jobs:
       - name: Recheck live gates and the recorded environment approval
         id: recheck
         # Also writes revisions_since_ms (FULL's created_at minus the catch-up margin) whenever full_backfill_run is bound,
-        # and, for admission-quiet-dry, the stop deploy's stop_run_created_ms / stop_run_updated_ms / stop_run_sha.
+        # and, for admission-quiet-dry and marker-execute, the stop deploy's stop_run_created_ms / stop_run_updated_ms /
+        # stop_run_sha.
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: bun scripts/backlog-ops-github.ts --approved
@@ -311,14 +324,23 @@ jobs:
           repository: ${{ github.repository }}
           run-id: ${{ inputs.full_backfill_run }}
           github-token: ${{ github.token }}
-      - name: Download the stop deploy's live readback (admission-quiet-dry)
-        if: inputs.mode == 'admission-quiet-dry'
+      - name: Download the stop deploy's live readback (admission-quiet-dry, marker-execute)
+        if: inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute'
         uses: actions/download-artifact@v4
         with:
           name: private-ingest-readback
           path: ${{ runner.temp }}/backlog-ops-bound/stop
           repository: ${{ github.repository }}
           run-id: ${{ inputs.stop_deploy_run }}
+          github-token: ${{ github.token }}
+      - name: Download the bound quiet observation's receipt (marker-execute)
+        if: inputs.mode == 'marker-execute'
+        uses: actions/download-artifact@v4
+        with:
+          name: backlog-ops-receipt
+          path: ${{ runner.temp }}/backlog-ops-bound/quiet
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.quiet_run }}
           github-token: ${{ github.token }}
       - name: Download the bound export's receipt (drain-execute)
         if: inputs.mode == 'drain-execute'
@@ -343,10 +365,12 @@ jobs:
         env:
           SUPABASE_MIGRATION_OWNER_URL: ${{ (startsWith(inputs.mode, 'backfill-') || startsWith(inputs.mode, 'export-') || startsWith(inputs.mode, 'marker-') || inputs.mode == 'presence-dry' || inputs.mode == 'admission-quiet-dry') && secrets.SUPABASE_MIGRATION_OWNER_URL || '' }}
           SESSION_PRESENCE_SESSION: ${{ inputs.mode == 'presence-dry' && secrets.SESSION_PRESENCE_SESSION || '' }}
-          # admission-quiet-dry's live stop check: a read-only Cloudflare token (Workers Scripts: Read) and this job's
-          # GITHUB_TOKEN (actions: read). Never passed to the tool child (its environment is an allowlist).
-          BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: ${{ inputs.mode == 'admission-quiet-dry' && secrets.BACKLOG_OPS_CLOUDFLARE_READ_TOKEN || '' }}
-          GITHUB_TOKEN: ${{ inputs.mode == 'admission-quiet-dry' && github.token || '' }}
+          # admission-quiet-dry's and marker-execute's live stop check: a read-only Cloudflare token (Workers Scripts:
+          # Read; each mode's own environment's secret, so marker-execute needs it on session-backlog-execute and refuses
+          # while it is unset) and this job's GITHUB_TOKEN (actions: read). Never passed to the tool child (its
+          # environment is an allowlist).
+          BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute') && secrets.BACKLOG_OPS_CLOUDFLARE_READ_TOKEN || '' }}
+          GITHUB_TOKEN: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute') && github.token || '' }}
           BACKLOG_OPS_BUCKET: ${{ vars.BACKLOG_OPS_BUCKET }}
           BACKLOG_OPS_REGION: ${{ vars.BACKLOG_OPS_REGION }}
           BACKLOG_OPS_KMS_KEY_ARN: ${{ vars.BACKLOG_OPS_KMS_KEY_ARN }}
@@ -371,7 +395,8 @@ jobs:
           BACKLOG_OPS_REVISIONS_SINCE_MS: ${{ steps.recheck.outputs.revisions_since_ms }}
           # The marker's catch-up created_at: the recheck gate step's output (from the GitHub API), never an input.
           BACKLOG_OPS_CATCHUP_CREATED_MS: ${{ steps.recheck.outputs.catchup_created_ms }}
-          # The stop deploy's window and commit (admission-quiet-dry): the recheck gate step's outputs, never inputs.
+          # The stop deploy's window and commit (admission-quiet-dry, marker-execute): the recheck gate step's outputs,
+          # never inputs.
           BACKLOG_OPS_STOP_RUN_CREATED_MS: ${{ steps.recheck.outputs.stop_run_created_ms }}
           BACKLOG_OPS_STOP_RUN_UPDATED_MS: ${{ steps.recheck.outputs.stop_run_updated_ms }}
           BACKLOG_OPS_STOP_RUN_SHA: ${{ steps.recheck.outputs.stop_run_sha }}

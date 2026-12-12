@@ -103,7 +103,7 @@
  * drain writes nothing of an org without one):
  *   marker-dry      BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run>     (no confirmation)
  *   marker-execute  DRY <marker-dry run> BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run>
- *                   ATTEST <scope id> worker_http_admission_off,control_mirror_on
+ *                   STOP <stop_deploy_run> QUIET <quiet_run> ATTEST <scope id> worker_http_admission_off,control_mirror_on
  * BACKFILL is a catch-up only (never a refresh or a full run): under BACKLOG_OPS_FRESH_BACKFILL_MS old, created after
  * FULL, its receipt all three sections complete, failed 0 each and its t equal to the gate's; FULL a backfill-execute
  * under BACKLOG_OPS_BINDING_MAX_AGE_MS old; both exactly the run's scope of 1–64 orgs.
@@ -114,7 +114,25 @@
  * run's scope id (`orgs_<32 hex>`, as the marker-dry receipt's `scope` shows; the credential step refuses another,
  * backlog_ops_marker_attest_scope), and is the pinned human dispatcher's word for the two deployment facts the tool
  * cannot read: the Worker's HTTP admission stopped for the scope with its queue drained and turns on neon, and
- * INGEST_S3_FENCE_MIRROR on, both since before the catch-up was dispatched; the receipt records them. The tool PROVES
+ * INGEST_S3_FENCE_MIRROR on, both since before the catch-up was dispatched; the receipt records them.
+ * Live stop binding (marker-execute only; the empty-ledger and with-backlog variants alike): the protected job itself
+ * checks the present-tense part of that attestation right before the write, failing closed. The confirmation carries
+ * `STOP <stop_deploy_run> QUIET <quiet_run>` immediately before ATTEST (after EMPTY-LEDGER when present).
+ * stop_deploy_run is checked by the gate exactly as admission-quiet-dry's (its window as step outputs); quiet_run must
+ * be a successful admission-quiet-dry of this workflow at this sha by the same pinned dispatcher, created after the
+ * stop run, under BACKLOG_OPS_BINDING_MAX_AGE_MS old, with one unexpired receipt (backlog_ops_gate_quiet_run /
+ * _artifact). Before any credential the credential step derives the stop from the readback (backlogOpsStopAt) and
+ * verifies the quiet receipt (checkMarkerQuietReceipt: same scope, same stop run, stop_in_force, verdict pass over the
+ * whole scope, its stop_at the readback's, its read3_end under BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS old). After the
+ * role session and immediately before spawning the tool it proves the stop in force (admission-stop.ts: the live
+ * Worker is the readback's deployment and version, INGEST_HTTP_ADMISSION_STOPPED_ORGS names every scoped org, no later
+ * deploy) and the live INGEST_S3_FENCE_MIRROR exactly "on" (backlog_ops_stop_mirror), then re-checks the quiet
+ * receipt's age with a fresh clock. Any failure refuses with no write. After the tool exits it re-runs the live checks;
+ * a failure there is post-write evidence only, bound into the receipt (stop_in_force false, stop_refused, the tool's
+ * summary unchanged, reconcile_required true, exit nonzero). The token is the execute environment's own
+ * BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: until it is set there, every marker-execute refuses backlog_ops_stop_live_token.
+ * What stays the dispatcher's word: the queue drained, turns on neon, and both facts holding since before the
+ * catch-up. The tool PROVES
  * the rest (fence-authority-marker.ts): SQL unmoved since the catch-up (its input fingerprint re-read, and no control
  * since), the revision layout, and the re-arm sweeper (freshSweeperPass against the expectation in the protected
  * variables BACKLOG_OPS_REARM_*, backlogOpsRearmExpectation). It gets the read-only database URL (as the backfill
@@ -235,8 +253,21 @@ export const backlogOpsStopRunName = (sha: string) => `private-ingest deploy ${s
 export const BACKLOG_OPS_STOP_READBACK_ARTIFACT = "private-ingest-readback";
 export const BACKLOG_OPS_STOP_READBACK_FILE = "private-ingest-readback.json";
 export const BACKLOG_OPS_STOP_READBACK_STATUS = "PRIVATE_INGEST_LIVE_READBACK_PASS";
-/** The dry environment's secret holding a read-only Cloudflare token (Workers Scripts: Read) for the live stop check. */
+/**
+ * The secret holding a read-only Cloudflare token (Workers Scripts: Read) for the live stop check: the dry environment's
+ * for admission-quiet-dry, the execute environment's for marker-execute (header, "Marker": the live stop binding).
+ */
 export const BACKLOG_OPS_CLOUDFLARE_TOKEN_VAR = "BACKLOG_OPS_CLOUDFLARE_READ_TOKEN";
+/**
+ * marker-execute's live stop binding (header, "Marker"): the bound admission-quiet-dry receipt's read3_end (its last
+ * SQL read's end, tool clock) may be at most this old, checked at entry before any credential and again with a fresh
+ * clock immediately before the marker tool is spawned; and at most BACKLOG_OPS_MARKER_QUIET_SKEW_MS in the future
+ * (clock skew between the quiet run's runner and this one).
+ */
+export const BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS = 10 * 60 * 1000;
+export const BACKLOG_OPS_MARKER_QUIET_SKEW_MS = 60_000;
+/** The modes that bind a stop deploy (stop_deploy_run) and check its live stop: admission-quiet-dry and marker-execute. */
+export const bindsStopDeploy = (mode: BacklogOpsMode) => isAdmissionQuiet(mode) || mode === "marker-execute";
 
 const SHA40 = /^[0-9a-f]{40}$/u;
 const RUN_ID = /^[1-9][0-9]{0,19}$/u;
@@ -316,10 +347,15 @@ export interface BacklogOpsDispatch {
    */
   verifyAfter?: boolean;
   /**
-   * admission-quiet-dry only (BACKLOG_OPS_STOP_DEPLOY_RUN, input stop_deploy_run; required): the
-   * deploy-private-ingest-worker run whose live readback dates the admission stop. Absent on every other mode.
+   * admission-quiet-dry and marker-execute only (BACKLOG_OPS_STOP_DEPLOY_RUN, input stop_deploy_run; required on both):
+   * the deploy-private-ingest-worker run whose live readback dates the admission stop. Absent on every other mode.
    */
   stopDeployRun?: string;
+  /**
+   * marker-execute only (BACKLOG_OPS_QUIET_RUN, input quiet_run; required): a successful admission-quiet-dry run of this
+   * workflow at this sha that bound the same stop deploy (header, "Marker"). Absent on every other mode.
+   */
+  quietRun?: string;
   /** admission-quiet-dry only (BACKLOG_OPS_QUIET_SECONDS, input quiet_seconds): default 600, 300..1800. */
   quietSeconds?: number;
   confirmation: string;
@@ -327,7 +363,7 @@ export interface BacklogOpsDispatch {
 
 /** The typed binding an execute must carry, exactly. */
 export function backlogOpsConfirmation(d: Pick<BacklogOpsDispatch, "mode" | "sha" | "dryRun" | "backfillRun" | "exportRun"> &
-  Partial<Pick<BacklogOpsDispatch, "fullBackfillRun" | "attestScope" | "rematerialize" | "verifyAfter">>): string {
+  Partial<Pick<BacklogOpsDispatch, "fullBackfillRun" | "attestScope" | "rematerialize" | "verifyAfter" | "stopDeployRun" | "quietRun">>): string {
   return [d.mode.toUpperCase(), d.sha, "DRY", d.dryRun,
     ...(d.backfillRun ? ["BACKFILL", d.backfillRun] : []), ...(d.fullBackfillRun ? ["FULL", d.fullBackfillRun] : []),
     ...(d.exportRun ? ["EXPORT", d.exportRun] : []),
@@ -337,6 +373,8 @@ export function backlogOpsConfirmation(d: Pick<BacklogOpsDispatch, "mode" | "sha
     ...(d.verifyAfter === true && d.mode === "drain-execute" ? ["VERIFY_AFTER"] : []),
     // The marker's deployment attestations, typed by the dispatcher (fence-authority-marker.ts MARKER_ATTESTATIONS).
     ...(d.mode === "marker-execute" && !d.backfillRun && !d.fullBackfillRun ? ["EMPTY-LEDGER"] : []),
+    // The stop deploy and the quiet observation the credential step re-proves live before the write (header, "Marker").
+    ...(d.mode === "marker-execute" ? ["STOP", d.stopDeployRun ?? "", "QUIET", d.quietRun ?? ""] : []),
     ...(d.mode === "marker-execute" ? ["ATTEST", d.attestScope ?? "", MARKER_ATTEST_CLAUSE] : [])].join(" ");
 }
 
@@ -354,7 +392,8 @@ export function backlogOpsDispatch(
     fullBackfillRun = env.BACKLOG_OPS_FULL_BACKFILL_RUN ?? "", confirmation = env.BACKLOG_OPS_CONFIRMATION ?? "",
     slotsReadRaw = env.BACKLOG_OPS_SLOTS_READ ?? "", slotPaceRaw = env.BACKLOG_OPS_SLOT_PACE_MS ?? "",
     rematerializeRaw = env.BACKLOG_OPS_REMATERIALIZE ?? "", verifyAfterRaw = env.BACKLOG_OPS_VERIFY_AFTER ?? "",
-    stopDeployRaw = env.BACKLOG_OPS_STOP_DEPLOY_RUN ?? "", quietRaw = env.BACKLOG_OPS_QUIET_SECONDS ?? "";
+    stopDeployRaw = env.BACKLOG_OPS_STOP_DEPLOY_RUN ?? "", quietRaw = env.BACKLOG_OPS_QUIET_SECONDS ?? "",
+    quietRunRaw = env.BACKLOG_OPS_QUIET_RUN ?? "";
   if (!(BACKLOG_OPS_MODES as readonly string[]).includes(mode) || !SHA40.test(sha)) refuse("backlog_ops_inputs");
   const m = mode as BacklogOpsMode, tool = toolOf(m), execute = isExecute(m);
   if (execute && enabled !== true) refuse("backlog_ops_dormant");
@@ -388,26 +427,31 @@ export function backlogOpsDispatch(
   if (!(verifyAfterRaw === "" || (verifyAfterRaw === "on" && m === "drain-execute" && budget === null))) refuse("backlog_ops_verify_after");
   const verifyAfter = verifyAfterRaw === "on";
   // admission-quiet-dry: the stop deploy's run id (required; digits only, so never a typed time) and the quiet window
-  // (digits, 300..1800; empty = 600). Every other mode must leave both empty.
-  const quiet = isAdmissionQuiet(m);
-  if (quiet ? !RUN_ID.test(stopDeployRaw) : stopDeployRaw !== "") refuse("backlog_ops_stop_deploy_run");
+  // (digits, 300..1800; empty = 600). marker-execute: the stop deploy too (required) and its quiet run (required).
+  // Every other mode must leave all three empty.
+  const quiet = isAdmissionQuiet(m), markerExecute = m === "marker-execute";
+  if (bindsStopDeploy(m) ? !RUN_ID.test(stopDeployRaw) : stopDeployRaw !== "") refuse("backlog_ops_stop_deploy_run");
   if (quietRaw !== "" && (!quiet || !/^[1-9][0-9]{2,3}$/u.test(quietRaw) || Number(quietRaw) < BACKLOG_OPS_QUIET_MIN_SECONDS ||
       Number(quietRaw) > BACKLOG_OPS_QUIET_MAX_SECONDS))
     refuse("backlog_ops_quiet_seconds");
-  const runs = [dryRun, backfillRun, exportRun, fullBackfillRun].filter((r) => r !== "");
+  if (markerExecute ? !RUN_ID.test(quietRunRaw) : quietRunRaw !== "") refuse("backlog_ops_quiet_run");
+  // The quiet run is a run of this workflow: never also one of the other bindings. (The stop deploy is another
+  // workflow's run, checked by path in the gate.)
+  const runs = [dryRun, backfillRun, exportRun, fullBackfillRun, quietRunRaw].filter((r) => r !== "");
   if (new Set(runs).size !== runs.length) refuse("backlog_ops_bindings");
   // marker-execute: the ATTEST clause's scope id, read from the confirmation (the gate has no scope secret); the whole
   // confirmation is then compared exactly, and the credential step compares the id with the run's scope.
   let attestScope: string | null = null;
-  if (m === "marker-execute") {
-    const at = / ATTEST (orgs_[0-9a-f]{32}) [^ ]+$/u.exec(confirmation);
+  if (markerExecute) {
+    const at = / STOP [1-9][0-9]{0,19} QUIET [1-9][0-9]{0,19} ATTEST (orgs_[0-9a-f]{32}) [^ ]+$/u.exec(confirmation);
     if (!at) refuse("backlog_ops_confirmation");
     attestScope = at[1]!;
   }
   const d: BacklogOpsDispatch = { mode: m, sha, dryRun: execute ? dryRun : null, backfillRun: wantsBackfill ? backfillRun : null,
     exportRun: wantsExport ? exportRun : null, fullBackfillRun: fullBackfillRun === "" ? null : fullBackfillRun, maxObjects: budget, slotsRead, slotPaceMs,
     attestScope, confirmation, ...(rematerialize ? { rematerialize: true } : {}), ...(verifyAfter ? { verifyAfter: true } : {}),
-    ...(quiet ? { stopDeployRun: stopDeployRaw, quietSeconds: quietRaw === "" ? BACKLOG_OPS_QUIET_DEFAULT_SECONDS : Number(quietRaw) } : {}) };
+    ...(quiet ? { stopDeployRun: stopDeployRaw, quietSeconds: quietRaw === "" ? BACKLOG_OPS_QUIET_DEFAULT_SECONDS : Number(quietRaw) } : {}),
+    ...(markerExecute ? { stopDeployRun: stopDeployRaw, quietRun: quietRunRaw } : {}) };
   if (execute ? confirmation !== backlogOpsConfirmation(d) : confirmation !== "") refuse("backlog_ops_confirmation");
   return d;
 }
@@ -630,16 +674,17 @@ export function backlogOpsRearm(env: Record<string, string | undefined>, d: Pick
 }
 
 /**
- * The stop deploy's window (admission-quiet-dry only): the gate's step outputs from the GitHub API, never dispatch
- * inputs. BACKLOG_OPS_STOP_RUN_CREATED_MS and BACKLOG_OPS_STOP_RUN_UPDATED_MS (epoch ms, created < updated <= now) and
- * BACKLOG_OPS_STOP_RUN_SHA (its head sha). Every other mode refuses any of them set (backlog_ops_stop_unexpected).
+ * The stop deploy's window (admission-quiet-dry and marker-execute only): the gate's step outputs from the GitHub API,
+ * never dispatch inputs. BACKLOG_OPS_STOP_RUN_CREATED_MS and BACKLOG_OPS_STOP_RUN_UPDATED_MS (epoch ms, created <
+ * updated <= now) and BACKLOG_OPS_STOP_RUN_SHA (its head sha). Every other mode refuses any of them set
+ * (backlog_ops_stop_unexpected).
  */
 export interface BacklogOpsStopWindow { createdMs: number; updatedMs: number; sha: string }
 const STOP_VARS = ["BACKLOG_OPS_STOP_RUN_CREATED_MS", "BACKLOG_OPS_STOP_RUN_UPDATED_MS", "BACKLOG_OPS_STOP_RUN_SHA"] as const;
 const EPOCH_MS = /^[1-9][0-9]{0,15}$/u;
 export function backlogOpsStopWindow(env: Record<string, string | undefined>, d: Pick<BacklogOpsDispatch, "mode">, now = Date.now()): BacklogOpsStopWindow | null {
   const v = Object.fromEntries(STOP_VARS.map((k) => [k, env[k] ?? ""])) as Record<(typeof STOP_VARS)[number], string>;
-  if (!isAdmissionQuiet(d.mode)) {
+  if (!bindsStopDeploy(d.mode)) {
     if (STOP_VARS.some((k) => v[k] !== "")) refuse("backlog_ops_stop_unexpected");
     return null;
   }
@@ -678,14 +723,15 @@ export function backlogOpsStopAtFromReadback(raw: string, w: BacklogOpsStopWindo
 }
 
 /**
- * The read-only Cloudflare token for the live stop check (admission-quiet-dry only; the workflow passes the dry
- * environment's secret BACKLOG_OPS_CLOUDFLARE_READ_TOKEN to the credential step for that mode alone, never to the
- * tool). Missing or misshapen refuses backlog_ops_stop_live_token; any other mode must see it empty
- * (backlog_ops_stop_live_token_unexpected). The value is never in an error.
+ * The read-only Cloudflare token for the live stop check (admission-quiet-dry and marker-execute only; the workflow
+ * passes the mode's environment's secret BACKLOG_OPS_CLOUDFLARE_READ_TOKEN to the credential step for those modes
+ * alone, never to the tool). Missing or misshapen refuses backlog_ops_stop_live_token (so a marker-execute fails closed
+ * until the execute environment holds one); any other mode must see it empty (backlog_ops_stop_live_token_unexpected).
+ * The value is never in an error.
  */
 export function backlogOpsCloudflareToken(env: Record<string, string | undefined>, d: Pick<BacklogOpsDispatch, "mode">): string | null {
   const raw = (env[BACKLOG_OPS_CLOUDFLARE_TOKEN_VAR] ?? "").trim();
-  if (!isAdmissionQuiet(d.mode)) {
+  if (!bindsStopDeploy(d.mode)) {
     if (raw !== "") refuse("backlog_ops_stop_live_token_unexpected");
     return null;
   }
@@ -818,25 +864,74 @@ export interface BacklogOpsReceipt {
   verified?: boolean;
   /** Marker modes only: the catch-up and FULL runs this run bound (a marker-execute must bind exactly its dry's pair). */
   bound_runs?: { backfill: string; full: string };
-  /** admission-quiet-dry only: the deploy-private-ingest-worker run its stop_at came from (a run id, digits only). */
+  /**
+   * admission-quiet-dry and marker-execute only: the deploy-private-ingest-worker run its stop came from (a run id,
+   * digits only).
+   */
   stop_deploy_run?: string;
+  /** marker-execute only: the admission-quiet-dry run it bound (a run id, digits only). */
+  quiet_run?: string;
   /** admission-quiet-dry only: what the run is, always "quiet_observation" (a point-in-time observation, never a fence). */
   gate?: "quiet_observation";
   /**
-   * admission-quiet-dry only: whether the live stop still covered the scope after the tool's last read (admission-stop.ts), and the
-   * fixed refusal code when not. False makes the run fail whatever the tool's verdict.
+   * admission-quiet-dry and marker-execute only: whether the live stop (and, for the marker, the fence mirror) still
+   * held after the tool exited (admission-stop.ts), and the fixed refusal code when not. False makes the run fail
+   * whatever the tool reported.
    */
   stop_in_force?: boolean;
   stop_refused?: string;
+  /**
+   * marker-execute only, and only when the after-tool live check failed: the tool may have written markers while the
+   * stop or the mirror was not what it attested, so the summary (written / present counts) is kept exactly as the tool
+   * reported it and the run must be reconciled by hand; a retry never assumes zero writes.
+   */
+  reconcile_required?: true;
   exitCode: number;
   summary: unknown;
 }
 
-/** admission-quiet-dry: the after-read-2 stop check's outcome bound into the receipt (null: it held). */
+/**
+ * admission-quiet-dry (after its last read) and marker-execute (after the write): the after-tool live check's outcome
+ * bound into the receipt (null: it held). The summary is never touched; a marker-execute refusal also sets
+ * reconcile_required.
+ */
 export function backlogOpsWithStopInForce(r: BacklogOpsReceipt, refusal: string | null): BacklogOpsReceipt {
-  if (!isAdmissionQuiet(r.mode)) refuse("backlog_ops_stop_unexpected");
+  if (!bindsStopDeploy(r.mode)) refuse("backlog_ops_stop_unexpected");
   if (refusal !== null && !/^backlog_ops_[a-z0-9_]{1,40}$/u.test(refusal)) refusal = "backlog_ops_stop_live_failed";
-  return { ...r, stop_in_force: refusal === null, ...(refusal === null ? {} : { stop_refused: refusal }), exitCode: refusal === null ? r.exitCode : (r.exitCode || 1) };
+  return { ...r, stop_in_force: refusal === null, ...(refusal === null ? {} : { stop_refused: refusal }),
+    ...(refusal !== null && r.mode === "marker-execute" ? { reconcile_required: true as const } : {}),
+    exitCode: refusal === null ? r.exitCode : (r.exitCode || 1) };
+}
+
+/**
+ * marker-execute's bound admission-quiet-dry receipt (header, "Marker"), read from its downloaded artifact before any
+ * credential, and re-checked for age right before the tool is spawned (`now` is the caller's fresh clock reading). It
+ * must be this workflow's receipt of that run at this sha, the run's own scope, exit 0, gate quiet_observation, the
+ * same stop deploy with the stop still in force after its reads (backlog_ops_bound_quiet_receipt; scope:
+ * backlog_ops_bound_quiet_scope); verdict "pass" over exactly the scope's orgs (backlog_ops_bound_quiet_verdict); its
+ * stop_at the stop readback's createdOn (backlog_ops_bound_quiet_stop_at); and its read3_end no older than
+ * BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS and no more than BACKLOG_OPS_MARKER_QUIET_SKEW_MS ahead
+ * (backlog_ops_bound_quiet_stale). Returns read3_end.
+ */
+export function checkMarkerQuietReceipt(raw: string, expect: { sha: string; run: string; scope: string; scopeSize: number; stopDeployRun: string; stopAtMs: number },
+  now: number): number {
+  let r: Record<string, any> | null;
+  try { r = obj(JSON.parse(raw)); } catch { r = null; }
+  if (!r || r.contract !== BACKLOG_OPS_RECEIPT_CONTRACT || r.mode !== "admission-quiet-dry" || r.sha !== expect.sha || r.run !== expect.run ||
+      r.exitCode !== 0 || r.gate !== "quiet_observation" || r.stop_deploy_run !== expect.stopDeployRun || r.stop_in_force !== true ||
+      r.stop_refused !== undefined)
+    refuse("backlog_ops_bound_quiet_receipt");
+  if (typeof r.scope !== "string" || !/^orgs_[0-9a-f]{32}$/u.test(r.scope) || r.scope !== expect.scope) refuse("backlog_ops_bound_quiet_scope");
+  const s = obj(r.summary);
+  if (!s || s.verdict !== "pass" || s.gate !== "quiet_observation" || !Number.isSafeInteger(expect.scopeSize) || expect.scopeSize < 1 ||
+      s.orgs !== expect.scopeSize)
+    refuse("backlog_ops_bound_quiet_verdict");
+  if (!Number.isSafeInteger(s.stop_at) || !Number.isSafeInteger(expect.stopAtMs) || s.stop_at !== expect.stopAtMs) refuse("backlog_ops_bound_quiet_stop_at");
+  const end = s.read3_end;
+  if (!Number.isSafeInteger(end) || end <= s.stop_at || !Number.isFinite(now) || now - end > BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS ||
+      end - now > BACKLOG_OPS_MARKER_QUIET_SKEW_MS)
+    refuse("backlog_ops_bound_quiet_stale");
+  return end;
 }
 
 /** Parse the tool's last stdout line into a counts-only receipt (or a refused one). */
@@ -870,7 +965,9 @@ export function backlogOpsReceipt(d: BacklogOpsDispatch, run: string, exitCode: 
     ...(d.verifyAfter === true && d.mode === "drain-execute" ? { verify_after: true as const, verified: proven } : {}),
     // The marker's bound pair (run ids, digits only), so its execute can require the same pair.
     ...(isMarker(d.mode) && d.backfillRun && d.fullBackfillRun ? { bound_runs: { backfill: d.backfillRun, full: d.fullBackfillRun } } : {}),
-    ...(quiet && d.stopDeployRun !== undefined && RUN_ID.test(d.stopDeployRun) ? { stop_deploy_run: d.stopDeployRun } : {}),
+    ...(bindsStopDeploy(d.mode) && d.stopDeployRun !== undefined && RUN_ID.test(d.stopDeployRun) ? { stop_deploy_run: d.stopDeployRun } : {}),
+    // marker-execute: the quiet observation it bound (header, "Marker").
+    ...(d.mode === "marker-execute" && d.quietRun !== undefined && RUN_ID.test(d.quietRun) ? { quiet_run: d.quietRun } : {}),
     ...(quiet ? { gate: "quiet_observation" as const } : {}), exitCode: effectiveExit, summary };
 }
 
