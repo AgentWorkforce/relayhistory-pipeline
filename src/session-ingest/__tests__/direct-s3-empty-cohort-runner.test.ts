@@ -9,7 +9,7 @@
  */
 import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -381,12 +381,16 @@ test("failed marker-execute evidence: a held receipt of another run (same stop/q
   const id = lastRun(), held = join(state, SCOPE, SHA, `marker-execute-${id}.json`);
   // A legacy/foreign receipt sits where this run's would be: other run id, same stop and quiet ids, made-up counts.
   const c = chain(), stop = /^stop_deploy=(\d+)$/m.exec(c)![1], quiet = /^marker_execute_quiet=(\d+)$/m.exec(c)![1];
-  writeFileSync(held, envelope("marker-execute", markerSummary("execute", { orgs_written: 99 }), { stop_deploy_run: stop, quiet_run: quiet,
-    stop_in_force: false, reconcile_required: true, exitCode: 1 }).replace(/__RUN__/g, "1").replace(/__SHA__/g, SHA));
+  const legacy = envelope("marker-execute", markerSummary("execute", { orgs_written: 99 }), { stop_deploy_run: stop, quiet_run: quiet,
+    stop_in_force: false, reconcile_required: true, exitCode: 1 }).replace(/__RUN__/g, "1").replace(/__SHA__/g, SHA);
+  writeFileSync(held, legacy);
   const r = run("record", "marker_execute", id);
   expect(r.err).toContain("no receipt bound to this exact dispatch");
   expect(r.err).not.toContain("written=99");
   expect(existsSync(held)).toBe(false);                                   // set aside, kept for inspection
+  const aside = readdirSync(join(state, SCOPE, SHA)).filter((n) => n.startsWith(`marker-execute-${id}.json.rejected.`));
+  expect(aside.length).toBe(1);
+  expect(readFileSync(join(state, SCOPE, SHA, aside[0]!), "utf8")).toBe(legacy);   // the exact bytes are retained
   expect(readFileSync(join(state, SCOPE, SHA, "journal.txt"), "utf8")).toContain("marker-execute run");
 });
 
