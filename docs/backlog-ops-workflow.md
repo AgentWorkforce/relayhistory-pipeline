@@ -470,8 +470,9 @@ closed: any missing, unreadable or mismatched input refuses before the tool star
 - **Immediately before the write** (after the role session, after every other read): the live Worker is still the
   readback's deployment and version (`backlog_ops_stop_superseded`). Its `INGEST_HTTP_ADMISSION_STOPPED_ORGS` names
   every scoped org (`backlog_ops_stop_scope`). Its plain-text `INGEST_S3_FENCE_MIRROR` is exactly `on`
-  (`backlog_ops_stop_mirror`; absent or anything else refuses). No later deploy succeeded or is unfinished
-  (`backlog_ops_stop_later_deploy`). Then the quiet receipt's age is checked again with a fresh clock reading
+  (`backlog_ops_stop_mirror`; absent or anything else refuses). No later `deploy-private-ingest-worker` deploy
+  attempt exists at all, whatever its status or conclusion (failed and cancelled included: it may have changed the
+  Worker before it ended; `backlog_ops_stop_later_deploy`). The gate applies the same rule. Then the quiet receipt's age is checked again with a fresh clock reading
   (`backlog_ops_bound_quiet_stale`): a receipt fresh at entry but expired by now refuses. Nothing is awaited between
   that check and the spawn. Any of these refuses the run with no write and no receipt.
 - **After the write.** The same live checks run again once the tool has exited. This is post-write evidence only: a
@@ -488,6 +489,20 @@ closed: any missing, unreadable or mismatched input refuses before the tool star
   (`backlog_ops_stop_live_token`) before any credential is read. The workflow passes it, and the job's
   `GITHUB_TOKEN`, to the credential step for `admission-quiet-dry` and `marker-execute` only; neither reaches the
   tool.
+- **Exclusion with ingest deploys (queue semantics).** The `marker-execute` job holds the deploy workflow's own
+  concurrency group, `private-ingest-production`, for its whole run, so no ingest plan or deploy runs while it verifies
+  and writes. GitHub keeps one running and at most one PENDING run per group, and a newly queued run CANCELS the
+  pending one (`cancel-in-progress: false` protects only the running member). So:
+  - a marker-execute queued behind a running plan or deploy can be cancelled by a later-queued plan or deploy (fail
+    closed: no marker written; rerun quiet and the execute);
+  - a pending plan or deploy (for example an approved recovery deploy waiting behind a running plan) is cancelled if
+    a marker-execute is queued after it. Its run shows conclusion `cancelled`; nothing redispatches it.
+  The queue owner (the executor running both the ingest deploys and the cohort, pipeline-3 today) accepts these
+  semantics and avoids them: the cohort runner dispatches `marker-execute` only when no ingest run is queued or in
+  progress, and no ingest plan or deploy is dispatched while a cohort's marker-execute is pending or running. If a
+  cancellation happens anyway: list the deploy workflow's recent runs for `cancelled`, decide whether that work is
+  still wanted against the live Worker (a readback), and re-plan it by hand. A cancelled deploy changed nothing only if
+  it never started its operator job; check its jobs before assuming so.
 
 ## Org scope
 
