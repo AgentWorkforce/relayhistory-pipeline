@@ -501,9 +501,9 @@ closed: any missing, unreadable or mismatched input refuses before the tool star
   `private-ingest-production` (ingest plans and deploys, and `marker-execute`) at a time: today pipeline-3, as
   AgentRelayBot on its host. A second dispatcher (another host, or `khaliqgant` by hand) must not dispatch into the
   group while a cohort is open, or it can silently cancel a pending run (for example a recovery deploy). pipeline-3
-  accepted these semantics for its own dispatches (relay receipt 257577918960230400). Acceptance by the accountable
-  owner of the queue, for pending recovery deploys in particular, is NOT yet recorded: until it is, treat this
-  exclusion as unaccepted and do not enable `marker-execute` dispatches.
+  accepted these semantics as executor for its own dispatches (relay receipts 257577918960230400, 257578028246892544).
+  The accountable owner of the queue, Khaliq, accepted them, replacement in both directions and manual re-plan
+  included, on 2026-12-12 ("Accept", #owner-decisions 257579007445561344).
   Required operator checks for every dispatch into the group, until a tool enforces them:
   1. **Pre-check**, immediately before dispatch: no run of `backlog-ops.yml` or `deploy-private-ingest-worker.yml` is
      `queued`, `in_progress`, `waiting` or `pending`; otherwise do not dispatch (this never creates the pending-
