@@ -16,7 +16,13 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 const SCRIPT_SRC = join(ROOT, "scripts/ops/direct-s3-empty-cohort.sh");
-let SCRIPT = "";   // a copy outside the git checkout, next to the offline seam file (the entry point has none)
+let SCRIPT = "";   // the tests' own copy, with its one fixed HOSTDIR line rewritten to a per-test directory
+const HOSTDIR_LINE = "HOSTDIR=/var/tmp/relayhistory-direct-s3-executor";
+function copyScript() {
+  const src = readFileSync(SCRIPT_SRC, "utf8");
+  if (src.split(HOSTDIR_LINE).length !== 2) throw new Error("the script's fixed HOSTDIR line moved");
+  writeFileSync(SCRIPT, src.replace(HOSTDIR_LINE, `HOSTDIR=${join(dir, "executor")}`)); chmodSync(SCRIPT, 0o755);
+}
 const FAKE_GH = readFileSync(join(ROOT, "src/session-ingest/__tests__/fixtures/direct-s3-fake-gh.sh"), "utf8");
 const SHA = "a".repeat(40);
 const ORGS = [
@@ -72,8 +78,7 @@ beforeEach(() => {
   for (const d of ["bin", "fake/vars", "fake/secrets", "fake/runs"]) mkdirSync(join(dir, d), { recursive: true });
   writeFileSync(join(dir, "bin/gh"), FAKE_GH); chmodSync(join(dir, "bin/gh"), 0o755);
   mkdirSync(join(dir, "runner")); SCRIPT = join(dir, "runner", "direct-s3-empty-cohort.sh");
-  writeFileSync(SCRIPT, readFileSync(SCRIPT_SRC)); chmodSync(SCRIPT, 0o755);
-  writeFileSync(join(dir, "runner", ".direct-s3-offline-test-executor-dir"), join(dir, "executor"));
+  copyScript();
   put("login", "AgentRelayBot"); put("main", SHA); put("next", "1000");
   put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR", "on");
   put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR.at", "2026-11-14T15:37:55Z");
@@ -297,8 +302,7 @@ test("marker-execute: the receipt must bind the dispatched stop and quiet runs, 
     rmSync(dir, { recursive: true, force: true }); mkdirSync(dir);                  // a fresh world per case
     for (const d of ["bin", "fake/vars", "fake/secrets", "fake/runs", "runner"]) mkdirSync(join(dir, d), { recursive: true });
     writeFileSync(join(dir, "bin/gh"), FAKE_GH); chmodSync(join(dir, "bin/gh"), 0o755);
-    writeFileSync(SCRIPT, readFileSync(SCRIPT_SRC)); chmodSync(SCRIPT, 0o755);
-    writeFileSync(join(dir, "runner", ".direct-s3-offline-test-executor-dir"), join(dir, "executor"));
+    copyScript();
     put("login", "AgentRelayBot"); put("main", SHA); put("next", "1000");
     put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR", "on"); put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR.at", "2026-11-14T15:37:55Z");
     put("vars/PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER", "true"); put(`vars/${STOP}`, OTHER);
@@ -331,14 +335,51 @@ test("idle: an old pending run in either workflow, or an unreadable count, block
   ok(run("stop-plan"));
 });
 
-test("the executor directory is not settable from the environment; the seam is refused inside a git checkout", () => {
-  rmSync(join(dir, "runner", ".direct-s3-offline-test-executor-dir"));
-  // Without the seam the fixed /var/tmp path is used: the test only checks the script does not read an env override.
+test("the shipped script's executor directory is fixed: no environment or neighbouring file can move it", () => {
   const src = readFileSync(SCRIPT_SRC, "utf8");
-  expect(src).not.toMatch(/DIRECT_S3_EXECUTOR_DIR/u);
-  writeFileSync(join(dir, "runner", ".direct-s3-offline-test-executor-dir"), join(dir, "executor"));
-  Bun.spawnSync(["git", "init", "-q", join(dir, "runner")]);
-  expect(run("preflight").err).toContain("inside a git checkout");
+  expect(src).toContain(`\n${HOSTDIR_LINE}\n`);
+  expect(src).not.toMatch(/DIRECT_S3_EXECUTOR_DIR|offline-test-executor-dir|HOSTDIR=\$\{/u);
+});
+
+test("idle is re-checked right before each dispatch: a run queued during the stop-list write blocks the plan", () => {
+  ok(run("scope"));
+  put("queue_during_write", "");
+  const r = run("stop-plan");
+  expect(r.err).toContain("deploy-private-ingest-worker.yml has 1 run(s) pending");
+  expect(dispatches()).toBe(0);
+});
+
+test("a failed marker-execute is classified from its evidence before the failure: reconcile, artifact fallback, missing evidence", () => {
+  const cases: Array<[string, () => void, string]> = [
+    ["reconcile receipt", () => { put("conclusion_marker-execute", "failure"); put("receipt_marker-execute", envelope("marker-execute",
+      markerSummary("execute"), { stop_deploy_run: "__STOP__", quiet_run: "__QUIET__", stop_in_force: false,
+        stop_refused: "backlog_ops_stop_mirror", reconcile_required: true, exitCode: 1 })); }, "reconcile_required"],
+    ["logs unavailable, artifact read", () => { put("conclusion_marker-execute", "failure"); put("no_logs", ""); put("receipt_marker-execute",
+      envelope("marker-execute", markerSummary("execute"), { stop_deploy_run: "__STOP__", quiet_run: "__QUIET__", stop_in_force: false,
+        stop_refused: "backlog_ops_stop_superseded", reconcile_required: true, exitCode: 1 })); }, "reconcile_required"],
+    ["no evidence at all", () => { put("conclusion_marker-execute", "failure"); put("no_logs", ""); put("no_artifact", ""); }, "receipt is unavailable"],
+  ];
+  for (const [, arrange, want] of cases) {
+    rmSync(dir, { recursive: true, force: true }); mkdirSync(dir);
+    for (const d of ["bin", "fake/vars", "fake/secrets", "fake/runs", "runner"]) mkdirSync(join(dir, d), { recursive: true });
+    writeFileSync(join(dir, "bin/gh"), FAKE_GH); chmodSync(join(dir, "bin/gh"), 0o755); copyScript();
+    put("login", "AgentRelayBot"); put("main", SHA); put("next", "1000");
+    put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR", "on"); put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR.at", "2026-11-14T15:37:55Z");
+    put("vars/PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER", "true"); put(`vars/${STOP}`, OTHER);
+    put("receipt_admission-quiet-dry", quietEnvelope()); put("receipt_marker-dry", envelope("marker-dry", markerSummary("dry_run")));
+    writeFileSync(cohort, ORGS.join("\n")); chmodSync(cohort, 0o600);
+    const { dry } = throughMarkerDry();
+    arrange();
+    const r = run("marker-execute", dry);
+    expect(r.err).toContain("RECONCILE");
+    expect(r.err).toContain(want);
+    expect(chain()).not.toContain("marker_execute=");
+    // The record path classifies the same way and never records success.
+    const rec = run("record", "marker_execute", lastRun());
+    expect(rec.err).toContain("RECONCILE");
+    expect(chain()).not.toContain("marker_execute=");
+    expect(run("unstop-plan").err).toContain("chain has no marker_execute");
+  }
 });
 
 test("unstop: needs a verified marker receipt, STOPPED_BY_MARKER=true and a readable stop list", () => {
