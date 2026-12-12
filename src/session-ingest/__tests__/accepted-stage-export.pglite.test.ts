@@ -1993,4 +1993,42 @@ describe("set-based slot read (slotRead: \"set\"): the same verdict, the slots i
     expect(() => parseExportArgs([...base, "--io-concurrency", "32"])).toThrow("--io-concurrency is only for --slot-read set");
     expect(() => parseExportArgs([...base, "--slot-read", "set", "--io-concurrency", "0"])).toThrow();
   });
+
+  test("the CLI page size is mode-specific and reaches the exporter valid: set omitted/500 pass, 501 refused at parsing; probe keeps 1000", async () => {
+    const base = ["--dry-run", "--bucket", "my-bucket"];
+    expect(parseExportArgs(base).pageSize).toBe(1_000);                                       // probe default unchanged
+    expect(parseExportArgs([...base, "--page-size", "10000"]).pageSize).toBe(10_000);         // probe range unchanged
+    expect(parseExportArgs([...base, "--slot-read", "set"]).pageSize).toBe(500);              // flag only: a valid default
+    expect(parseExportArgs([...base, "--slot-read", "set", "--page-size", "500"]).pageSize).toBe(500);
+    expect(() => parseExportArgs([...base, "--slot-read", "set", "--page-size", "501"])).toThrow("--page-size must be an integer in [1, 500]");
+    // Through the CLI-to-export boundary: what the parser returns for set is accepted by the exporter (it gets past
+    // the export_slot_read_page_size check and runs).
+    const store = scratch();
+    await backfillFence(store, A);
+    await seed(A, [{ source: "claude", session: "s1", records: [{ id: "a", rev: 1 }] }]);
+    for (const extra of [[], ["--page-size", "500"]]) {
+      const a = parseExportArgs([...base, "--slot-read", "set", ...extra]);
+      await expect(run(store, { slotRead: a.slotRead, pageSize: a.pageSize })).resolves.toBeDefined();
+    }
+    await expect(run(store, { slotRead: "set", pageSize: 501 })).rejects.toThrow("export_slot_read_page_size");
+  });
+
+  test("ioConcurrency: only a refusal of the setting itself is tolerated; a cancellation or a failed RELEASE propagates", async () => {
+    const store = scratch();
+    await backfillFence(store, A);
+    await seed(A, [{ source: "claude", session: "s1", records: [{ id: "a", rev: 1 }] }]);
+    const failing = (code: string, on: RegExp): ExportSql => ({ query: async (text, params) => {
+      if (on.test(text)) throw Object.assign(new Error("injected"), { code });
+      return { rows: (await db.query(text, params as unknown[])).rows as Record<string, unknown>[] };
+    } });
+    for (const [code, on] of [["57014", /^SET LOCAL effective_io_concurrency/u], ["08006", /^SET LOCAL effective_io_concurrency/u],
+      ["25P02", /^RELEASE SAVEPOINT export_io/u]] as Array<[string, RegExp]>) {
+      await expect(exportAcceptedStages({ sql: failing(code, on), store, keyRoot: ROOT, dryRun: true, slotRead: "set", ioConcurrency: 8,
+        nowMs: () => 1_893_542_400_000, progressEvery: 0 })).rejects.toMatchObject({ code });
+    }
+    for (const code of ["42501", "22023", "55P02"]) {                                          // tolerated once
+      await expect(exportAcceptedStages({ sql: failing(code, /^SET LOCAL effective_io_concurrency/u), store, keyRoot: ROOT, dryRun: true,
+        slotRead: "set", ioConcurrency: 8, nowMs: () => 1_893_542_400_000, progressEvery: 0 })).resolves.toBeDefined();
+    }
+  });
 });

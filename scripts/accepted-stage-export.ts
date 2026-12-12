@@ -49,7 +49,7 @@ import { readFileSync } from "node:fs";
 import pg from "pg";
 import { createS3Store, type ObjectStore } from "../src/shared/vendor.ts";
 import { ownerClientConfig } from "../src/shared/owner-pg-config.ts";
-import { EXPORT_PROGRESS_EVERY, EXPORT_REQUEST_TIMEOUT_MS, MAX_EXPORT_CONCURRENCY, NO_HEAD_PARITY_MAX_AGE_SECONDS, exportAcceptedStages } from "../src/session-ingest/accepted-stage-export.ts";
+import { EXPORT_PROGRESS_EVERY, EXPORT_REQUEST_TIMEOUT_MS, EXPORT_SLOT_SET_MAX_PAGE, MAX_EXPORT_CONCURRENCY, NO_HEAD_PARITY_MAX_AGE_SECONDS, exportAcceptedStages } from "../src/session-ingest/accepted-stage-export.ts";
 
 const REGION = /^[a-z]{2}(-[a-z]+)+-\d$/;
 const BUCKET = /^(?!.*\.\.)(?!\d+\.\d+\.\d+\.\d+$)[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
@@ -156,7 +156,11 @@ export function parseExportArgs(argv: string[]): ExportArgs {
   return {
     mode, bucket, region, orgs, noHeadParityOrgs: nhp, noHeadParityMaxAgeSeconds: age,
     slotRead, ...(ioConcurrency !== undefined ? { ioConcurrency } : {}),
-    pageSize: int("--page-size", 1, 10_000) ?? 1_000,
+    // The page size is mode-specific: probe keeps 1..10000 (default 1000); set is capped at EXPORT_SLOT_SET_MAX_PAGE
+    // (its bound key array grows with the page), default and maximum 500, refused here, before any connection.
+    pageSize: slotRead === "set"
+      ? (int("--page-size", 1, EXPORT_SLOT_SET_MAX_PAGE) ?? EXPORT_SLOT_SET_MAX_PAGE)
+      : (int("--page-size", 1, 10_000) ?? 1_000),
     concurrency: int("--concurrency", 1, MAX_EXPORT_CONCURRENCY) ?? 8,
     statementTimeoutMs: int("--statement-timeout-ms", 1_000, 600_000) ?? 30_000,
     requestTimeoutMs: int("--request-timeout-ms", 1_000, 600_000) ?? EXPORT_REQUEST_TIMEOUT_MS,
@@ -180,7 +184,7 @@ if (import.meta.main) {
   try {
     args = parseExportArgs(process.argv.slice(2));
   } catch (error) {
-    console.error(`${(error as Error).message}\nusage: (--dry-run | --execute --kms-key-arn <arn>) --bucket <name> [--region r] [--org o ...] [--page-size n] [--concurrency n] [--statement-timeout-ms n] [--request-timeout-ms n] [--progress-every n] [--no-prefetch] [--no-head-parity-org uuid ... --no-head-parity-max-age seconds|PT2H]; {"dbUrl": …[, "noHeadParityOrgs": [...]]} on stdin; AWS_* credentials in the environment`);
+    console.error(`${(error as Error).message}\nusage: (--dry-run | --execute --kms-key-arn <arn>) --bucket <name> [--region r] [--org o ...] [--page-size n (probe: 1..10000, default 1000; set: 1..500, default 500)] [--slot-read probe|set] [--io-concurrency n (set only, 1..1000)] [--concurrency n] [--statement-timeout-ms n] [--request-timeout-ms n] [--progress-every n] [--no-prefetch] [--no-head-parity-org uuid ... --no-head-parity-max-age seconds|PT2H]; {"dbUrl": …[, "noHeadParityOrgs": [...]]} on stdin; AWS_* credentials in the environment`);
     process.exit(2);
   }
   let client: pg.Client | undefined;

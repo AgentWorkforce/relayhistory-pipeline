@@ -177,6 +177,12 @@ export const exportTransientBackoffMs = transientBackoffMs;
 export const EXPORT_REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
 /** The largest ExportOptions.pageSize with slotRead "set" (about 130 records a stage on production: ~4 MB of keys). */
 export const EXPORT_SLOT_SET_MAX_PAGE = 500;
+/**
+ * The SQLSTATEs that mean the server refused `SET LOCAL effective_io_concurrency` itself, which the set read tolerates
+ * once: insufficient_privilege, invalid_parameter_value, numeric_value_out_of_range, feature_not_supported,
+ * cant_change_runtime_param, undefined_object. Nothing else is swallowed.
+ */
+export const EXPORT_IO_CONCURRENCY_REFUSAL_CODES: ReadonlySet<string> = new Set(["42501", "22023", "22003", "0A000", "55P02", "42704"]);
 /** The one progress line of a run whose server refused ExportOptions.ioConcurrency (the run continues without it). */
 export const EXPORT_IO_CONCURRENCY_REFUSED = "accepted-stage-export io_concurrency refused by the server; continuing with its own setting";
 /** A progress line every this many verdict pages (ExportOptions.progressEvery). */
@@ -843,7 +849,12 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
         try {
           await query("sql_set", `SET LOCAL effective_io_concurrency = ${ioConcurrency}`);
           await query("sql_set", "RELEASE SAVEPOINT export_io");
-        } catch {
+        } catch (e) {
+          // Only the server refusing the SETTING is tolerated: insufficient privilege, an invalid or out-of-range value,
+          // a parameter it cannot change or does not support. Anything else (a cancellation or statement timeout, a
+          // lost connection, a failed RELEASE) propagates and fails the transaction as before.
+          const code = (e as { code?: unknown } | null)?.code;
+          if (typeof code !== "string" || !EXPORT_IO_CONCURRENCY_REFUSAL_CODES.has(code)) throw e;
           ioConcurrencyRefused = true;
           await query("sql_set", "ROLLBACK TO SAVEPOINT export_io");
           try { progress(EXPORT_IO_CONCURRENCY_REFUSED); } catch { /* diagnostics only: never fails the run */ }
