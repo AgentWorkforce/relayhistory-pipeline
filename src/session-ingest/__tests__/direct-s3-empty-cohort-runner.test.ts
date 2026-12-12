@@ -34,10 +34,9 @@ setDefaultTimeout(60_000); // each phase runs the real script and a fake gh seve
 let dir = "", fake = "", state = "", cohort = "";
 
 let host = "";
-let adopt = "";
 function shAt(stateRoot: string, ...a: string[]) {
   const r = Bun.spawnSync(["bash", SCRIPT, ...a], {
-    env: { DIRECT_S3_ADOPT_CONFIRM: adopt, PATH: `${join(dir, "bin")}:/usr/bin:/bin:/opt/homebrew/bin`, FAKE: fake, HOME: dir,
+    env: { DIRECT_S3_EXECUTOR_DIR: join(dir, "executor"), PATH: `${join(dir, "bin")}:/usr/bin:/bin:/opt/homebrew/bin`, FAKE: fake, HOME: dir,
       DIRECT_S3_STATE: stateRoot, DIRECT_S3_POLL_SECONDS: "0", DIRECT_S3_EXECUTOR_HOST: host },
   });
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
@@ -59,14 +58,16 @@ const markerSummary = (mode: "dry_run" | "execute", o: Record<string, unknown> =
   orgs_ready: mode === "dry_run" ? 3 : 0, orgs_present: 0, orgs_written: mode === "execute" ? 3 : 0, orgs_refused: 0,
   sql: "empty", stop: "absent", ...o });
 const quietSummary = (o: Record<string, unknown> = {}) =>
-  ({ mode: "dry_run", gate: "quiet_observation", verdict: "pass", stop_at: STOP_AT, orgs: 3, ...o });
+  ({ mode: "dry_run", gate: "quiet_observation", verdict: "pass", stop_at: STOP_AT, orgs: 3, read3_end: "__NOWMS__", ...o });
 const quietEnvelope = (summary: Record<string, unknown> = {}, o: Record<string, unknown> = {}) =>
   envelope("admission-quiet-dry", quietSummary(summary), { stop_deploy_run: "__STOP__", stop_in_force: true,
     gate: "quiet_observation", ...o });
+const ageIntent = (key: string) => writeFileSync(join(state, SCOPE, SHA, "chain"),
+  chain().replace(new RegExp(`^${key}_intent=.*$`, "m"), `${key}_intent=2026-01-01T00:00:00Z`));
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "ds3-runner-"));
-  fake = join(dir, "fake"); state = join(dir, "state"); host = HOST; adopt = "";
+  fake = join(dir, "fake"); state = join(dir, "state"); host = HOST;
   for (const d of ["bin", "fake/vars", "fake/secrets", "fake/runs"]) mkdirSync(join(dir, d), { recursive: true });
   writeFileSync(join(dir, "bin/gh"), FAKE_GH); chmodSync(join(dir, "bin/gh"), 0o755);
   put("login", "AgentRelayBot"); put("main", SHA); put("next", "1000");
@@ -109,7 +110,7 @@ test("a full chain: claim, stop, quiet bound to the stop, marker, unstop, releas
   ok(run("unstop-deploy", lastRun()));
   const r = run("cleanup"); ok(r);
   expect(r.out).toContain("cohort complete");
-  expect(existsSync(join(dir, ".agent-tmp/direct-s3-executor/open-cohort"))).toBe(false);
+  expect(existsSync(join(dir, "executor/open-cohort"))).toBe(false);
   expect(existsSync(join(fake, "secrets/session-schema-production__BACKLOG_OPS_ORGS"))).toBe(false);
   expect(readFileSync(join(state, SCOPE, SHA, "journal.txt"), "utf8")).not.toContain(ORGS[0]);
 });
@@ -159,45 +160,52 @@ test("executor: only the designated host runs, and one cohort is open across eve
   ok(shAt(other, "scope", cohort2, SHA));
 });
 
-test("dispatch: a failed dispatch stops; one that may have created a run blocks the replay until reconciled", () => {
+test("recovery: a dispatch that may have created a run is held: never replayed, adopted or dropped", () => {
   ok(run("scope"));
-  put("dispatch_fail_after_create", "");
+  put("dispatch_fail_after_create", "");                                 // a 5xx after GitHub created the run
   expect(run("stop-plan").err).toContain("dispatch of deploy-private-ingest-worker.yml plan failed");
   rmSync(join(fake, "dispatch_fail_after_create"));
-  const created = lastRun();
-  const before = dispatches();
+  const created = lastRun(), before = dispatches();
   expect(run("stop-plan").err).toContain("may have acted");
   expect(dispatches()).toBe(before);                                    // the replay dispatched nothing
-  expect(run("record", "stop_plan", "424242").err).toContain("ambiguous");   // not a candidate at all
-  expect(run("record", "stop_plan", "none").err).toContain("ambiguous");     // a run exists: never dropped
-  expect(run("record", "stop_plan", created).err).toContain("ambiguous");    // nor adopted on inference
-  adopt = `ADOPT ${SCOPE} ${SHA} stop_plan ${created}`;
-  ok(run("record", "stop_plan", created));                              // adopted by a human, then verified
-  ok(run("stop-deploy", created));
+  expect(run("record", "stop_plan", created).err).toContain("cannot be adopted by inference");
+  ageIntent("stop_plan");
+  expect(run("record", "stop_plan", "none").err).toContain("definitive 4xx");
+  const r = run("cleanup"); ok(r);                                       // the way out: abort, restart at a new sha
+  expect(r.out).toContain("ABORTED");
 });
 
-test("dispatch: no reported run is never guessed; adopting the run needs a human's typed confirmation", () => {
+test("recovery: a reported run id is the only thing that can be recorded", () => {
+  ok(run("scope"));
+  put("conclusion_plan", "failure");
+  expect(run("stop-plan").err).toContain("concluded failure");
+  rmSync(join(fake, "conclusion_plan"));
+  const created = lastRun();
+  expect(run("record", "stop_plan", "424242").err).toContain("only it can be recorded");
+  expect(run("record", "stop_plan", "none").err).toContain("only it can be recorded");
+  expect(run("record", "stop_plan", created).err).toContain("concluded failure");   // verified, still refused
+});
+
+test("dispatch: no reported run is never guessed; the attempt is held", () => {
   ok(run("scope"));
   put("no_url", "");
   expect(run("stop-plan").err).toContain("did not report the created run");
   rmSync(join(fake, "no_url"));
-  const created = lastRun();
-  expect(run("stop-plan").err).toContain("may have acted");
-  expect(run("record", "stop_plan", "none").err).toContain("ambiguous");
-  expect(run("record", "stop_plan", created).err).toContain("ambiguous");
-  adopt = `ADOPT ${SCOPE} ${SHA} stop_plan ${created}`;
-  ok(run("record", "stop_plan", created));
+  ageIntent("stop_plan");
+  expect(run("record", "stop_plan", "none").err).toContain("definitive 4xx");
+  expect(run("record", "stop_plan", lastRun()).err).toContain("cannot be adopted by inference");
 });
 
-test("recovery: an unrelated same-title run makes the attempt ambiguous; 'none' only when no run exists", () => {
+test("recovery: 'none' needs a 4xx refusal, the settle time and no same-title run since the intent", () => {
   ok(run("scope"));
-  put("dispatch_fail", "");
-  expect(run("stop-plan").code).not.toBe(0);                          // no run created
+  put("dispatch_fail", "");                                              // HTTP 422: no run was created
+  expect(run("stop-plan").code).not.toBe(0);
   rmSync(join(fake, "dispatch_fail"));
+  expect(run("record", "stop_plan", "none").err).toContain("before 'record stop_plan none'");
+  ageIntent("stop_plan");
   put("extra_runs.json", JSON.stringify([{ databaseId: 5000, displayTitle: `private-ingest plan ${SHA}`,
     createdAt: new Date().toISOString().slice(0, 19) + "Z" }]));          // someone else's plan (e.g. an unstop)
-  expect(run("record", "stop_plan", "5000").err).toContain("ambiguous");   // never adopted on inference
-  expect(run("record", "stop_plan", "none").err).toContain("ambiguous");   // nor dropped while a run exists
+  expect(run("record", "stop_plan", "none").err).toContain("ambiguous");
   rmSync(join(fake, "extra_runs.json"));
   ok(run("record", "stop_plan", "none"));
   ok(run("stop-plan"));
@@ -267,11 +275,20 @@ test("marker-execute: any later ingest deploy run, a changed mirror or a stale q
   put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR.at", "2026-12-12T11:00:00Z");
   expect(run("marker-execute", dry).err).toContain("changed after the stop deploy");
   put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR.at", "2026-11-14T15:37:55Z");
-  put("stale_quiet", "");
+  put("stale_quiet", ""); ok(run("quiet", deploy)); rmSync(join(fake, "stale_quiet"));   // an old OBSERVATION, fresh run
   expect(run("marker-execute", dry).err).toContain("run 'quiet");
-  rmSync(join(fake, "stale_quiet"));
   ok(run("quiet", deploy));                                              // a fresh live check
+  put("env_gate", "");
+  expect(run("marker-execute", dry).err).toContain("wait-timer gate");
+  rmSync(join(fake, "env_gate"));
   ok(run("marker-execute", dry));
+});
+
+test("marker-execute: a job that starts outside the attested window stops the rollout", () => {
+  const { dry } = throughMarkerDry();
+  put("late_start", "");
+  expect(run("marker-execute", dry).err).toContain("ATTESTATION WINDOW BROKEN");
+  expect(chain()).not.toContain("marker_execute=");
 });
 
 test("unstop: needs a verified marker receipt, STOPPED_BY_MARKER=true and a readable stop list", () => {

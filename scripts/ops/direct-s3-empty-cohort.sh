@@ -15,8 +15,8 @@
 #   unstop-plan     remove the cohort from the stop list (the marker now carries the stop); plan      [writes a variable]
 #   unstop-deploy   ingest deploy bound to the reviewed unstop-plan run                              [deploy]
 #   cleanup         delete the BACKLOG_OPS_ORGS secret; closes the chain and the open cohort          [deletes a secret]
-#   record          reconcile an interrupted phase: record <key> <run id> (only the run that attempt created) or
-#                   record <key> none (only when that attempt provably created no run)
+#   record          reconcile an interrupted phase: record <key> <run id> (only the run that attempt reported) or
+#                   record <key> none (only when GitHub refused the dispatch and no run provably exists)
 #
 # Every phase is bound into one chain per (scope, sha): $STATE/chain records each step's run id, and each phase
 # refuses unless the steps before it are recorded for the same scope and sha and their receipts still verify.
@@ -52,11 +52,16 @@ INGEST_ENV=private-ingest-production
 STOP_VAR=PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS
 BY_MARKER_VAR=PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER
 MIRROR_VAR=PRIVATE_INGEST_S3_FENCE_MIRROR
-PINNED_DISPATCHERS="khaliqgant AgentRelayBot"
+# The executor is bound to the automation credential, not to a name the caller types: AgentRelayBot's gh login exists
+# only on the designated executor host (pipeline-3's), so a run as any other identity refuses. The host check below is
+# a second, local guard. (khaliqgant is also a pinned dispatcher for the workflows, but not an executor of this runner.)
+PINNED_DISPATCHERS="AgentRelayBot"
 ATTEST_CLAUSE="worker_http_admission_off,control_mirror_on"
 STOP_LIST_MAX_BYTES=5000
 POLL=${DIRECT_S3_POLL_SECONDS:-20}
-QUIET_MAX_AGE_SECONDS=${DIRECT_S3_QUIET_MAX_AGE_SECONDS:-1200}   # marker-execute needs a live-verified quiet this fresh
+QUIET_MAX_AGE_SECONDS=600        # fixed: the latest quiet's last live read must be this recent when marker-execute dispatches
+ATTEST_WINDOW_SECONDS=900        # fixed: ...and when its job actually starts (checked after the run)
+NONE_SETTLE_SECONDS=120          # 'record <key> none' waits this long after the intent for a created run to become visible
 
 die() { echo "STOP: $*" >&2; exit 1; }
 [ $# -ge 3 ] || die "usage: $0 <phase> <cohort-file> <main-sha> [run id]"
@@ -84,8 +89,13 @@ touch "$CHAIN"
 
 [ -n "${DIRECT_S3_EXECUTOR_HOST:-}" ] || die "DIRECT_S3_EXECUTOR_HOST is not set: the runner runs only on the designated executor"
 [ "$(hostname -s)" = "$DIRECT_S3_EXECUTOR_HOST" ] || die "this host is not the designated executor ($DIRECT_S3_EXECUTOR_HOST)"
-HOSTDIR=$HOME/.agent-tmp/direct-s3-executor          # fixed per host: shared by every state root
-mkdir -p "$HOSTDIR"; chmod 700 "$HOSTDIR"
+# Host-wide (not per HOME or per user): every invocation on the executor shares it. Created 0700 by the executor
+# account, so another account on the host cannot take the lock or open a cohort. DIRECT_S3_EXECUTOR_DIR exists only as
+# the offline test seam.
+HOSTDIR=${DIRECT_S3_EXECUTOR_DIR:-/var/tmp/relayhistory-direct-s3-executor}
+mkdir -p "$HOSTDIR" 2>/dev/null || true
+[ -O "$HOSTDIR" ] || die "$HOSTDIR is owned by another account: this account is not the executor"
+chmod 700 "$HOSTDIR"
 LOCK=$HOSTDIR/lock
 mkdir "$LOCK" 2>/dev/null || die "another runner invocation holds $LOCK (remove it only if no runner is running)"
 trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
@@ -159,7 +169,11 @@ dispatch() {
   local wf=$1 mode=$2; shift 2
   need_main
   local out id seen
-  out=$(gh workflow run "$wf" -R "$R" --ref main -f mode="$mode" -f sha="$SHA" "$@" 2>&1) || die "dispatch of $wf $mode failed: $out"
+  if ! out=$(gh workflow run "$wf" -R "$R" --ref main -f mode="$mode" -f sha="$SHA" "$@" 2>&1); then
+    # A 4xx is GitHub refusing the dispatch before creating a run; anything else (5xx, timeout) may have created one.
+    case "$out" in *"HTTP 4"[0-9][0-9]*) [ -n "$CUR_KEY" ] && echo "${CUR_KEY}_dispatch_rejected=1" >> "$CHAIN" ;; esac
+    die "dispatch of $wf $mode failed: $out"
+  fi
   id=$(printf '%s\n' "$out" | sed -nE "s#.*github\.com/$R/actions/runs/([0-9]+).*#\1#p" | head -1)
   [ -n "$id" ] || die "gh did not report the created run for $wf $mode (needs gh >= 2.50): $out"
   [ -n "$CUR_KEY" ] && echo "${CUR_KEY}_dispatched=$id" >> "$CHAIN"   # recorded before anything else can fail
@@ -290,10 +304,28 @@ print(max((r["databaseId"] for r in runs), default=""))') || die "cannot list $I
   [[ "$mirror_at" < "$created" ]] || die "$MIRROR_VAR changed after the stop deploy: the deployed mirror is unproven"
   q=$(latest_quiet); [ -n "$q" ] || die "no quiet run in this chain"
   verify_quiet "$q"
-  age=$(gh api "repos/$R/actions/runs/$q" --jq .updated_at | python3 -I -c 'import sys,datetime
-t=datetime.datetime.strptime(sys.stdin.read().strip(),"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-print(int((datetime.datetime.now(datetime.timezone.utc)-t).total_seconds()))') || die "cannot read run $q"
-  [ "$age" -le "$QUIET_MAX_AGE_SECONDS" ] || die "the latest quiet run $q is ${age}s old (max $QUIET_MAX_AGE_SECONDS): run 'quiet $dep' again first"
+  observed_ms=$(num "$STATE/quiet-$q.json" summary.read3_end)   # its last read; the stop was re-proven in force after it
+  age=$(( $(date +%s) - observed_ms / 1000 ))
+  [ "$age" -le "$QUIET_MAX_AGE_SECONDS" ] || die "the latest quiet observation (run $q) is ${age}s old (max $QUIET_MAX_AGE_SECONDS): run 'quiet $dep' again first"
+  # No approval gate or wait timer may sit between this check and the execute job (it would outlast the window).
+  prot=$(gh api "repos/$R/environments/$EXEC_ENV" --jq '[.protection_rules[]?|select(.type=="required_reviewers" or .type=="wait_timer")]|length') || die "cannot read $EXEC_ENV"
+  [ "$prot" = 0 ] || die "$EXEC_ENV has a reviewer or wait-timer gate: the attestation window cannot be bounded"
+  printf '%s' "$observed_ms" > "$STATE/attest-observed-ms"
+}
+
+# After marker-execute: its job must have started within ATTEST_WINDOW_SECONDS of the quiet observation, and no ingest
+# deploy run may have appeared since the stop deploy. A violation means markers were written outside the attested
+# window: stop the rollout and escalate (the markers are not undone: decision 0005, never remove a marker to undo).
+verify_attest_window() { # $1 marker-execute run
+  local started observed latest
+  observed=$(cat "$STATE/attest-observed-ms")
+  started=$(gh api "repos/$R/actions/runs/$1" --jq .run_started_at | python3 -I -c 'import sys,datetime
+print(int(datetime.datetime.strptime(sys.stdin.read().strip(),"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()))') || die "cannot read run $1"
+  [ $(( started - observed / 1000 )) -le "$ATTEST_WINDOW_SECONDS" ] || die "ATTESTATION WINDOW BROKEN: marker-execute $1 started $(( started - observed / 1000 ))s after the quiet observation (max $ATTEST_WINDOW_SECONDS). Stop the rollout and escalate."
+  latest=$(gh run list -R "$R" --workflow "$INGEST" --limit 50 --json databaseId,displayTitle | python3 -I -c 'import json,sys
+runs=[r for r in json.load(sys.stdin) if str(r.get("displayTitle","")).startswith("private-ingest deploy ")]
+print(max((r["databaseId"] for r in runs), default=""))') || die "cannot list $INGEST runs"
+  [ "$latest" = "$(get stop_deploy)" ] || die "ATTESTATION WINDOW BROKEN: ingest deploy run $latest appeared during marker-execute $1. Stop the rollout and escalate."
 }
 
 ingest_confirmation() { # the exact deploy confirmation (scripts/private-ingest-ci.ts preflightPrivateIngest)
@@ -357,7 +389,7 @@ marker-execute)
   dispatch "$BACKLOG" marker-execute -f dry_run="$ARG" \
     -f confirmation="MARKER-EXECUTE $SHA DRY $ARG EMPTY-LEDGER ATTEST $SCOPE $ATTEST_CLAUSE"
   await "$DISPATCHED" marker-execute
-  verify_marker execute "$DISPATCHED"; put marker_execute "$DISPATCHED"
+  verify_marker execute "$DISPATCHED"; verify_attest_window "$DISPATCHED"; put marker_execute "$DISPATCHED"
   log "markers written=$(rf "$STATE/marker-execute-$DISPATCHED.json" orgs_written) present=$(rf "$STATE/marker-execute-$DISPATCHED.json" orgs_present); next: unstop-plan" ;;
 unstop-plan)
   need marker_execute; verify_marker execute "$(get marker_execute)"
@@ -389,8 +421,8 @@ cleanup)
 record)
   # Reconcile an interrupted phase from POSITIVE evidence about that attempt only:
   #   - its dispatch reported a run id ("<key>_dispatched"): only that id can be recorded, never 'none';
-  #   - otherwise the runs of the phase's workflow with this phase's exact title created since the attempt's intent:
-  #     none -> only 'none'; any -> hold, unless a human adopts one with the typed DIRECT_S3_ADOPT_CONFIRM.
+  #   - otherwise only 'none', and only after a definitive 4xx refusal, the settle time and a complete listing with
+  #     no same-title run since the intent; anything else stays held (abort with cleanup, restart at a new sha).
   # Non-run phases (scope_set, cleanup) are idempotent: 'none' clears the intent and the phase reruns.
   key=$ARG val=$ARG2
   intent=$(get "${key}_intent"); [ -n "$intent" ] || die "no unreconciled intent for '$key'"
@@ -412,26 +444,29 @@ record)
   if [ -n "$known" ]; then
     [ "$val" = "$known" ] || die "this attempt dispatched run $known; only it can be recorded"
   else
-    cands=$(gh run list -R "$R" --workflow "$wf" --event workflow_dispatch --limit 50 \
-      --json databaseId,createdAt,displayTitle | python3 -I -c 'import json,sys
-import datetime
+    # No run id is known. 'none' needs: GitHub refused the dispatch with a 4xx (definitive: no run was created), the
+    # settle time since the intent has passed, and a COMPLETE listing (paged back past the intent) shows no run with
+    # this phase's title. Anything else stays held: an uncertain dispatch is never replayed, and a run is never
+    # adopted by inference (stop and unstop plans share a title). To get out of a held attempt, abort the cohort
+    # ('cleanup'; its orgs stay stopped, which is safe) and start a new chain at a new main sha.
+    [ "$val" = none ] || die "no run id is known for this attempt: a run cannot be adopted by inference. Abort with 'cleanup' and restart at a new sha"
+    [ -n "$(get "${key}_dispatch_rejected")" ] || die "the dispatch did not fail with a definitive 4xx: a run may exist. Abort with 'cleanup' and restart at a new sha"
+    waited=$(python3 -I -c 'import sys,datetime
+t=datetime.datetime.strptime(sys.argv[1],"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+print(int((datetime.datetime.now(datetime.timezone.utc)-t).total_seconds()))' "$intent")
+    [ "$waited" -ge "$NONE_SETTLE_SECONDS" ] || die "wait $(( NONE_SETTLE_SECONDS - waited ))s more before 'record $key none'"
+    cands=$(gh run list -R "$R" --workflow "$wf" --event workflow_dispatch --limit 500 \
+      --json databaseId,createdAt,displayTitle | python3 -I -c 'import json,sys,datetime
 title,intent=sys.argv[1:3]
-# 60 s before the intent absorbs clock skew; it can only add candidates (an ambiguity hold), never hide one.
 since=(datetime.datetime.strptime(intent,"%Y-%m-%dT%H:%M:%SZ")-datetime.timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
-runs=[r for r in json.load(sys.stdin) if r.get("displayTitle")==title and r.get("createdAt","")>=since]
-print(" ".join(str(r["databaseId"]) for r in runs))' "$(run_title "$wf" "$mode")" "$intent") || die "cannot list $wf runs"
-    n=$(printf '%s' "$cands" | wc -w | tr -d ' ')
-    if [ "$n" = 0 ]; then
-      [ "$val" = none ] || die "no $wf $mode run exists since this attempt's intent ($intent): only 'none' can be recorded"
-      drop "${key}_intent"
-      log "no run since $intent: intent for $key cleared; rerun the phase"; exit 0
-    fi
-    # Runs exist but none is known to be this attempt's (same title, stop and unstop plans alike): never adopt one on
-    # inference. A human who has checked the run's inputs in GitHub adopts it with the exact typed confirmation.
-    want="ADOPT $SCOPE $SHA $key $val"
-    case " $cands " in *" $val "*) ;; *) die "ambiguous: $n $wf $mode run(s) since $intent ($cands); $val is not one of them, and none is known to be this attempt's" ;; esac
-    [ "${DIRECT_S3_ADOPT_CONFIRM:-}" = "$want" ] || die "ambiguous: $n $wf $mode run(s) since $intent ($cands) and none is known to be this attempt's. Check run $val's inputs by hand, then rerun with DIRECT_S3_ADOPT_CONFIRM='$want'"
-    log "run $val adopted for $key by typed confirmation"
+runs=json.load(sys.stdin)
+# Complete only if the listing reaches back past the intent (or holds every run there is).
+if len(runs)>=500 and min(r.get("createdAt","") for r in runs)>=since: print("INCOMPLETE"); sys.exit(0)
+print(" ".join(str(r["databaseId"]) for r in runs if r.get("displayTitle")==title and r.get("createdAt","")>=since))' "$(run_title "$wf" "$mode")" "$intent") || die "cannot list $wf runs"
+    [ "$cands" != INCOMPLETE ] || die "the run listing does not reach back to the intent: held"
+    [ -z "$cands" ] || die "ambiguous: $wf $mode run(s) $cands exist since $intent and none is known to be this attempt's. Abort with 'cleanup' and restart at a new sha"
+    drop "${key}_intent"; drop "${key}_dispatch_rejected"
+    log "dispatch refused (4xx) and no run since $intent: intent for $key cleared; rerun the phase"; exit 0
   fi
   ME=$(gh api user --jq .login)
   seen=$(gh api "repos/$R/actions/runs/$val" \

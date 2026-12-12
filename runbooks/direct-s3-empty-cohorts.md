@@ -48,10 +48,10 @@ verify (same scope, same sha). Starting over at a new `main` sha starts a new ch
 ## Single executor and the open cohort
 
 GitHub variables and secrets have no compare-and-set, so exclusive ownership cannot be enforced in GitHub. The
-runner therefore runs on ONE designated host only: set `DIRECT_S3_EXECUTOR_HOST` to that host's short name
-(`hostname -s`); on any other host every phase refuses. The executor today is pipeline-3's host (the AgentRelayBot
-dispatcher). On that host, fixed state under `$HOME/.agent-tmp/direct-s3-executor/` (independent of
-`DIRECT_S3_STATE`) serializes everything:
+runner is bound to the automation credential instead: it refuses unless `gh` is logged in as AgentRelayBot, whose
+login exists only on the designated executor host (pipeline-3's). `DIRECT_S3_EXECUTOR_HOST` must also equal
+`hostname -s` (a second, local guard). Host-wide state in `/var/tmp/relayhistory-direct-s3-executor` (not per HOME or
+user; created 0700, and refused when owned by another account) serializes everything:
 
 - `lock`: an atomic `mkdir` lock held by every invocation;
 - `open-cohort`: the one open cohort (scope, sha and chain). `scope` opens it only when no cohort is open (or the
@@ -64,17 +64,24 @@ rewritten only from a successful read, its `updated_at` is re-read right before 
 stops the run), and the value is read back after the write (a later edit stops the run). The pre-image is kept as
 `stop-list-before-add|remove`.
 
+**Residual, stated plainly:** everything above is enforced by this script, which its caller can bypass. The
+authoritative checks are the workflows' own gates; see "Binding the attestations" for the one this runner cannot
+make authoritative.
+
 ## Replays and interrupted phases
 
 Before any side effect a phase records its intent in `chain`; when gh reports the run a dispatch created, its id is
-recorded at once (`<key>_dispatched`). A phase whose result is already recorded refuses before acting. A phase whose
-intent has no result refuses until it is reconciled with `record <key> <run id|none>`:
+recorded at once (`<key>_dispatched`), and a dispatch GitHub refuses with a 4xx is recorded as such. A phase whose
+result is already recorded refuses before acting. A phase whose intent has no result refuses until reconciled with
+`record <key> <run id|none>`:
 
 - if the attempt's run id is known, only that run can be recorded (verified, awaited, receipt-checked), never `none`;
-- otherwise, if no run of that workflow with that phase's title exists since the intent (minus 60 s for clock skew),
-  only `none` is accepted and the phase can run again;
-- otherwise the attempt is ambiguous (stop and unstop plans share a title): nothing is adopted on inference. A human
-  checks the run's inputs in GitHub and adopts it with `DIRECT_S3_ADOPT_CONFIRM='ADOPT <scope> <sha> <key> <run id>'`.
+- if no run id is known, `none` is accepted only when GitHub refused the dispatch with a 4xx, at least 120 s have
+  passed since the intent, and a complete run listing (paged back past the intent, minus 60 s for skew) shows no run
+  with that phase's title. Otherwise the attempt stays **held**: a run is never adopted by inference (stop and
+  unstop plans share a title) and an uncertain dispatch is never replayed. To get out of a held attempt, abort the
+  cohort with `cleanup` (its orgs stay on the stop list, a retryable 503, which is safe) and start a new chain at a
+  new `main` sha.
 - `scope_set` and `cleanup` are idempotent: `record scope_set none` / `record cleanup none` clear the intent and the
   phase reruns (a partial secret write, or a lost response after the deletes). `cleanup` also aborts an open cohort
   whose `scope` never completed.
@@ -84,17 +91,26 @@ open cohort is never touched by it.
 
 ## Binding the attestations
 
-`marker-execute` attests `worker_http_admission_off,control_mirror_on`. Before it dispatches, the runner requires:
+`marker-execute` attests `worker_http_admission_off,control_mirror_on` as typed text. Before it dispatches, the runner
+requires:
 
 - the latest quiet run (`quiet` may be re-run until the markers are written) to have passed for every org with
   `gate` `quiet_observation`, `stop_deploy_run` equal to this chain's stop deploy, `stop_in_force` true (its
-  credential step read the live Worker's deployment, version and stop list), and `summary.stop_at` equal to the live
-  readback `createdOn` from that deploy's log;
-- that quiet run to be at most `DIRECT_S3_QUIET_MAX_AGE_SECONDS` (default 1200) old, so after an approval wait run
+  credential step re-read the live Worker's deployment, version and stop list after its last read), and
+  `summary.stop_at` equal to the live readback `createdOn` from that deploy's log;
+- that quiet's last observation (`summary.read3_end`) to be at most 600 s old (fixed), so after any wait run
   `quiet <stop deploy run>` again;
+- `session-backlog-execute` to have no required-reviewer or wait-timer rule (nothing may hold the job after the check);
 - no ingest deploy run of any status after the stop deploy (the workflow can change the Worker before it fails);
 - `PRIVATE_INGEST_S3_FENCE_MIRROR` `on` and unchanged since before the stop deploy was created, and every cohort org
   on the live stop list.
+
+After the run, its job must have started within 900 s (fixed) of that observation and no ingest deploy run may have
+appeared; otherwise the runner stops with ATTESTATION WINDOW BROKEN (escalate; markers are never removed to undo).
+
+**Not closed by this runner:** the execute job itself does not re-prove the stop in force; it trusts the typed
+ATTEST within the window above. Closing that needs `marker-execute` to run admission-stop's live check in its own
+credential step (proposed separately).
 
 Receipts are checked against the canonical `backlog-ops-receipt/v1` envelope: `contract`, `mode` (the workflow
 mode), `sha`, `run`, `scope`, `exitCode` 0 at the top, and the tool's counts under `summary`.
