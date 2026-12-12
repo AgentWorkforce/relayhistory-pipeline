@@ -157,18 +157,18 @@ test("repo stewardship: both repos, the kit's default sweep thresholds, generate
   for (const name of [STEWARDSHIP_FILE, ...STEWARDSHIP_KIT_FILES]) assert.ok(!script.includes(`cat > /opt/agent-host/${name}`), `${name} never rides in user data`);
 });
 
-test("the lead runs on Codex (GPT-6.2 Astra) until the Anthropic credit is topped up, and so do its workers", () => {
+test("the lead runs on Codex (GPT-6.3 Astra) until the Anthropic credit is topped up, and so do its workers", () => {
   // Khaliq, 2026-11-24: the Anthropic credit ran out, so the lead moves to
   // Codex. The env file names the harness, model, Codex CLI and the OpenAI
   // key parameter (a name, never a value); lead-run.sh execs headless.py
   // with --harness codex. The relay workers run Codex too.
-  assert.deepEqual(agent.input.lead, { harness: "codex", model: "gpt-6.2-astra", openaiKeyParam: "/relaycast-agent-host/dev/openai-api-key-sessions-pipeline" });
-  assert.deepEqual(leadHarness(agent.input), { harness: "codex", model: "gpt-6.2-astra", openaiKeyParam: "/relaycast-agent-host/dev/openai-api-key-sessions-pipeline" });
+  assert.deepEqual(agent.input.lead, { harness: "codex", model: "gpt-6.3-astra", openaiKeyParam: "/relaycast-agent-host/dev/openai-api-key-sessions-pipeline" });
+  assert.deepEqual(leadHarness(agent.input), { harness: "codex", model: "gpt-6.3-astra", openaiKeyParam: "/relaycast-agent-host/dev/openai-api-key-sessions-pipeline" });
   assert.match(agent.envFile, /^LEAD_HARNESS=codex$/m);
-  assert.match(agent.envFile, /^LEAD_MODEL=gpt-6.2-astra$/m);
+  assert.match(agent.envFile, /^LEAD_MODEL=gpt-6.3-astra$/m);
   assert.match(agent.envFile, /^OPENAI_KEY_PARAM=\/relaycast-agent-host\/dev\/openai-api-key-sessions-pipeline$/m);
   assert.equal(agent.input.workers?.harness, "codex");
-  assert.equal(agent.input.workers?.model, "gpt-6.2-astra");
+  assert.equal(agent.input.workers?.model, "gpt-6.2-sol");
   const script = gunzipSync(Buffer.from(userDataBase64(agent, read), "base64")).toString("utf8");
   const launch = script.split("\n").filter((l) => l.startsWith("ExecStart=/opt/agent-host/lead-run.sh "));
   assert.equal(launch.length, 1);
