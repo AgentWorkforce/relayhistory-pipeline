@@ -25,6 +25,9 @@ const EVIDENCE_CATCH_UP_STEP = "upstream:20261208011000_work_group_evidence_catc
 const EVIDENCE_CATCH_UP_DOWN = read("supabase/rollbacks/20261208011000_work_group_evidence_catch_up.down.sql");
 const EVIDENCE_ACTIVATION_STEP = "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql";
 const EVIDENCE_ACTIVATION_DOWN = read("supabase/rollbacks/20261208012000_work_group_evidence_bootstrap_activation.down.sql");
+// 20261211001000 (owner session erase) is the tip: its down comes off before the hosted-evidence chain's.
+const OWNER_ERASE_STEP = "upstream:20261211001000_owner_session_erase.sql";
+const OWNER_ERASE_DOWN = read("supabase/rollbacks/20261211001000_owner_session_erase.down.sql");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
 const CLAIM = "sessions.ingest_buffer_gc_claim(jsonb)";
 const PREIMAGE = "897cf68a127dc331dfbf2170aae11a1405d515641349ae5ba30092bdc0fdfcfc";
@@ -77,7 +80,9 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
     { name: HOSTED_EVIDENCE_STEP },
     { name: EVIDENCE_CATCH_UP_STEP },
     { name: EVIDENCE_ACTIVATION_STEP },
+    { name: OWNER_ERASE_STEP },
   ]);
+  await db.exec(OWNER_ERASE_DOWN);
   await db.exec(EVIDENCE_ACTIVATION_DOWN);
   await db.exec(EVIDENCE_CATCH_UP_DOWN);
   await db.exec(HOSTED_EVIDENCE_DOWN);
@@ -131,11 +136,12 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
   expect(await applied()).toBe(true);
   expect((await db.query<{ name: string }>(
     `SELECT name FROM ${ledger} WHERE name=ANY($1::text[]) ORDER BY name`,
-    [[HOSTED_EVIDENCE_STEP, EVIDENCE_CATCH_UP_STEP, EVIDENCE_ACTIVATION_STEP]],
+    [[HOSTED_EVIDENCE_STEP, EVIDENCE_CATCH_UP_STEP, EVIDENCE_ACTIVATION_STEP, OWNER_ERASE_STEP]],
   )).rows).toEqual([
     { name: HOSTED_EVIDENCE_STEP },
     { name: EVIDENCE_CATCH_UP_STEP },
     { name: EVIDENCE_ACTIVATION_STEP },
+    { name: OWNER_ERASE_STEP },
   ]);
 
   async function refuses_after_down() {

@@ -180,7 +180,8 @@ test("every runtime-granted function is classified, and nothing else", () => {
 
 /** Checked functions a LATER forward migration introduced; pinned by hand, never derived from parsed bodies.
  *  The historical 062320 contract below excludes exactly these; the effective-body audit covers them. */
-const POST_062320_CHECKED = new Map([["sessions.ingest_operator_runtime_begin_azure", "erasure"], ["sessions.ingest_publication_claim_origin", "publication"]]);
+const POST_062320_CHECKED = new Map([["sessions.ingest_operator_runtime_begin_azure", "erasure"], ["sessions.ingest_publication_claim_origin", "publication"],
+  ["sessions.ingest_owner_erase_begin_any", "erasure"]]);
 
 test("every checked class carries exactly its check in the migration, once", () => {
   const bodies = checkedBodies();
@@ -189,7 +190,8 @@ test("every checked class carries exactly its check in the migration, once", () 
     if (c.class === "unaffected" || POST_062320_CHECKED.has(c.via ?? name(sig))) continue;
     want.set(c.via ?? name(sig), c.class);
   }
-  for (const [fn, c] of Object.entries(ORG_ADMISSION_HOLD_OWNER_CHECKED)) want.set(fn, c);
+  // An owner-checked body a later migration introduced is not in 062320's text either (the effective-body audit below covers it).
+  for (const [fn, c] of Object.entries(ORG_ADMISSION_HOLD_OWNER_CHECKED)) if (!POST_062320_CHECKED.has(fn)) want.set(fn, c);
   expect(Object.fromEntries([...bodies].sort())).toEqual(Object.fromEntries([...want].sort()));
   expect((MIGRATION.match(/-- 062320 org admission hold\n/gu) ?? []).length).toBe(bodies.size);
 });

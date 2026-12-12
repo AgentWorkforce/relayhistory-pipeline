@@ -213,7 +213,7 @@ BEGIN
  -- waiting for the org key exclusively behind it, and this transaction waiting behind that release, is a cycle.
  -- So the org key is taken here, shared (class 'erasure' is never refused: it only orders this erase against a
  -- release), BEFORE the gate. Only a request that got this far takes either.
- PERFORM sessions.ingest_org_admission_hold_check(v_org,'erasure');
+ PERFORM sessions.ingest_org_admission_hold_check(v_org,'erasure'); -- 062320 org admission hold
  -- The gate, exclusively, held to the end of the transaction: the decision below and the operator begin see one
  -- state, and no claim, commit, index write, write obligation or turn registration (all shared holders) lands
  -- between them.
