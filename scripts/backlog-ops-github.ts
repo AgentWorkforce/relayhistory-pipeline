@@ -161,7 +161,7 @@ export async function backlogOpsGithubGate(
   // The marker's catch-up created_at (its deadline and its controls floor), from this API only.
   const catchupCreatedMs = markerBackfill ? created.backfill! : null;
   // admission-quiet-dry and marker-execute: the stop deploy's window, from this API only.
-  const stop = bindsStopDeploy(input.mode) ? await stopDeployWindow(get, base, input.stopDeployRun ?? "", now) : null;
+  const stop = bindsStopDeploy(input.mode) ? await stopDeployWindow(get, base, input.stopDeployRun ?? "", now, input.mode === "marker-execute") : null;
   // marker-execute: its quiet observation, after that stop.
   if (input.mode === "marker-execute") await quietRunCheck(get, base, run, input.quietRun ?? "", input.sha, env.GITHUB_RUN_ID!, stop!.createdMs, now);
   return { ...input, environment, revisionsSinceMs, catchupCreatedMs, stop };
@@ -171,7 +171,7 @@ export async function backlogOpsGithubGate(
  * The stop deploy (header, "Admission quiet"): its lifetime (created_at, updated_at) and head sha, or
  * backlog_ops_gate_stop_run / backlog_ops_gate_stop_artifact.
  */
-async function stopDeployWindow(get: Get, base: string, runId: string, now: number) {
+async function stopDeployWindow(get: Get, base: string, runId: string, now: number, anyAttempt = false) {
   const stop = await get(base + "/actions/runs/" + runId);
   const created = Date.parse(stop.created_at), updated = Date.parse(stop.updated_at);
   if (String(stop.id) !== runId || stop.path !== BACKLOG_OPS_STOP_WORKFLOW || stop.head_branch !== "main" ||
@@ -186,7 +186,8 @@ async function stopDeployWindow(get: Get, base: string, runId: string, now: numb
   if (artifacts.total_count !== artifacts.artifacts?.length || named.length !== 1 || named[0].expired !== false)
     refuse("backlog_ops_gate_stop_artifact");
   // Still the latest deploy (the credential step re-checks this, and the live Worker, before and after the reads).
-  await requireNoLaterStopDeploy(get, S.repository, runId, created);
+  // marker-execute: any later deploy attempt refuses, failed or cancelled included (admission-stop.ts).
+  await requireNoLaterStopDeploy(get, S.repository, runId, created, anyAttempt);
   return { createdMs: created, updatedMs: updated, sha: stop.head_sha as string };
 }
 

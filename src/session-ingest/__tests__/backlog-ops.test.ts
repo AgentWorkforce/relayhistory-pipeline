@@ -2225,6 +2225,22 @@ test("later deploys: a later successful or unfinished deploy-private-ingest-work
   // The gate refuses one too.
   expect(await gate("admission-quiet-dry", (f) => { f.stopLater.push(run({ created_at: new Date().toISOString() })); })).toBe("backlog_ops_stop_later_deploy");
   expect(await gate("admission-quiet-dry", (f) => { f.stopLater.push(run({ created_at: new Date().toISOString(), conclusion: "failure" })); })).toBeNull();
+  // marker-execute: ANY later deploy attempt refuses, failed and cancelled included (it may have changed the Worker).
+  const strict = (runs: unknown[]) => code(async () => { await requireNoLaterStopDeploy(async () => ({ total_count: runs.length, workflow_runs: runs }), P.repository, STOP, created, true); });
+  expect(await strict([run({ conclusion: "failure" })])).toBe("backlog_ops_stop_later_deploy");
+  expect(await strict([run({ conclusion: "cancelled" })])).toBe("backlog_ops_stop_later_deploy");
+  expect(await strict([run({ conclusion: "timed_out" })])).toBe("backlog_ops_stop_later_deploy");
+  expect(await strict([run({ display_title: `private-ingest plan ${STOP_SHA}` }), run({ id: Number(STOP), created_at: "2026-12-08T10:00:00Z" }),
+    run({ created_at: "2026-12-08T09:00:00Z" })])).toBeNull();          // plans, the stop itself and earlier runs still pass
+});
+
+test("marker-execute's operate job holds the ingest deploy's concurrency group; every other mode does not", () => {
+  const yml = readFileSync(fileURLToPath(new URL("../../../.github/workflows/backlog-ops.yml", import.meta.url)), "utf8");
+  const deploy = readFileSync(fileURLToPath(new URL("../../../.github/workflows/deploy-private-ingest-worker.yml", import.meta.url)), "utf8");
+  expect(deploy).toMatch(/concurrency:\n  group: private-ingest-production\n/u);
+  const operate = yml.slice(yml.indexOf("\n  operate:\n"));
+  expect(operate).toContain("group: ${{ inputs.mode == 'marker-execute' && 'private-ingest-production' || format('backlog-ops-operate-{0}', github.run_id) }}");
+  expect(operate.indexOf("concurrency:")).toBeLessThan(operate.indexOf("steps:"));
 });
 
 test("the read-only Cloudflare token: admission-quiet-dry only, shape-checked, never in an error; a stop check failing after read 2 fails the receipt", () => {
@@ -2497,8 +2513,8 @@ test("backlogOpsRun, marker-execute: the quiet receipt before any credential, th
   const put = (raw: string) => JSON.stringify({ ...JSON.parse(raw), scope: scoped });
   const written = { mode: "execute", sql: "unchanged", orgs: 1, orgs_ready: 0, orgs_present: 0, orgs_written: 1, orgs_refused: 0, stop: "absent" };
   const temps: string[] = [];
-  type State = { deploymentId: string; versionId: string; stopped: string; extra: unknown[]; laterDeploy: boolean };
-  const run = async (o: { empty?: boolean; versionId?: string; stopped?: string; extra?: unknown[]; laterDeploy?: boolean; quiet?: string | null; token?: string;
+  type State = { deploymentId: string; versionId: string; stopped: string; extra: unknown[]; laterDeploy: boolean; laterConclusion: string };
+  const run = async (o: { empty?: boolean; versionId?: string; stopped?: string; extra?: unknown[]; laterDeploy?: boolean; laterConclusion?: string; quiet?: string | null; token?: string;
     clock?: () => number; during?: (st: State) => void } = {}) => {
     const temp = mkdtempSync(join(tmpdir(), "backlog-ops-marker-")); temps.push(temp);
     const write = (kind: string, file: string, raw: string) => {
@@ -2516,10 +2532,10 @@ test("backlogOpsRun, marker-execute: the quiet receipt before any credential, th
       write("backfill", "backlog-ops-receipt.json", put(receipt("backfill-catchup-execute", BACKFILL, { ...catchupOk, revisions: { failed: 0, rows: 4, slot_rows: 4000, merged: 4000 } })));
       write("full", "backlog-ops-receipt.json", put(receipt("backfill-execute", FULL, { ...fullOk, revisions: { failed: 0, rows: 0, slot_rows: 4000, merged: 4000 } })));
     }
-    const state: State = { ...LIVE, versionId: o.versionId ?? LIVE.versionId, stopped: o.stopped ?? ORG1, extra: o.extra ?? MIRROR_ON, laterDeploy: o.laterDeploy ?? false };
+    const state: State = { ...LIVE, versionId: o.versionId ?? LIVE.versionId, stopped: o.stopped ?? ORG1, extra: o.extra ?? MIRROR_ON, laterDeploy: o.laterDeploy ?? false, laterConclusion: o.laterConclusion ?? "success" };
     const cf = cloudflare(state as never);
     const github = async () => ({ total_count: 1, workflow_runs: state.laterDeploy
-      ? [{ id: 901, display_title: `private-ingest deploy ${STOP_SHA}`, status: "completed", conclusion: "success", created_at: new Date().toISOString() }]
+      ? [{ id: 901, display_title: `private-ingest deploy ${STOP_SHA}`, status: "completed", conclusion: state.laterConclusion, created_at: new Date().toISOString() }]
       : [{ id: Number(STOP), display_title: `private-ingest deploy ${STOP_SHA}`, status: "completed", conclusion: "success", created_at: new Date(created).toISOString() }] });
     const emptyConf = `MARKER-EXECUTE ${sha} DRY ${DRY} EMPTY-LEDGER STOP ${STOP} QUIET ${QUIET} ATTEST ${scoped} ${ATTEST}`;
     const env: Record<string, string> = { ...target, ...REARM_ENV,
@@ -2571,7 +2587,11 @@ test("backlogOpsRun, marker-execute: the quiet receipt before any credential, th
     // Refused right before the write (after the role session): the live stop or the mirror is not what was attested.
     for (const [o, want] of [[{ stopped: ORG2 }, "backlog_ops_stop_scope"], [{ extra: [] }, "backlog_ops_stop_mirror"],
       [{ extra: [{ name: "INGEST_S3_FENCE_MIRROR", type: "plain_text", text: "off" }] }, "backlog_ops_stop_mirror"],
-      [{ laterDeploy: true }, "backlog_ops_stop_later_deploy"]] as Array<[Parameters<typeof run>[0], string]>) {
+      [{ laterDeploy: true }, "backlog_ops_stop_later_deploy"],
+      // The live Worker still reads as the readback's, but a later deploy attempt exists that ended failed or
+      // cancelled: it may have changed the Worker in between, so marker-execute refuses before the write.
+      [{ laterDeploy: true, laterConclusion: "failure" }, "backlog_ops_stop_later_deploy"],
+      [{ laterDeploy: true, laterConclusion: "cancelled" }, "backlog_ops_stop_later_deploy"]] as Array<[Parameters<typeof run>[0], string]>) {
       for (const empty of [false, true]) {
         const r = await run({ ...o, empty });
         expect([r.result, r.spawned, r.saved]).toEqual([{ refused: want }, null, null]);
