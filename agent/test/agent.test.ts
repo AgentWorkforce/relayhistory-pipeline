@@ -174,7 +174,8 @@ test("the lead runs on Codex (GPT-6.3 Astra) until the Anthropic credit is toppe
   const launch = script.split("\n").filter((l) => l.startsWith("ExecStart=/opt/agent-host/lead-run.sh "));
   assert.equal(launch.length, 1);
   assert.equal(launch[0], "ExecStart=/opt/agent-host/lead-run.sh /opt/agent-host/lead-prompt.md");
-  assert.match(script, /--harness "\$harness" --model "\$model" --prompt-file "\$state\/system\.md"/);
+  // lead-run.sh rides the hot update (kit 0.1.58), not user data: check the kit's copy.
+  assert.match(read({ name: "lead-run.sh", source: "kit" }), /--harness "\$harness" --model "\$model" --prompt-file "\$state\/system\.md"/);
   assert.equal(DEFAULT_LEAD_MODEL, "claude-fable-5-2");
 });
 
