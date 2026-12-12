@@ -497,7 +497,7 @@ closed: any missing, unreadable or mismatched input refuses before the tool star
     closed: no marker written; rerun quiet and the execute);
   - a pending plan or deploy (for example an approved recovery deploy waiting behind a running plan) is cancelled if
     a marker-execute is queued after it. Its run shows conclusion `cancelled`; nothing redispatches it.
-  **Single dispatcher, owner acceptance pending.** Exactly one dispatcher may dispatch into
+  **Single dispatcher; owner acceptance recorded below.** Exactly one dispatcher may dispatch into
   `private-ingest-production` (ingest plans and deploys, and `marker-execute`) at a time: today pipeline-3, as
   AgentRelayBot on its host. A second dispatcher (another host, or `khaliqgant` by hand) must not dispatch into the
   group while a cohort is open, or it can silently cancel a pending run (for example a recovery deploy). pipeline-3
