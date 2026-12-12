@@ -320,7 +320,7 @@ export async function backlogOpsStopInForce(d: BacklogOpsDispatch, stop: Backlog
   const live = await readLiveStop(token, io.cloudflare);
   checkLiveStop(live, stop, orgs);
   if (d.mode === "marker-execute") checkLiveMirror(live);
-  await requireNoLaterStopDeploy(io.github, SCHEMA_RELEASE.repository, d.stopDeployRun!, stop.stopRunCreatedMs);
+  await requireNoLaterStopDeploy(io.github, SCHEMA_RELEASE.repository, d.stopDeployRun!, stop.stopRunCreatedMs, d.mode === "marker-execute");
 }
 
 /** GitHub OIDC token (audience sts.amazonaws.com) for STS: in memory only. */

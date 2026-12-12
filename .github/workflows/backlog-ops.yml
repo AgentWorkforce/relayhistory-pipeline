@@ -269,6 +269,14 @@ jobs:
   operate:
     needs: prerequisite-gate
     runs-on: ubuntu-latest
+    # marker-execute holds the ingest deploy's own concurrency group (deploy-private-ingest-worker.yml:
+    # private-ingest-production) for the whole job, so no ingest deploy can run between its live stop proof and its last
+    # marker write (a deploy already running makes this job wait, and then its later-deploy check refuses). GitHub keeps
+    # at most one PENDING run per group: a deploy queued behind this job cancels it if it is still pending, or is itself
+    # cancelled by a later pending one; both fail closed. Every other mode keeps a group of its own (no change).
+    concurrency:
+      group: ${{ inputs.mode == 'marker-execute' && 'private-ingest-production' || format('backlog-ops-operate-{0}', github.run_id) }}
+      cancel-in-progress: false
     # Below the 6 h role session (and the 6 h hosted-runner cap): the job ends before its credentials expire, and the
     # run refuses before the tool starts unless the session has at least 5 h left (checkStsExpiration).
     timeout-minutes: 355

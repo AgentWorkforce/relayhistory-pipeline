@@ -93,7 +93,13 @@ export type Get = (path: string) => Promise<any>;
  * No later deploy-private-ingest-worker deploy (by run-name) created at or after the stop run that succeeded or is not
  * finished. One page of at most 100 runs; a longer listing refuses (backlog_ops_stop_runs_truncated).
  */
-export async function requireNoLaterStopDeploy(get: Get, repository: string, stopRunId: string, stopCreatedMs: number): Promise<void> {
+export async function requireNoLaterStopDeploy(get: Get, repository: string, stopRunId: string, stopCreatedMs: number,
+  /**
+   * marker-execute: ANY later deploy attempt refuses, whatever its status or conclusion. A failed or cancelled deploy
+   * may have changed the Worker before it ended, and a later restoration cannot prove the stop held without a gap
+   * (backlog-ops.ts header, "The live stop binding"). admission-quiet-dry keeps the rule above (default false).
+   */
+  anyAttempt = false): Promise<void> {
   const since = new Date(stopCreatedMs).toISOString().replace(/\.\d{3}Z$/u, "Z");
   const workflow = BACKLOG_OPS_STOP_WORKFLOW.split("/").at(-1)!;
   const listing = await get(`/repos/${repository}/actions/workflows/${workflow}/runs?per_page=100&created=${encodeURIComponent(">=" + since)}`);
@@ -106,6 +112,6 @@ export async function requireNoLaterStopDeploy(get: Get, repository: string, sto
     if (typeof run.display_title !== "string") refuse("backlog_ops_stop_later_deploy");
     // A plan (`private-ingest plan <sha>`) changes nothing; every deploy counts, whatever sha its title names.
     if (!run.display_title.startsWith(backlogOpsStopRunName(""))) continue;
-    if (run.status !== "completed" || run.conclusion === "success") refuse("backlog_ops_stop_later_deploy");
+    if (anyAttempt || run.status !== "completed" || run.conclusion === "success") refuse("backlog_ops_stop_later_deploy");
   }
 }
