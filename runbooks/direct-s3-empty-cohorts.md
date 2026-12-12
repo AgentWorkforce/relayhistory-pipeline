@@ -45,44 +45,56 @@ appends to `journal.txt` there; the journal holds counts only. `chain` there bin
 id once, and a later phase refuses unless its argument is exactly that recorded id and the earlier receipts still
 verify (same scope, same sha). Starting over at a new `main` sha starts a new chain.
 
-## Ownership of shared settings
+## Single executor and the open cohort
 
-`PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS`, the `BACKLOG_OPS_ORGS` secrets and `DIRECT_S3_COHORT_CLAIM` are shared.
-Only the runner holding the claim mutates them; hand edits of any of them while a cohort is open are not allowed.
+GitHub variables and secrets have no compare-and-set, so exclusive ownership cannot be enforced in GitHub. The
+runner therefore runs on ONE designated host only: set `DIRECT_S3_EXECUTOR_HOST` to that host's short name
+(`hostname -s`); on any other host every phase refuses. The executor today is pipeline-3's host (the AgentRelayBot
+dispatcher). On that host, fixed state under `$HOME/.agent-tmp/direct-s3-executor/` (independent of
+`DIRECT_S3_STATE`) serializes everything:
 
-- **The claim** is the variable `DIRECT_S3_COHORT_CLAIM` on `private-ingest-production`, value `<scope>/<sha>/<nonce>`.
-  `scope` takes it only when it is empty, waits `DIRECT_S3_CLAIM_SETTLE_SECONDS` (default 5) and re-reads it, so a
-  racing claimant loses before any secret is written. Every mutating phase re-checks that the claim is still this
-  chain's; `cleanup` releases it. Because it lives in GitHub, a second host or state root cannot take or mutate an
-  open cohort. A local lock (`.lock`) additionally serializes invocations on one host.
-- **The stop list** is rewritten from a successful read (a failed read stops; it is never treated as empty). Its
-  `updated_at` is re-read right before the write and must be unchanged (an edit since the read stops the run), and
-  the value is read back after the write and must equal exactly what was written (a later edit stops the run).
-  GitHub variables have no compare-and-set, so the remaining window is the API latency between the re-check and the
-  write; the claim keeps other runners out of it. The pre-image is kept as `stop-list-before-add|remove`.
+- `lock`: an atomic `mkdir` lock held by every invocation;
+- `open-cohort`: the one open cohort (scope, sha and chain). `scope` opens it only when no cohort is open (or the
+  open one's chain recorded `cleanup`); every mutating phase requires it to be this chain; `cleanup` records
+  `cleanup=1` and then frees it, so an interrupted release still leaves a closed chain that frees the slot.
+
+`PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS` and the `BACKLOG_OPS_ORGS` secrets are edited only by this runner on the
+executor while a cohort is open; hand edits are not allowed. As detectors of any outside edit, the stop list is
+rewritten only from a successful read, its `updated_at` is re-read right before the write (an edit since the read
+stops the run), and the value is read back after the write (a later edit stops the run). The pre-image is kept as
+`stop-list-before-add|remove`.
 
 ## Replays and interrupted phases
 
-Before any side effect, a phase records its intent in `chain`. A phase whose result is already recorded refuses
-before acting (no second dispatch). A phase whose intent has no result (it was interrupted, or gh reported a failure
-after creating a run) refuses until it is reconciled:
+Before any side effect a phase records its intent in `chain`; when gh reports the run a dispatch created, its id is
+recorded at once (`<key>_dispatched`). A phase whose result is already recorded refuses before acting. A phase whose
+intent has no result refuses until it is reconciled with `record <key> <run id|none>`:
 
-- `record <key> <run id>`: the run that phase created. It is verified as this chain's dispatch (event, branch, sha,
-  exact title, actor), awaited, and its receipt checked, then recorded.
-- `record <key> none`: the phase had no lasting effect; its intent is cleared and the phase can run again. Check the
-  workflow's run list and the variable first.
+- if the attempt's run id is known, only that run can be recorded (verified, awaited, receipt-checked), never `none`;
+- otherwise, if no run of that workflow with that phase's title exists since the intent (minus 60 s for clock skew),
+  only `none` is accepted and the phase can run again;
+- otherwise the attempt is ambiguous (stop and unstop plans share a title): nothing is adopted on inference. A human
+  checks the run's inputs in GitHub and adopts it with `DIRECT_S3_ADOPT_CONFIRM='ADOPT <scope> <sha> <key> <run id>'`.
+- `scope_set` and `cleanup` are idempotent: `record scope_set none` / `record cleanup none` clear the intent and the
+  phase reruns (a partial secret write, or a lost response after the deletes). `cleanup` also aborts an open cohort
+  whose `scope` never completed.
 
-After `cleanup` (complete or aborted), the chain is closed and every phase but `preflight` refuses.
+After `cleanup` (complete or aborted) the chain is closed and every phase but `preflight` refuses; a successor's
+open cohort is never touched by it.
 
 ## Binding the attestations
 
-`marker-execute` attests `worker_http_admission_off,control_mirror_on`. Before it dispatches, the runner checks:
+`marker-execute` attests `worker_http_admission_off,control_mirror_on`. Before it dispatches, the runner requires:
 
-- the quiet receipt passed for every org and observed THIS chain's stop deploy: its `summary.stop_at` equals the
-  live readback `createdOn` recorded from that deploy's log;
-- that stop deploy is still the latest successful ingest deploy;
-- `PRIVATE_INGEST_S3_FENCE_MIRROR` is `on` and unchanged since before the stop deploy was created;
-- every cohort org is on the live stop list.
+- the latest quiet run (`quiet` may be re-run until the markers are written) to have passed for every org with
+  `gate` `quiet_observation`, `stop_deploy_run` equal to this chain's stop deploy, `stop_in_force` true (its
+  credential step read the live Worker's deployment, version and stop list), and `summary.stop_at` equal to the live
+  readback `createdOn` from that deploy's log;
+- that quiet run to be at most `DIRECT_S3_QUIET_MAX_AGE_SECONDS` (default 1200) old, so after an approval wait run
+  `quiet <stop deploy run>` again;
+- no ingest deploy run of any status after the stop deploy (the workflow can change the Worker before it fails);
+- `PRIVATE_INGEST_S3_FENCE_MIRROR` `on` and unchanged since before the stop deploy was created, and every cohort org
+  on the live stop list.
 
 Receipts are checked against the canonical `backlog-ops-receipt/v1` envelope: `contract`, `mode` (the workflow
 mode), `sha`, `run`, `scope`, `exitCode` 0 at the top, and the tool's counts under `summary`.
@@ -101,14 +113,13 @@ mode), `sha`, `run`, `scope`, `exitCode` 0 at the top, and the tool's counts und
 
 Every phase that writes production state or deploys needs Khaliq's OK under the platform's rules:
 
-- `scope`: takes the claim and writes the `BACKLOG_OPS_ORGS` secrets;
+- `scope`: opens the cohort and writes the `BACKLOG_OPS_ORGS` secrets;
 - `stop-plan`: **writes** the stop-list variable (the plan run itself is read-only);
 - `stop-deploy`: deploys the ingest Worker;
 - `marker-execute`: writes the markers;
 - `unstop-plan`: **writes** the stop-list variable;
 - `unstop-deploy`: deploys the ingest Worker;
-- `cleanup`: deletes the secrets and releases the claim;
-- `record`: adds no write of its own.
+- `cleanup`: deletes the secrets and closes the cohort;
 
-Only `preflight`, `quiet` and `marker-dry` are read-only. Pace cohorts on the indexer queue depth: marking an org
+Only `preflight`, `quiet` and `marker-dry` are read-only (`record` adds no write of its own). Pace cohorts on the indexer queue depth: marking an org
 with large sessions can flood it (Rebel, Dec 8).

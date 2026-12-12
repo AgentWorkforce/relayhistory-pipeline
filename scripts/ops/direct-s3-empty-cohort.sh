@@ -14,18 +14,20 @@
 #   marker-execute  empty-ledger marker-execute (ATTEST); requires every org written/present           [writes markers]
 #   unstop-plan     remove the cohort from the stop list (the marker now carries the stop); plan      [writes a variable]
 #   unstop-deploy   ingest deploy bound to the reviewed unstop-plan run                              [deploy]
-#   cleanup         delete the BACKLOG_OPS_ORGS secret and release the claim; closes the chain       [deletes a secret]
-#   record          reconcile an interrupted phase: record <key> <run id> (verified as this chain's dispatch) or
-#                   record <key> none (the phase had no effect: re-run it)
+#   cleanup         delete the BACKLOG_OPS_ORGS secret; closes the chain and the open cohort          [deletes a secret]
+#   record          reconcile an interrupted phase: record <key> <run id> (only the run that attempt created) or
+#                   record <key> none (only when that attempt provably created no run)
 #
 # Every phase is bound into one chain per (scope, sha): $STATE/chain records each step's run id, and each phase
 # refuses unless the steps before it are recorded for the same scope and sha and their receipts still verify.
 #
-# Single writer: the shared settings (the stop list and BACKLOG_OPS_ORGS) are mutated only under a CLAIM held in
-# GitHub itself (the variable DIRECT_S3_COHORT_CLAIM on the ingest environment), so a second host or state root
-# cannot take a cohort while one is open; every mutating phase re-checks that the claim is still this chain's.
-# A local lock additionally serializes invocations on one host. Before any side effect a phase records its intent;
-# a replay of a phase whose intent has no recorded result refuses until `record` reconciles it.
+# Single authoritative executor: GitHub variables and secrets have no compare-and-set, so exclusivity cannot be
+# enforced there. The runner therefore runs on ONE designated host only (DIRECT_S3_EXECUTOR_HOST must equal this host's
+# short name; the runbook names it) and everything that mutates the shared settings is serialized by host-level state
+# under a FIXED path ($HOME/.agent-tmp/direct-s3-executor, independent of DIRECT_S3_STATE): an atomic lock for every
+# invocation, and the one OPEN cohort (scope/sha) that alone may mutate until its cleanup closes it. The pre-write
+# updated_at re-check and the read-back remain as detectors of any outside edit; outside edits are not allowed.
+# Before any side effect a phase records its intent; a replay refuses until `record` reconciles it.
 #
 # Stop rule: a non-success run, a refused org, a moved main, a scope mismatch or a broken chain exits nonzero and the
 # cohort stays where it is (a stopped org's uploads get a retryable 503; the desktop keeps its batches).
@@ -37,6 +39,8 @@
 # usage: direct-s3-empty-cohort.sh <phase> <cohort-file> <main-sha> [run id]   (record: <key> <run id|none>)
 #   stop-deploy <stop-plan run> | quiet <stop-deploy run> | marker-execute <marker-dry run> | unstop-deploy <unstop-plan run>
 set -euo pipefail
+shopt -s inherit_errexit 2>/dev/null || true   # bash >= 4.4; on older bash every critical $(...) read below also
+# propagates its failure explicitly (|| die / || exit 1), so a failed read never yields an empty string
 umask 077
 
 R=${DIRECT_S3_REPO:-AgentWorkforce/relayhistory-pipeline}
@@ -48,12 +52,11 @@ INGEST_ENV=private-ingest-production
 STOP_VAR=PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS
 BY_MARKER_VAR=PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER
 MIRROR_VAR=PRIVATE_INGEST_S3_FENCE_MIRROR
-CLAIM_VAR=DIRECT_S3_COHORT_CLAIM
-CLAIM_SETTLE_SECONDS=${DIRECT_S3_CLAIM_SETTLE_SECONDS:-5}
 PINNED_DISPATCHERS="khaliqgant AgentRelayBot"
 ATTEST_CLAUSE="worker_http_admission_off,control_mirror_on"
 STOP_LIST_MAX_BYTES=5000
 POLL=${DIRECT_S3_POLL_SECONDS:-20}
+QUIET_MAX_AGE_SECONDS=${DIRECT_S3_QUIET_MAX_AGE_SECONDS:-1200}   # marker-execute needs a live-verified quiet this fresh
 
 die() { echo "STOP: $*" >&2; exit 1; }
 [ $# -ge 3 ] || die "usage: $0 <phase> <cohort-file> <main-sha> [run id]"
@@ -79,9 +82,16 @@ mkdir -p "$STATE"; chmod 700 "$ROOT" "$ROOT/$SCOPE" "$STATE"
 CHAIN=$STATE/chain
 touch "$CHAIN"
 
-LOCK=$ROOT/.lock
+[ -n "${DIRECT_S3_EXECUTOR_HOST:-}" ] || die "DIRECT_S3_EXECUTOR_HOST is not set: the runner runs only on the designated executor"
+[ "$(hostname -s)" = "$DIRECT_S3_EXECUTOR_HOST" ] || die "this host is not the designated executor ($DIRECT_S3_EXECUTOR_HOST)"
+HOSTDIR=$HOME/.agent-tmp/direct-s3-executor          # fixed per host: shared by every state root
+mkdir -p "$HOSTDIR"; chmod 700 "$HOSTDIR"
+LOCK=$HOSTDIR/lock
 mkdir "$LOCK" 2>/dev/null || die "another runner invocation holds $LOCK (remove it only if no runner is running)"
 trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+OPEN=$HOSTDIR/open-cohort                            # "<scope>/<sha> <chain path>" of the one open cohort
+ME_CHAIN="$SCOPE/$SHA $STATE/chain"
+
 
 log() { echo "$(date -u +%FT%TZ) $SCOPE ${SHA:0:12} $PHASE $*" >> "$STATE/journal.txt"; echo "$*"; }
 get() { { grep -m1 "^$1=" "$CHAIN" || true; } | cut -d= -f2-; }
@@ -92,8 +102,14 @@ begin() {
   [ -z "$(get "$1")" ] || die "chain already records $1=$(get "$1"): $PHASE already done for this scope and sha"
   [ -z "$(get "$1_intent")" ] || die "an earlier $PHASE attempt may have acted ($1_intent recorded, no result): inspect it, then 'record $1 <run id>' or 'record $1 none'"
   echo "$1_intent=$(date -u +%FT%TZ)" >> "$CHAIN"
+  CUR_KEY=$1
 }
+CUR_KEY=""
+drop() { { grep -v "^$1=" "$CHAIN" || true; } > "$CHAIN.tmp"; mv "$CHAIN.tmp" "$CHAIN"; }   # remove one key's lines
 need() { [ -n "$(get "$1")" ] || die "chain has no $1 for this scope and sha: run that phase first"; }
+# Quiet may be re-run (each a fresh live check of the stop); keys quiet.1, quiet.2, ...; the latest one counts.
+quiet_count() { { grep -c '^quiet\.[0-9]*=' "$CHAIN" || true; }; }
+latest_quiet() { local n; n=$(quiet_count); [ "$n" -gt 0 ] && get "quiet.$n" || true; }
 bind() { need "$1"; [ "$ARG" = "$(get "$1")" ] || die "$PHASE must bind this chain's $1 run $(get "$1"), not '$ARG'"; }
 
 need_main() { [ "$(gh api "repos/$R/git/ref/heads/main" --jq .object.sha)" = "$SHA" ] || die "main moved off $SHA (freeze broken)"; }
@@ -124,20 +140,14 @@ var_updated_at() { # the variable's updated_at, or "unset"; any other failure st
   die "cannot read $1 on $INGEST_ENV: $out"
 }
 
-# The GitHub-side claim: "<scope>/<sha>/<nonce>". Taken by `scope`, released by `cleanup`.
-own_claim() {
-  local mine cur; mine=$(get claim); [ -n "$mine" ] || die "this chain holds no claim (run scope first)"
-  cur=$(env_var "$CLAIM_VAR"); [ "$cur" = "$mine" ] || die "the cohort claim is '$cur', not this chain's: another runner owns the shared settings"
+# The open cohort: only it may mutate the shared settings. A cohort whose chain recorded cleanup is closed.
+open_is_mine() { [ -s "$OPEN" ] && [ "$(cat "$OPEN")" = "$ME_CHAIN" ]; }
+open_is_free() {
+  [ -s "$OPEN" ] || return 0
+  local other; other=$(cut -d' ' -f2- < "$OPEN")
+  [ -f "$other" ] && grep -q '^cleanup=1$' "$other"
 }
-take_claim() {
-  local cur nonce want
-  cur=$(env_var "$CLAIM_VAR"); [ -z "$cur" ] || die "the cohort claim is held by '$cur': finish or release that cohort first"
-  nonce=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n'); want="$SCOPE/$SHA/$nonce"
-  printf '%s' "$want" | gh variable set "$CLAIM_VAR" -R "$R" --env "$INGEST_ENV" || die "writing $CLAIM_VAR failed"
-  sleep "$CLAIM_SETTLE_SECONDS"   # a racing claimant's write lands in this window; the re-read sees whoever won
-  [ "$(env_var "$CLAIM_VAR")" = "$want" ] || die "lost the cohort claim to another runner"
-  echo "claim=$want" >> "$CHAIN"
-}
+own_open() { open_is_mine || die "this chain is not the open cohort on this executor ($(cat "$OPEN" 2>/dev/null | cut -d' ' -f1))"; }
 
 run_title() { case "$1" in "$BACKLOG") echo "backlog ops $2 $SHA" ;; "$INGEST") echo "private-ingest $2 $SHA" ;; esac; }
 
@@ -152,6 +162,7 @@ dispatch() {
   out=$(gh workflow run "$wf" -R "$R" --ref main -f mode="$mode" -f sha="$SHA" "$@" 2>&1) || die "dispatch of $wf $mode failed: $out"
   id=$(printf '%s\n' "$out" | sed -nE "s#.*github\.com/$R/actions/runs/([0-9]+).*#\1#p" | head -1)
   [ -n "$id" ] || die "gh did not report the created run for $wf $mode (needs gh >= 2.50): $out"
+  [ -n "$CUR_KEY" ] && echo "${CUR_KEY}_dispatched=$id" >> "$CHAIN"   # recorded before anything else can fail
   seen=$(gh api "repos/$R/actions/runs/$id" \
     --jq '"\(.event)|\(.head_branch)|\(.head_sha)|\(.display_title)|\(.triggering_actor.login)"')
   [ "$seen" = "workflow_dispatch|main|$SHA|$(run_title "$wf" "$mode")|$ME" ] || die "run $id is not this dispatch ($seen)"
@@ -214,6 +225,9 @@ verify_marker() { # $1 dry|execute, $2 run id
 verify_quiet() { # $1 run id
   local j=$STATE/quiet-$1.json want
   verify_envelope "$j" admission-quiet-dry "$1"
+  [ "$(rf "$j" gate)" = quiet_observation ] || die "quiet receipt gate '$(rf "$j" gate)'"
+  [ "$(rf "$j" stop_deploy_run)" = "$(get stop_deploy)" ] || die "quiet observed stop deploy '$(rf "$j" stop_deploy_run)', not this chain's $(get stop_deploy)"
+  [ "$(rf "$j" stop_in_force)" = True ] || die "quiet did not find the stop in force (stop_in_force=$(rf "$j" stop_in_force))"
   [ "$(rf "$j" summary.verdict)" = pass ] || die "quiet verdict '$(rf "$j" summary.verdict)'"
   [ "$(num "$j" summary.orgs)" = "$N" ] || die "quiet covered $(rf "$j" summary.orgs) orgs, the cohort has $N"
   want=$(cat "$STATE/stop-readback-created-ms" 2>/dev/null || true)
@@ -235,41 +249,51 @@ for line in open(sys.argv[1], errors="replace"):
 
 set_stop_list() { # $1 = add|remove; writes the variable, re-reads it, keeps the pre-image
   local raw cur next want at0 at1
-  at0=$(var_updated_at "$STOP_VAR"); raw=$(env_var "$STOP_VAR")
+  at0=$(var_updated_at "$STOP_VAR") || die "cannot read $STOP_VAR"; raw=$(env_var "$STOP_VAR") || die "cannot read $STOP_VAR"
   cur=$(printf '%s' "$raw" | tr ',' '\n' | grep -v '^$' || true)
   if [ "$1" = add ]; then next=$(printf '%s\n%s\n' "$cur" "$ORGS" | grep -v '^$' | LC_ALL=C sort -u)
   else next=$(printf '%s\n' "$cur" | grep -v '^$' | grep -vxF -f <(printf '%s\n' "$ORGS") || true); fi
   want=$(printf '%s\n' "$next" | grep -v '^$' | paste -sd, - || true)
   [ "${#want}" -le "$STOP_LIST_MAX_BYTES" ] || die "stop list would be ${#want} bytes (cap $STOP_LIST_MAX_BYTES): unstop earlier cohorts first"
   printf '%s' "$raw" > "$STATE/stop-list-before-$1"
-  # No compare-and-set exists for GitHub variables. Under the claim no other runner writes; this re-check, right
+  # No compare-and-set exists for GitHub variables. On the single executor no other runner writes; this re-check, right
   # before the write, catches any other edit since the read (to API latency); the read-back catches one after it.
-  at1=$(var_updated_at "$STOP_VAR"); [ "$at1" = "$at0" ] || die "$STOP_VAR was edited since it was read ($at0 -> $at1); rerun"
+  at1=$(var_updated_at "$STOP_VAR") || die "cannot read $STOP_VAR"; [ "$at1" = "$at0" ] || die "$STOP_VAR was edited since it was read ($at0 -> $at1); rerun"
   printf '%s' "$want" | gh variable set "$STOP_VAR" -R "$R" --env "$INGEST_ENV" || die "writing $STOP_VAR failed"
-  [ "$(env_var "$STOP_VAR")" = "$want" ] || die "$STOP_VAR does not read back as written (concurrent writer?); pre-image in $STATE/stop-list-before-$1"
+  local back; back=$(env_var "$STOP_VAR") || die "cannot read back $STOP_VAR"
+  [ "$back" = "$want" ] || die "$STOP_VAR does not read back as written (concurrent writer?); pre-image in $STATE/stop-list-before-$1"
   log "stop list $1: $(printf '%s\n' "$cur" | grep -c . || true) -> $(printf '%s\n' "$want" | tr ',' '\n' | grep -c . || true) orgs"
 }
 
 # How many cohort orgs the live stop list holds: read FIRST (a failed read stops the script), then exact set
 # membership of distinct entries, so duplicates cannot inflate it and a failed read can never read as 0.
 stopped_count() {
-  local raw; raw=$(env_var "$STOP_VAR")
+  local raw; raw=$(env_var "$STOP_VAR") || exit 1
   LC_ALL=C comm -12 <(printf '%s' "$raw" | tr ',' '\n' | grep -v '^$' | LC_ALL=C sort -u) <(printf '%s\n' "$ORGS") | grep -c . || true
 }
-need_all_stopped() { local c; c=$(stopped_count); [ "$c" = "$N" ] || die "$1 ($c of $N cohort orgs on $STOP_VAR)"; }
-need_none_stopped() { local c; c=$(stopped_count); [ "$c" = 0 ] || die "$1 ($c of $N cohort orgs still on $STOP_VAR)"; }
+need_all_stopped() { local c; c=$(stopped_count) || die "cannot read $STOP_VAR"; [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" = "$N" ] || die "$1 ($c of $N cohort orgs on $STOP_VAR)"; }
+need_none_stopped() { local c; c=$(stopped_count) || die "cannot read $STOP_VAR"; [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" = 0 ] || die "$1 ($c of $N cohort orgs still on $STOP_VAR)"; }
 
-# The stop deploy must still be what serves: no later successful ingest deploy, and the fence mirror (baked into
-# that deploy) unchanged since before it was created.
+# The stop deploy must still be what serves. The ingest workflow can change the Worker before it fails, so ANY later
+# deploy run (in progress, failed or cancelled included) disqualifies it. The live check itself is the latest quiet
+# run: its credential step reads the live Worker's deployment, version and stop list (admission-stop.ts) and records
+# stop_in_force; it must be fresh, so an approval wait before marker-execute means re-running quiet.
 need_effective_stop() {
-  local dep latest created mirror_at
+  local dep latest q age
   dep=$(get stop_deploy)
-  latest=$(gh run list -R "$R" --workflow "$INGEST" --status success --limit 50 --json databaseId,displayTitle \
-    --jq '[.[]|select(.displayTitle|startswith("private-ingest deploy "))][0].databaseId')
-  [ "$latest" = "$dep" ] || die "a later ingest deploy ($latest) replaced this chain's stop deploy $dep"
-  created=$(gh api "repos/$R/actions/runs/$dep" --jq .created_at)
-  mirror_at=$(gh api "repos/$R/environments/$INGEST_ENV/variables/$MIRROR_VAR" --jq .updated_at)
+  latest=$(gh run list -R "$R" --workflow "$INGEST" --limit 50 --json databaseId,displayTitle | python3 -I -c 'import json,sys
+runs=[r for r in json.load(sys.stdin) if str(r.get("displayTitle","")).startswith("private-ingest deploy ")]
+print(max((r["databaseId"] for r in runs), default=""))') || die "cannot list $INGEST runs"
+  [ "$latest" = "$dep" ] || die "ingest deploy run $latest came after this chain's stop deploy $dep"
+  created=$(gh api "repos/$R/actions/runs/$dep" --jq .created_at) || die "cannot read run $dep"
+  mirror_at=$(var_updated_at "$MIRROR_VAR") || die "cannot read $MIRROR_VAR"
   [[ "$mirror_at" < "$created" ]] || die "$MIRROR_VAR changed after the stop deploy: the deployed mirror is unproven"
+  q=$(latest_quiet); [ -n "$q" ] || die "no quiet run in this chain"
+  verify_quiet "$q"
+  age=$(gh api "repos/$R/actions/runs/$q" --jq .updated_at | python3 -I -c 'import sys,datetime
+t=datetime.datetime.strptime(sys.stdin.read().strip(),"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+print(int((datetime.datetime.now(datetime.timezone.utc)-t).total_seconds()))') || die "cannot read run $q"
+  [ "$age" -le "$QUIET_MAX_AGE_SECONDS" ] || die "the latest quiet run $q is ${age}s old (max $QUIET_MAX_AGE_SECONDS): run 'quiet $dep' again first"
 }
 
 ingest_confirmation() { # the exact deploy confirmation (scripts/private-ingest-ci.ts preflightPrivateIngest)
@@ -287,112 +311,139 @@ preflight)
   need_dispatcher; need_main; need_idle "$BACKLOG"; need_idle "$INGEST"
   [ "$(env_var $MIRROR_VAR)" = on ] || die "$MIRROR_VAR is not on: the marker's control_mirror_on attestation would be false"
   [ "$(env_var $BY_MARKER_VAR)" = true ] || echo "WARN: $BY_MARKER_VAR is not true: unstop-plan will refuse; this cohort would stay on the stop list" >&2
-  log "orgs=$N claim='$(env_var $CLAIM_VAR)' ready; next: scope" ;;
+  log "orgs=$N open=$(cut -d' ' -f1 < "$OPEN" 2>/dev/null || echo none) ready; next: scope" ;;
 scope)
   need_dispatcher; need_main
-  [ -z "$(get claim)" ] || die "this chain already holds a claim: scope already ran"
-  take_claim
+  open_is_mine || open_is_free || die "cohort $(cut -d' ' -f1 < "$OPEN") is open on this executor: finish its cleanup first"
+  printf '%s' "$ME_CHAIN" > "$OPEN"   # opened before any setting is written; a partial scope reruns after 'record scope_set none'
   begin scope_set
   for e in "$DRY_ENV" "$EXEC_ENV"; do printf '%s' "$CSV" | gh secret set BACKLOG_OPS_ORGS -R "$R" --env "$e" || die "setting BACKLOG_OPS_ORGS on $e failed"; done
-  put scope_set 1; log "claim taken; BACKLOG_OPS_ORGS set on $DRY_ENV and $EXEC_ENV; next: stop-plan" ;;
+  put scope_set 1; log "cohort open; BACKLOG_OPS_ORGS set on $DRY_ENV and $EXEC_ENV; next: stop-plan" ;;
 stop-plan)
-  need scope_set; need_dispatcher; need_main; need_idle "$INGEST"; own_claim
+  need scope_set; need_dispatcher; need_main; need_idle "$INGEST"; own_open
   begin stop_plan
   set_stop_list add
-  dispatch "$INGEST" plan; put stop_plan_dispatched "$DISPATCHED"; await "$DISPATCHED" stop-plan; put stop_plan "$DISPATCHED"
+  dispatch "$INGEST" plan; await "$DISPATCHED" stop-plan; put stop_plan "$DISPATCHED"
   log "review the plan (only $STOP_VAR may change), then: stop-deploy $DISPATCHED" ;;
 stop-deploy)
-  bind stop_plan; need_dispatcher; need_idle "$INGEST"; own_claim
+  bind stop_plan; need_dispatcher; need_idle "$INGEST"; own_open
   need_all_stopped "the cohort is not wholly on the stop list"
   begin stop_deploy
   dispatch "$INGEST" deploy -f plan_run="$ARG" -f confirmation="$(ingest_confirmation "$ARG")"
-  put stop_deploy_dispatched "$DISPATCHED"; await "$DISPATCHED" stop-deploy
+  await "$DISPATCHED" stop-deploy
   ms=$(readback_created_ms "$STATE/stop-deploy-$DISPATCHED.log"); [[ "$ms" =~ ^[0-9]+$ ]] || die "stop deploy $DISPATCHED has no live readback in its log"
   printf '%s' "$ms" > "$STATE/stop-readback-created-ms"
   put stop_deploy "$DISPATCHED"; log "next: quiet $DISPATCHED" ;;
 quiet)
-  bind stop_deploy; need_dispatcher; need_idle "$BACKLOG"; own_claim
-  begin quiet
-  dispatch "$BACKLOG" admission-quiet-dry -f stop_deploy_run="$ARG"; put quiet_dispatched "$DISPATCHED"; await "$DISPATCHED" quiet
-  verify_quiet "$DISPATCHED"; put quiet "$DISPATCHED"; log "next: marker-dry" ;;
+  bind stop_deploy; need_dispatcher; need_idle "$BACKLOG"; own_open
+  [ -z "$(get marker_execute)" ] || die "markers are already written for this chain"
+  k="quiet.$(( $(quiet_count) + 1 ))"
+  begin "$k"
+  dispatch "$BACKLOG" admission-quiet-dry -f stop_deploy_run="$ARG"; await "$DISPATCHED" quiet
+  verify_quiet "$DISPATCHED"; put "$k" "$DISPATCHED"; log "$k recorded; next: marker-dry (or marker-execute if it is recorded)" ;;
 marker-dry)
-  need quiet; need_dispatcher; need_idle "$BACKLOG"; own_claim
+  [ -n "$(latest_quiet)" ] || die "chain has no quiet run: run quiet first"; need_dispatcher; need_idle "$BACKLOG"; own_open
   begin marker_dry
-  dispatch "$BACKLOG" marker-dry; put marker_dry_dispatched "$DISPATCHED"; await "$DISPATCHED" marker-dry
+  dispatch "$BACKLOG" marker-dry; await "$DISPATCHED" marker-dry
   verify_marker dry "$DISPATCHED"; put marker_dry "$DISPATCHED"; log "next: marker-execute $DISPATCHED" ;;
 marker-execute)
-  bind marker_dry; need stop_deploy; need quiet
-  verify_marker dry "$ARG"; verify_quiet "$(get quiet)"
-  need_dispatcher; need_idle "$BACKLOG"; need_idle "$INGEST"; own_claim
+  bind marker_dry; need stop_deploy
+  verify_marker dry "$ARG"
+  need_dispatcher; need_idle "$BACKLOG"; need_idle "$INGEST"; own_open
   [ "$(env_var $MIRROR_VAR)" = on ] || die "$MIRROR_VAR is not on: control_mirror_on cannot be attested"
   need_all_stopped "worker_http_admission_off cannot be attested"
   need_effective_stop
   begin marker_execute
   dispatch "$BACKLOG" marker-execute -f dry_run="$ARG" \
     -f confirmation="MARKER-EXECUTE $SHA DRY $ARG EMPTY-LEDGER ATTEST $SCOPE $ATTEST_CLAUSE"
-  put marker_execute_dispatched "$DISPATCHED"; await "$DISPATCHED" marker-execute
+  await "$DISPATCHED" marker-execute
   verify_marker execute "$DISPATCHED"; put marker_execute "$DISPATCHED"
   log "markers written=$(rf "$STATE/marker-execute-$DISPATCHED.json" orgs_written) present=$(rf "$STATE/marker-execute-$DISPATCHED.json" orgs_present); next: unstop-plan" ;;
 unstop-plan)
   need marker_execute; verify_marker execute "$(get marker_execute)"
-  need_dispatcher; need_main; need_idle "$INGEST"; own_claim
+  need_dispatcher; need_main; need_idle "$INGEST"; own_open
   [ "$(env_var $BY_MARKER_VAR)" = true ] || die "$BY_MARKER_VAR is not true: removing the cohort would reopen SQL admission for marked orgs"
   begin unstop_plan
   set_stop_list remove
-  dispatch "$INGEST" plan; put unstop_plan_dispatched "$DISPATCHED"; await "$DISPATCHED" unstop-plan; put unstop_plan "$DISPATCHED"
+  dispatch "$INGEST" plan; await "$DISPATCHED" unstop-plan; put unstop_plan "$DISPATCHED"
   log "review the plan (only $STOP_VAR may change), then: unstop-deploy $DISPATCHED" ;;
 unstop-deploy)
   bind unstop_plan; need marker_execute; verify_marker execute "$(get marker_execute)"
-  need_dispatcher; need_idle "$INGEST"; own_claim
+  need_dispatcher; need_idle "$INGEST"; own_open
   [ "$(env_var $BY_MARKER_VAR)" = true ] || die "$BY_MARKER_VAR is not true"
   need_none_stopped "the unstop plan no longer matches the live stop list"
   begin unstop_deploy
   dispatch "$INGEST" deploy -f plan_run="$ARG" -f confirmation="$(ingest_confirmation "$ARG")"
-  put unstop_deploy_dispatched "$DISPATCHED"; await "$DISPATCHED" unstop-deploy; put unstop_deploy "$DISPATCHED"; log "next: cleanup" ;;
+  await "$DISPATCHED" unstop-deploy; put unstop_deploy "$DISPATCHED"; log "next: cleanup" ;;
 cleanup)
-  need scope_set; need_dispatcher; need_idle "$BACKLOG"; own_claim
+  need_dispatcher; need_idle "$BACKLOG"; own_open   # also aborts a cohort whose scope never completed
   begin cleanup
   for e in "$DRY_ENV" "$EXEC_ENV"; do   # an already-absent secret (a partial earlier cleanup) is fine; anything else stops
     if ! out=$(gh secret delete BACKLOG_OPS_ORGS -R "$R" --env "$e" 2>&1); then
-      case "$out" in *"HTTP 404"*|*"Not Found"*) ;; *) die "deleting BACKLOG_OPS_ORGS on $e failed ($out); record cleanup none, then rerun cleanup" ;; esac
+      case "$out" in *"HTTP 404"*|*"Not Found"*) ;; *) die "deleting BACKLOG_OPS_ORGS on $e failed ($out); 'record cleanup none', then rerun cleanup" ;; esac
     fi
   done
-  printf '%s' "" | gh variable set "$CLAIM_VAR" -R "$R" --env "$INGEST_ENV" || die "releasing $CLAIM_VAR failed; record cleanup none, then rerun cleanup"
-  put cleanup 1
-  if [ -n "$(get unstop_deploy)" ]; then log "claim released; BACKLOG_OPS_ORGS removed; cohort complete"
-  else log "claim released; BACKLOG_OPS_ORGS removed; cohort ABORTED before unstop (its orgs stay on the stop list)"; fi ;;
+  put cleanup 1; rm -f "$OPEN"        # recorded first: an interrupted release leaves a closed chain, which frees the slot
+  if [ -n "$(get unstop_deploy)" ]; then log "BACKLOG_OPS_ORGS removed; cohort complete"
+  else log "BACKLOG_OPS_ORGS removed; cohort ABORTED before unstop (its orgs stay on the stop list)"; fi ;;
 record)
-  # Reconcile an interrupted phase. <key> is the chain key of the phase (stop_plan, stop_deploy, quiet, marker_dry,
-  # marker_execute, unstop_plan, unstop_deploy, scope_set, cleanup).
+  # Reconcile an interrupted phase from POSITIVE evidence about that attempt only:
+  #   - its dispatch reported a run id ("<key>_dispatched"): only that id can be recorded, never 'none';
+  #   - otherwise the runs of the phase's workflow with this phase's exact title created since the attempt's intent:
+  #     none -> only 'none'; any -> hold, unless a human adopts one with the typed DIRECT_S3_ADOPT_CONFIRM.
+  # Non-run phases (scope_set, cleanup) are idempotent: 'none' clears the intent and the phase reruns.
   key=$ARG val=$ARG2
-  [ -n "$(get "${key}_intent")" ] || die "no unreconciled intent for '$key'"
+  intent=$(get "${key}_intent"); [ -n "$intent" ] || die "no unreconciled intent for '$key'"
   [ -z "$(get "$key")" ] || die "chain already records $key"
-  need_dispatcher
-  if [ "$val" = none ]; then
-    # The earlier attempt had no lasting effect: clear the intent so the phase can run again.
-    grep -v "^${key}_intent=\|^${key}_dispatched=" "$CHAIN" > "$CHAIN.tmp"; mv "$CHAIN.tmp" "$CHAIN"
-    log "intent for $key cleared by operator (no effect); rerun the phase"
+  need_dispatcher; own_open
+  case "$key" in
+    scope_set|cleanup)
+      [ "$val" = none ] || die "record $key takes only 'none' (the phase is idempotent: rerun it)"
+      drop "${key}_intent"
+      log "intent for $key cleared; rerun the phase"; exit 0 ;;
+    stop_plan|unstop_plan) wf=$INGEST mode=plan tag=${key//_/-} ;;
+    stop_deploy|unstop_deploy) wf=$INGEST mode=deploy tag=${key//_/-} ;;
+    quiet.[0-9]*) wf=$BACKLOG mode=admission-quiet-dry tag=quiet ;;
+    marker_dry) wf=$BACKLOG mode=marker-dry tag=marker-dry ;;
+    marker_execute) wf=$BACKLOG mode=marker-execute tag=marker-execute ;;
+    *) die "unknown chain key '$key'" ;;
+  esac
+  known=$(get "${key}_dispatched")
+  if [ -n "$known" ]; then
+    [ "$val" = "$known" ] || die "this attempt dispatched run $known; only it can be recorded"
   else
-    [[ "$val" =~ ^[0-9]+$ ]] || die "record needs a run id or 'none'"
-    case "$key" in
-      stop_plan|unstop_plan) wf=$INGEST mode=plan tag=${key//_/-} ;;
-      stop_deploy|unstop_deploy) wf=$INGEST mode=deploy tag=${key//_/-} ;;
-      quiet) wf=$BACKLOG mode=admission-quiet-dry tag=quiet ;;
-      marker_dry) wf=$BACKLOG mode=marker-dry tag=marker-dry ;;
-      marker_execute) wf=$BACKLOG mode=marker-execute tag=marker-execute ;;
-      *) die "record <run id> applies to run phases only; use 'record $key none' and rerun" ;;
-    esac
-    seen=$(gh api "repos/$R/actions/runs/$val" \
-      --jq '"\(.event)|\(.head_branch)|\(.head_sha)|\(.display_title)|\(.triggering_actor.login)"')
-    [ "$seen" = "workflow_dispatch|main|$SHA|$(run_title "$wf" "$mode")|$ME" ] || die "run $val is not this chain's $key dispatch ($seen)"
-    await "$val" "$tag"
-    case "$key" in
-      marker_dry) verify_marker dry "$val" ;;
-      marker_execute) verify_marker execute "$val" ;;
-      quiet) verify_quiet "$val" ;;
-      stop_deploy) ms=$(readback_created_ms "$STATE/stop-deploy-$val.log"); [[ "$ms" =~ ^[0-9]+$ ]] || die "no live readback in $val"; printf '%s' "$ms" > "$STATE/stop-readback-created-ms" ;;
-    esac
-    put "$key" "$val"; log "recorded $key=$val after verification"
-  fi ;;
+    cands=$(gh run list -R "$R" --workflow "$wf" --event workflow_dispatch --limit 50 \
+      --json databaseId,createdAt,displayTitle | python3 -I -c 'import json,sys
+import datetime
+title,intent=sys.argv[1:3]
+# 60 s before the intent absorbs clock skew; it can only add candidates (an ambiguity hold), never hide one.
+since=(datetime.datetime.strptime(intent,"%Y-%m-%dT%H:%M:%SZ")-datetime.timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+runs=[r for r in json.load(sys.stdin) if r.get("displayTitle")==title and r.get("createdAt","")>=since]
+print(" ".join(str(r["databaseId"]) for r in runs))' "$(run_title "$wf" "$mode")" "$intent") || die "cannot list $wf runs"
+    n=$(printf '%s' "$cands" | wc -w | tr -d ' ')
+    if [ "$n" = 0 ]; then
+      [ "$val" = none ] || die "no $wf $mode run exists since this attempt's intent ($intent): only 'none' can be recorded"
+      drop "${key}_intent"
+      log "no run since $intent: intent for $key cleared; rerun the phase"; exit 0
+    fi
+    # Runs exist but none is known to be this attempt's (same title, stop and unstop plans alike): never adopt one on
+    # inference. A human who has checked the run's inputs in GitHub adopts it with the exact typed confirmation.
+    want="ADOPT $SCOPE $SHA $key $val"
+    case " $cands " in *" $val "*) ;; *) die "ambiguous: $n $wf $mode run(s) since $intent ($cands); $val is not one of them, and none is known to be this attempt's" ;; esac
+    [ "${DIRECT_S3_ADOPT_CONFIRM:-}" = "$want" ] || die "ambiguous: $n $wf $mode run(s) since $intent ($cands) and none is known to be this attempt's. Check run $val's inputs by hand, then rerun with DIRECT_S3_ADOPT_CONFIRM='$want'"
+    log "run $val adopted for $key by typed confirmation"
+  fi
+  ME=$(gh api user --jq .login)
+  seen=$(gh api "repos/$R/actions/runs/$val" \
+    --jq '"\(.event)|\(.head_branch)|\(.head_sha)|\(.display_title)|\(.triggering_actor.login)"')
+  [ "$seen" = "workflow_dispatch|main|$SHA|$(run_title "$wf" "$mode")|$ME" ] || die "run $val is not this chain's $key dispatch ($seen)"
+  await "$val" "$tag"
+  case "$key" in
+    marker_dry) verify_marker dry "$val" ;;
+    marker_execute) verify_marker execute "$val" ;;
+    quiet.[0-9]*) verify_quiet "$val" ;;
+    stop_deploy) ms=$(readback_created_ms "$STATE/stop-deploy-$val.log"); [[ "$ms" =~ ^[0-9]+$ ]] || die "no live readback in $val"; printf '%s' "$ms" > "$STATE/stop-readback-created-ms" ;;
+  esac
+  put "$key" "$val"; log "recorded $key=$val after verification" ;;
 *) die "unknown phase $PHASE" ;;
 esac
