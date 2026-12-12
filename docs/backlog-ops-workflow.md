@@ -197,7 +197,8 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
   drained queue and control-mirror attestation, the marker checks every org in one read-only repeatable-read SQL snapshot.
   Any batch rows (including canonical receipts), stage intents, slots, revisions, ownership or SQL deletion/reset rows refuse this path.
   The execute repeats the proof. It binds its successful empty-ledger dry and uses
-  `MARKER-EXECUTE <sha> DRY <dry_run> EMPTY-LEDGER ATTEST <scope> worker_http_admission_off,control_mirror_on`.
+  `MARKER-EXECUTE <sha> DRY <dry_run> EMPTY-LEDGER STOP <stop_deploy_run> QUIET <quiet_run> ATTEST <scope> worker_http_admission_off,control_mirror_on`
+  (see "The live stop binding (marker-execute)").
   A mixed scope writes no markers. Orgs with an empty SQL ledger need only their markers.
 - **Buffered backlog.** Bind a catch-up and FULL. The refresh order above cannot supply the catch-up. Scope both backfills
   to the marker's exact org set. The marker compares the scope-wide SQL fingerprint and revision-merge count and checks
