@@ -297,7 +297,7 @@ test("marker-execute: any later ingest deploy run, a changed mirror or a stale q
 
 test("marker-execute: the receipt must bind the dispatched stop and quiet runs, stop in force, no reconcile flag", () => {
   const base = { stop_deploy_run: "__STOP__", quiet_run: "__QUIET__", stop_in_force: true };
-  for (const [o, want] of [[{ stop_deploy_run: "1" }, "records stop deploy"], [{ quiet_run: "1" }, "records quiet run"],
+  for (const [o, want] of [[{ stop_deploy_run: "1" }, "no receipt bound to this exact dispatch"], [{ quiet_run: "1" }, "no receipt bound to this exact dispatch"],
     [{ stop_in_force: false, stop_refused: "backlog_ops_stop_mirror" }, "did not find the stop in force"],
     [{ reconcile_required: true }, "reconcile_required"]] as Array<[Record<string, unknown>, string]>) {
     rmSync(dir, { recursive: true, force: true }); mkdirSync(dir);                  // a fresh world per case
@@ -316,7 +316,8 @@ test("marker-execute: the receipt must bind the dispatched stop and quiet runs, 
     expect(r.err).toContain("RECONCILE");
     expect(r.err).toContain(want);
     expect(chain()).not.toContain("marker_execute=");
-    expect(existsSync(join(state, SCOPE, SHA, `marker-execute-${lastRun()}.json`))).toBe(true);   // evidence kept
+    // Evidence kept: the run log (holding the receipt line) stays for inspection; an unbound receipt is never used.
+    expect(existsSync(join(state, SCOPE, SHA, `marker-execute-${lastRun()}.log`))).toBe(true);
   }
 });
 
@@ -373,6 +374,33 @@ test("failed marker-execute evidence: kept across an unavailable refetch; a malf
   expect(chain()).not.toContain("marker_execute=");
 });
 
+test("failed marker-execute evidence: a held receipt of another run (same stop/quiet ids) is set aside, never counted", () => {
+  const { dry } = throughMarkerDry();
+  put("conclusion_marker-execute", "failure"); put("no_logs", ""); put("no_artifact", "");
+  expect(run("marker-execute", dry).err).toContain("no receipt bound to this exact dispatch");
+  const id = lastRun(), held = join(state, SCOPE, SHA, `marker-execute-${id}.json`);
+  // A legacy/foreign receipt sits where this run's would be: other run id, same stop and quiet ids, made-up counts.
+  const c = chain(), stop = /^stop_deploy=(\d+)$/m.exec(c)![1], quiet = /^marker_execute_quiet=(\d+)$/m.exec(c)![1];
+  writeFileSync(held, envelope("marker-execute", markerSummary("execute", { orgs_written: 99 }), { stop_deploy_run: stop, quiet_run: quiet,
+    stop_in_force: false, reconcile_required: true, exitCode: 1 }).replace(/__RUN__/g, "1").replace(/__SHA__/g, SHA));
+  const r = run("record", "marker_execute", id);
+  expect(r.err).toContain("no receipt bound to this exact dispatch");
+  expect(r.err).not.toContain("written=99");
+  expect(existsSync(held)).toBe(false);                                   // set aside, kept for inspection
+  expect(readFileSync(join(state, SCOPE, SHA, "journal.txt"), "utf8")).toContain("marker-execute run");
+});
+
+test("failed marker-execute evidence: an envelope-matching log line with the wrong stop binding never beats the bound artifact", () => {
+  const { dry } = throughMarkerDry();
+  put("conclusion_marker-execute", "failure"); put("wrong_binding_log", "");
+  put("receipt_marker-execute", envelope("marker-execute", markerSummary("execute"), { stop_deploy_run: "__STOP__", quiet_run: "__QUIET__",
+    stop_in_force: false, stop_refused: "backlog_ops_stop_scope", reconcile_required: true, exitCode: 1 }));
+  for (const r of [run("marker-execute", dry), run("record", "marker_execute", lastRun())]) {
+    expect(r.err).toContain("reconcile_required");                      // from the correctly bound artifact
+    expect(r.err).toContain("backlog_ops_stop_scope");
+  }
+});
+
 test("failed marker-execute evidence: the log's malformed and foreign receipt lines are skipped for the run's own artifact", () => {
   const { dry } = throughMarkerDry();
   put("conclusion_marker-execute", "failure"); put("foreign_log_receipt", "");
@@ -389,7 +417,7 @@ test("failed marker-execute evidence: the log's malformed and foreign receipt li
   put(`runs/${lastRun()}.receipt`, envelope("marker-execute", markerSummary("execute"), { stop_deploy_run: "1", quiet_run: "2",
     stop_in_force: false, reconcile_required: true, exitCode: 1 }).replace(/__RUN__/g, lastRun()).replace(/__SHA__/g, SHA));
   writeFileSync(join(fake, "runs", `${lastRun()}.log`), "");
-  expect(run("record", "marker_execute", lastRun()).err).toContain("does not name the dispatched stop/quiet runs");
+  expect(run("record", "marker_execute", lastRun()).err).toContain("no receipt bound to this exact dispatch");
 });
 
 test("a failed marker-execute is classified from its evidence before the failure: reconcile, artifact fallback, missing evidence", () => {
@@ -400,7 +428,7 @@ test("a failed marker-execute is classified from its evidence before the failure
     ["logs unavailable, artifact read", () => { put("conclusion_marker-execute", "failure"); put("no_logs", ""); put("receipt_marker-execute",
       envelope("marker-execute", markerSummary("execute"), { stop_deploy_run: "__STOP__", quiet_run: "__QUIET__", stop_in_force: false,
         stop_refused: "backlog_ops_stop_superseded", reconcile_required: true, exitCode: 1 })); }, "reconcile_required"],
-    ["no evidence at all", () => { put("conclusion_marker-execute", "failure"); put("no_logs", ""); put("no_artifact", ""); }, "no receipt for this exact dispatch"],
+    ["no evidence at all", () => { put("conclusion_marker-execute", "failure"); put("no_logs", ""); put("no_artifact", ""); }, "no receipt bound to this exact dispatch"],
   ];
   for (const [, arrange, want] of cases) {
     rmSync(dir, { recursive: true, force: true }); mkdirSync(dir);

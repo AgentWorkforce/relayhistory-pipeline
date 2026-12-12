@@ -210,9 +210,8 @@ await() {
     # A failed marker-execute may still have written markers (a post-write refusal fails the run on purpose). Classify
     # its VALIDATED evidence before reporting the failure; never record it as a success.
     j=$STATE/$tag-$id.json
-    [ -s "$j" ] || die "RECONCILE: marker-execute $id concluded $c and no receipt for this exact dispatch is available (log and artifact): markers may exist. Hold; reconcile by hand (marker-dry shows which orgs hold one)."
-    [ "$(rf "$j" stop_deploy_run)" = "$(get stop_deploy)" ] && [ "$(rf "$j" quiet_run)" = "$(get marker_execute_quiet)" ] ||
-      die "RECONCILE: marker-execute $id concluded $c and its receipt does not name the dispatched stop/quiet runs: evidence unusable, markers may exist. Hold."
+    # Counts are read only from a receipt whose whole envelope and stop/quiet binding belong to this dispatch.
+    envelope_is "$j" marker-execute "$id" || die "RECONCILE: marker-execute $id concluded $c and no receipt bound to this exact dispatch (sha, run, scope, stop and quiet runs) is available from its log or artifact: markers may exist. Hold; reconcile by hand (marker-dry shows which orgs hold one)."
     [ "$(rf "$j" reconcile_required)" != True ] || die "RECONCILE: marker-execute $id concluded $c with reconcile_required (stop_refused=$(rf "$j" stop_refused); written=$(rf "$j" summary.orgs_written)). Markers may exist; reconcile by hand."
     die "RECONCILE: marker-execute $id concluded $c (written=$(rf "$j" summary.orgs_written), refused=$(rf "$j" summary.orgs_refused)); check before any retry (receipt: $j)"
   fi
@@ -226,7 +225,11 @@ receipt_mode() { case "$1" in quiet) echo admission-quiet-dry ;; marker-dry|mark
 # code is judged by the caller: a failed run's receipt is still evidence.)
 envelope_is() { # $1 file, $2 mode, $3 run id
   [ -s "$1" ] && [ "$(rf "$1" contract)" = backlog-ops-receipt/v1 ] && [ "$(rf "$1" mode)" = "$2" ] &&
-    [ "$(rf "$1" sha)" = "$SHA" ] && [ "$(rf "$1" run)" = "$3" ] && [ "$(rf "$1" scope)" = "$SCOPE" ]
+    [ "$(rf "$1" sha)" = "$SHA" ] && [ "$(rf "$1" run)" = "$3" ] && [ "$(rf "$1" scope)" = "$SCOPE" ] || return 1
+  # A marker-execute receipt must also be bound to the stop deploy and quiet run this chain dispatched it with.
+  if [ "$2" = marker-execute ]; then
+    [ "$(rf "$1" stop_deploy_run)" = "$(get stop_deploy)" ] && [ "$(rf "$1" quiet_run)" = "$(get marker_execute_quiet)" ] || return 1
+  fi
 }
 
 # Fetch a run's evidence WITHOUT destroying what is already held. New material is staged beside the old and replaces
@@ -239,6 +242,8 @@ fetch_evidence() { # $1 run id, $2 tag
   if gh run view "$id" -R "$R" --log > "$l.new" 2>/dev/null && [ -s "$l.new" ]; then mv "$l.new" "$l"; else rm -f "$l.new"; fi
   [ -n "$mode" ] || return 0
   envelope_is "$j" "$mode" "$id" && return 0
+  # Held material that does not belong to this exact dispatch is set aside (kept for inspection), never used.
+  [ ! -e "$j" ] || mv "$j" "$j.rejected.$(date -u +%Y%m%dT%H%M%SZ)"
   if [ -s "$l" ]; then
     { grep 'backlog_ops_receipt' "$l" || true; } | sed 's/.*backlog_ops_receipt //' | while IFS= read -r line; do
       printf '%s' "$line" > "$j.cand"; if envelope_is "$j.cand" "$mode" "$id"; then mv "$j.cand" "$j"; break; fi; done || true
@@ -276,6 +281,9 @@ verify_envelope() { # $1 receipt, $2 workflow mode, $3 run id
 # The marker receipt checks, reused whenever a later phase re-verifies the chain.
 verify_marker() { # $1 dry|execute, $2 run id (execute: the stop deploy and quiet run it was dispatched with are bound)
   local j=$STATE/marker-$1-$2.json ready present written refused orgs
+  # An execute that left no receipt bound to this exact dispatch may still have written markers.
+  [ "$1" != execute ] || envelope_is "$j" marker-execute "$2" ||
+    die "RECONCILE: marker-execute $2 left no receipt bound to this exact dispatch (sha, run, scope, stop and quiet runs): markers may exist. Hold; reconcile by hand."
   if [ "$1" = dry ]; then verify_envelope "$j" marker-dry "$2"; else verify_envelope "$j" marker-execute "$2"; fi
   orgs=$(num "$j" summary.orgs); refused=$(num "$j" summary.orgs_refused)
   ready=$(num "$j" summary.orgs_ready); present=$(num "$j" summary.orgs_present); written=$(num "$j" summary.orgs_written)
