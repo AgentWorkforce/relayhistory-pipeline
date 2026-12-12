@@ -497,12 +497,24 @@ closed: any missing, unreadable or mismatched input refuses before the tool star
     closed: no marker written; rerun quiet and the execute);
   - a pending plan or deploy (for example an approved recovery deploy waiting behind a running plan) is cancelled if
     a marker-execute is queued after it. Its run shows conclusion `cancelled`; nothing redispatches it.
-  The queue owner (the executor running both the ingest deploys and the cohort, pipeline-3 today) accepts these
-  semantics and avoids them: the cohort runner dispatches `marker-execute` only when no ingest run is queued or in
-  progress, and no ingest plan or deploy is dispatched while a cohort's marker-execute is pending or running. If a
-  cancellation happens anyway: list the deploy workflow's recent runs for `cancelled`, decide whether that work is
-  still wanted against the live Worker (a readback), and re-plan it by hand. A cancelled deploy changed nothing only if
-  it never started its operator job; check its jobs before assuming so.
+  **Single dispatcher, owner acceptance pending.** Exactly one dispatcher may dispatch into
+  `private-ingest-production` (ingest plans and deploys, and `marker-execute`) at a time: today pipeline-3, as
+  AgentRelayBot on its host. A second dispatcher (another host, or `khaliqgant` by hand) must not dispatch into the
+  group while a cohort is open, or it can silently cancel a pending run (for example a recovery deploy). pipeline-3
+  accepted these semantics for its own dispatches (relay receipt 257577918960230400). Acceptance by the accountable
+  owner of the queue, for pending recovery deploys in particular, is NOT yet recorded: until it is, treat this
+  exclusion as unaccepted and do not enable `marker-execute` dispatches.
+  Required operator checks for every dispatch into the group, until a tool enforces them:
+  1. **Pre-check**, immediately before dispatch: no run of `backlog-ops.yml` or `deploy-private-ingest-worker.yml` is
+     `queued`, `in_progress`, `waiting` or `pending`; otherwise do not dispatch (this never creates the pending-
+     displacement case).
+  2. **One at a time**: no second dispatch into the group until the first is `in_progress` or concluded.
+  3. **Post-check**, after each run concludes: list the deploy workflow's runs concluded `cancelled` since the last
+     check and report each run id to the coordinating lead. A cancelled deploy is re-planned by hand, only under a
+     fresh go, never redispatched automatically. A cancelled deploy changed nothing only if it never started its
+     operator job; check its jobs before assuming so.
+  The cohort runner (scripts/ops/direct-s3-empty-cohort.sh, under review) is meant to perform check 1 itself; until it
+  is landed and verified, these are manual checks.
 
 ## Org scope
 
