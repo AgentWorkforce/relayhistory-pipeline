@@ -386,8 +386,12 @@ marker-execute)
   need_all_stopped "worker_http_admission_off cannot be attested"
   need_effective_stop
   begin marker_execute
-  dispatch "$BACKLOG" marker-execute -f dry_run="$ARG" \
-    -f confirmation="MARKER-EXECUTE $SHA DRY $ARG EMPTY-LEDGER ATTEST $SCOPE $ATTEST_CLAUSE"
+  # The protected job re-proves the stop, the mirror and this quiet observation itself, right before the write
+  # (backlog-ops marker-execute: stop_deploy_run, quiet_run). Until that workflow change is on main this dispatch
+  # fails closed: the workflow refuses the unknown inputs.
+  q=$(latest_quiet)
+  dispatch "$BACKLOG" marker-execute -f dry_run="$ARG" -f stop_deploy_run="$(get stop_deploy)" -f quiet_run="$q" \
+    -f confirmation="MARKER-EXECUTE $SHA DRY $ARG EMPTY-LEDGER STOP $(get stop_deploy) QUIET $q ATTEST $SCOPE $ATTEST_CLAUSE"
   await "$DISPATCHED" marker-execute
   verify_marker execute "$DISPATCHED"; verify_attest_window "$DISPATCHED"; put marker_execute "$DISPATCHED"
   log "markers written=$(rf "$STATE/marker-execute-$DISPATCHED.json" orgs_written) present=$(rf "$STATE/marker-execute-$DISPATCHED.json" orgs_present); next: unstop-plan" ;;
@@ -475,7 +479,7 @@ print(" ".join(str(r["databaseId"]) for r in runs if r.get("displayTitle")==titl
   await "$val" "$tag"
   case "$key" in
     marker_dry) verify_marker dry "$val" ;;
-    marker_execute) verify_marker execute "$val" ;;
+    marker_execute) verify_marker execute "$val"; [ -s "$STATE/attest-observed-ms" ] || die "no attested observation recorded for this chain"; verify_attest_window "$val" ;;
     quiet.[0-9]*) verify_quiet "$val" ;;
     stop_deploy) ms=$(readback_created_ms "$STATE/stop-deploy-$val.log"); [[ "$ms" =~ ^[0-9]+$ ]] || die "no live readback in $val"; printf '%s' "$ms" > "$STATE/stop-readback-created-ms" ;;
   esac

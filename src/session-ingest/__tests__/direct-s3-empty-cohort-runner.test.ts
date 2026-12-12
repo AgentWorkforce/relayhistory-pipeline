@@ -101,10 +101,12 @@ test("a multi-org cohort keeps one org per line and computes backlogOpsScope's i
 });
 
 test("a full chain: claim, stop, quiet bound to the stop, marker, unstop, release; other stopped orgs kept", () => {
-  const { dry } = throughMarkerDry();
+  const { dry, deploy, quiet } = throughMarkerDry();
   expect(read(`vars/${STOP}`).split(",").sort()).toEqual([...ORGS, OTHER].sort());
   ok(run("marker-execute", dry));
-  expect(read("dispatches")).toContain(`MARKER-EXECUTE ${SHA} DRY ${dry} EMPTY-LEDGER ATTEST ${SCOPE} worker_http_admission_off,control_mirror_on`);
+  const d = read("dispatches");
+  expect(d).toContain(`-f stop_deploy_run=${deploy} -f quiet_run=${quiet}`);
+  expect(d).toContain(`MARKER-EXECUTE ${SHA} DRY ${dry} EMPTY-LEDGER STOP ${deploy} QUIET ${quiet} ATTEST ${SCOPE} worker_http_admission_off,control_mirror_on`);
   ok(run("unstop-plan"));
   expect(read(`vars/${STOP}`)).toBe(OTHER);
   ok(run("unstop-deploy", lastRun()));
