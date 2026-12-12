@@ -1,12 +1,11 @@
 /**
  * scripts/ops/direct-s3-empty-cohort.sh, offline: the real script under bash with a stateful fake `gh` on PATH
- * (fixtures/direct-s3-fake-gh.sh). Covers the reviews of 59b6e86a and a9056cdd:
- *   multi-org parsing and the scope id; the stop list's read / pre-write re-check / write / read-back; the GitHub-side
- *   claim across state roots; dispatch binding (no guessing, no foreign runs) and ambiguous-dispatch recovery; intent
- *   before every side effect (replay refused before acting); closed chains; canonical receipt envelopes
- *   (top-level mode is the workflow mode, summary.mode the tool's); the quiet receipt bound to this chain's stop
- *   deploy; the deployed stop still in force at marker-execute; unmarked unstop and a failed unstop read; partial
- *   cleanup.
+ * (fixtures/direct-s3-fake-gh.sh). Covers the reviews of 59b6e86a, a9056cdd and ad2ddc24: multi-org parsing and the
+ * scope id; the single designated executor and its one open cohort (shared across state roots); the stop list's
+ * read / pre-write re-check / write / read-back, and fail-closed membership; dispatch binding and attempt-bound
+ * recovery (only the run that attempt created; 'none' only when none exists); intent before every side effect; closed
+ * chains; canonical receipt envelopes; the quiet receipt bound to this chain's stop run, in force and fresh; any later
+ * ingest deploy run disqualifying the stop; partial scope and lost-response cleanup recovery.
  */
 import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -28,16 +27,18 @@ const SCOPE = "orgs_" + createHash("sha256").update([...ORGS].sort().join(",")).
 const OTHER = "99999999-9999-4999-8999-999999999999"; // an org already on the live stop list
 const STOP_AT = Date.parse("2026-12-12T10:00:30.000Z"); // the fake stop deploy's live readback createdOn
 const STOP = "PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS";
-const CLAIM = "DIRECT_S3_COHORT_CLAIM";
+const HOST = Bun.spawnSync(["hostname", "-s"]).stdout.toString().trim();
 
 setDefaultTimeout(60_000); // each phase runs the real script and a fake gh several times
 
 let dir = "", fake = "", state = "", cohort = "";
 
+let host = "";
+let adopt = "";
 function shAt(stateRoot: string, ...a: string[]) {
   const r = Bun.spawnSync(["bash", SCRIPT, ...a], {
-    env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin:/opt/homebrew/bin`, FAKE: fake, HOME: dir,
-      DIRECT_S3_STATE: stateRoot, DIRECT_S3_POLL_SECONDS: "0", DIRECT_S3_CLAIM_SETTLE_SECONDS: "0" },
+    env: { DIRECT_S3_ADOPT_CONFIRM: adopt, PATH: `${join(dir, "bin")}:/usr/bin:/bin:/opt/homebrew/bin`, FAKE: fake, HOME: dir,
+      DIRECT_S3_STATE: stateRoot, DIRECT_S3_POLL_SECONDS: "0", DIRECT_S3_EXECUTOR_HOST: host },
   });
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
 }
@@ -47,6 +48,7 @@ const put = (name: string, body: string) => writeFileSync(join(fake, name), body
 const read = (name: string) => readFileSync(join(fake, name), "utf8");
 const lastRun = () => String(Number(read("next")) - 1);
 const dispatches = () => (existsSync(join(fake, "dispatches")) ? read("dispatches").trim().split("\n").length : 0);
+const cohortDir = (_file: string) => ["orgs_" + createHash("sha256").update(OTHER).digest("hex").slice(0, 32), SHA];
 const chain = () => readFileSync(join(state, SCOPE, SHA, "chain"), "utf8");
 
 // Canonical backlog-ops-receipt/v1 envelopes (backlog-ops.ts backlogOpsReceipt); __RUN__/__SHA__ filled by the fake.
@@ -58,10 +60,13 @@ const markerSummary = (mode: "dry_run" | "execute", o: Record<string, unknown> =
   sql: "empty", stop: "absent", ...o });
 const quietSummary = (o: Record<string, unknown> = {}) =>
   ({ mode: "dry_run", gate: "quiet_observation", verdict: "pass", stop_at: STOP_AT, orgs: 3, ...o });
+const quietEnvelope = (summary: Record<string, unknown> = {}, o: Record<string, unknown> = {}) =>
+  envelope("admission-quiet-dry", quietSummary(summary), { stop_deploy_run: "__STOP__", stop_in_force: true,
+    gate: "quiet_observation", ...o });
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "ds3-runner-"));
-  fake = join(dir, "fake"); state = join(dir, "state");
+  fake = join(dir, "fake"); state = join(dir, "state"); host = HOST; adopt = "";
   for (const d of ["bin", "fake/vars", "fake/secrets", "fake/runs"]) mkdirSync(join(dir, d), { recursive: true });
   writeFileSync(join(dir, "bin/gh"), FAKE_GH); chmodSync(join(dir, "bin/gh"), 0o755);
   put("login", "AgentRelayBot"); put("main", SHA); put("next", "1000");
@@ -69,7 +74,7 @@ beforeEach(() => {
   put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR.at", "2026-11-14T15:37:55Z");
   put("vars/PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER", "true");
   put(`vars/${STOP}`, OTHER);
-  put("receipt_admission-quiet-dry", envelope("admission-quiet-dry", quietSummary()));
+  put("receipt_admission-quiet-dry", quietEnvelope());
   put("receipt_marker-dry", envelope("marker-dry", markerSummary("dry_run")));
   put("receipt_marker-execute", envelope("marker-execute", markerSummary("execute")));
   cohort = join(dir, "cohort.txt");
@@ -97,7 +102,6 @@ test("a multi-org cohort keeps one org per line and computes backlogOpsScope's i
 test("a full chain: claim, stop, quiet bound to the stop, marker, unstop, release; other stopped orgs kept", () => {
   const { dry } = throughMarkerDry();
   expect(read(`vars/${STOP}`).split(",").sort()).toEqual([...ORGS, OTHER].sort());
-  expect(read(`vars/${CLAIM}`)).toStartWith(`${SCOPE}/${SHA}/`);
   ok(run("marker-execute", dry));
   expect(read("dispatches")).toContain(`MARKER-EXECUTE ${SHA} DRY ${dry} EMPTY-LEDGER ATTEST ${SCOPE} worker_http_admission_off,control_mirror_on`);
   ok(run("unstop-plan"));
@@ -105,7 +109,7 @@ test("a full chain: claim, stop, quiet bound to the stop, marker, unstop, releas
   ok(run("unstop-deploy", lastRun()));
   const r = run("cleanup"); ok(r);
   expect(r.out).toContain("cohort complete");
-  expect(read(`vars/${CLAIM}`)).toBe("");
+  expect(existsSync(join(dir, ".agent-tmp/direct-s3-executor/open-cohort"))).toBe(false);
   expect(existsSync(join(fake, "secrets/session-schema-production__BACKLOG_OPS_ORGS"))).toBe(false);
   expect(readFileSync(join(state, SCOPE, SHA, "journal.txt"), "utf8")).not.toContain(ORGS[0]);
 });
@@ -133,21 +137,26 @@ test("stop list: a write overtaken by another writer is caught by the read-back"
   expect(dispatches()).toBe(0);
 });
 
-test("claim: a second state root (another host) cannot take or mutate an open cohort", () => {
+test("executor: only the designated host runs, and one cohort is open across every state root", () => {
+  host = "not-this-host";
+  expect(run("preflight").err).toContain("not the designated executor");
+  host = HOST;
   ok(run("scope"));
-  const other = join(dir, "state-2");
-  expect(shAt(other, "scope", cohort, SHA).err).toContain("claim is held by");
-  // Even with a forged local chain, the GitHub-side claim stops every mutation.
-  mkdirSync(join(other, SCOPE, SHA), { recursive: true });
-  writeFileSync(join(other, SCOPE, SHA, "chain"), "claim=orgs_x/y/z\nscope_set=1\n");
-  expect(shAt(other, "stop-plan", cohort, SHA).err).toContain("another runner owns the shared settings");
+  const other = join(dir, "state-2"), cohort2 = join(dir, "c2.txt");
+  writeFileSync(cohort2, OTHER + "\n"); chmodSync(cohort2, 0o600);
+  expect(shAt(other, "scope", cohort2, SHA).err).toContain("is open on this executor");
+  expect(shAt(other, "stop-plan", cohort, SHA).err).toContain("chain has no scope_set"); // another root's chain
+  expect(shAt(state, "stop-plan", cohort2, SHA).code).not.toBe(0);
   expect(read(`vars/${STOP}`)).toBe(OTHER);
-});
-
-test("claim: losing a racing claim stops before any secret is written", () => {
-  put("claim_thief", "");
-  expect(run("scope").err).toContain("lost the cohort claim");
-  expect(existsSync(join(fake, "secrets/session-schema-production__BACKLOG_OPS_ORGS"))).toBe(false);
+  // A chain that once ran scope but is not the open cohort (e.g. an older root) cannot mutate anything.
+  const otherChain = join(other, ...cohortDir(cohort2));
+  mkdirSync(otherChain, { recursive: true }); writeFileSync(join(otherChain, "chain"), "scope_set=1\n");
+  expect(shAt(other, "stop-plan", cohort2, SHA).err).toContain("not the open cohort");
+  expect(shAt(other, "cleanup", cohort2, SHA).err).toContain("not the open cohort");
+  expect(read(`vars/${STOP}`)).toBe(OTHER);
+  ok(run("cleanup"));                                                    // closing frees the slot
+  rmSync(join(other), { recursive: true, force: true });
+  ok(shAt(other, "scope", cohort2, SHA));
 });
 
 test("dispatch: a failed dispatch stops; one that may have created a run blocks the replay until reconciled", () => {
@@ -159,17 +168,37 @@ test("dispatch: a failed dispatch stops; one that may have created a run blocks 
   const before = dispatches();
   expect(run("stop-plan").err).toContain("may have acted");
   expect(dispatches()).toBe(before);                                    // the replay dispatched nothing
-  expect(run("record", "stop_plan", "424242").code).not.toBe(0);        // not a run of this chain
-  ok(run("record", "stop_plan", created));                              // the run it did create, verified
+  expect(run("record", "stop_plan", "424242").err).toContain("ambiguous");   // not a candidate at all
+  expect(run("record", "stop_plan", "none").err).toContain("ambiguous");     // a run exists: never dropped
+  expect(run("record", "stop_plan", created).err).toContain("ambiguous");    // nor adopted on inference
+  adopt = `ADOPT ${SCOPE} ${SHA} stop_plan ${created}`;
+  ok(run("record", "stop_plan", created));                              // adopted by a human, then verified
   ok(run("stop-deploy", created));
 });
 
-test("dispatch: no reported run is never guessed; 'record ... none' clears an attempt with no effect", () => {
+test("dispatch: no reported run is never guessed; adopting the run needs a human's typed confirmation", () => {
   ok(run("scope"));
   put("no_url", "");
   expect(run("stop-plan").err).toContain("did not report the created run");
   rmSync(join(fake, "no_url"));
+  const created = lastRun();
   expect(run("stop-plan").err).toContain("may have acted");
+  expect(run("record", "stop_plan", "none").err).toContain("ambiguous");
+  expect(run("record", "stop_plan", created).err).toContain("ambiguous");
+  adopt = `ADOPT ${SCOPE} ${SHA} stop_plan ${created}`;
+  ok(run("record", "stop_plan", created));
+});
+
+test("recovery: an unrelated same-title run makes the attempt ambiguous; 'none' only when no run exists", () => {
+  ok(run("scope"));
+  put("dispatch_fail", "");
+  expect(run("stop-plan").code).not.toBe(0);                          // no run created
+  rmSync(join(fake, "dispatch_fail"));
+  put("extra_runs.json", JSON.stringify([{ databaseId: 5000, displayTitle: `private-ingest plan ${SHA}`,
+    createdAt: new Date().toISOString().slice(0, 19) + "Z" }]));          // someone else's plan (e.g. an unstop)
+  expect(run("record", "stop_plan", "5000").err).toContain("ambiguous");   // never adopted on inference
+  expect(run("record", "stop_plan", "none").err).toContain("ambiguous");   // nor dropped while a run exists
+  rmSync(join(fake, "extra_runs.json"));
   ok(run("record", "stop_plan", "none"));
   ok(run("stop-plan"));
 });
@@ -184,9 +213,11 @@ test("replay: a recorded phase refuses before dispatching again", () => {
   const { plan, deploy, dry } = throughMarkerDry();
   const before = dispatches();
   expect(run("stop-deploy", plan).err).toContain("already done");
-  expect(run("quiet", deploy).err).toContain("already done");
   expect(run("marker-dry").err).toContain("already done");
+  expect(run("scope").err).toContain("already done");
   expect(dispatches()).toBe(before);
+  ok(run("quiet", deploy));                                             // quiet alone re-runs (a fresh live check)
+  expect(dispatches()).toBe(before + 1);
   expect(run("marker-execute", deploy).err).toContain("must bind this chain's marker_dry");
   expect(sh("marker-execute", cohort, "b".repeat(40), dry).code).not.toBe(0); // another sha's chain
 });
@@ -204,7 +235,9 @@ test("closed chain: after cleanup (complete or aborted) nothing can write or dis
 test("receipts: the canonical envelope passes; refused, foreign-scope, wrong-run and non-empty receipts stop", () => {
   ok(run("preflight")); ok(run("scope")); ok(run("stop-plan")); ok(run("stop-deploy", lastRun())); ok(run("quiet", lastRun()));
   const tryDry = (receipt: string) => { put("receipt_marker-dry", receipt); const r = run("marker-dry");
-    if (r.code !== 0) ok(run("record", "marker_dry", "none")); return r; };
+    // A refused receipt leaves the attempt open with a known run: reset the chain's attempt for the next case.
+    writeFileSync(join(state, SCOPE, SHA, "chain"), chain().split("\n").filter((l) => !l.startsWith("marker_dry")).join("\n"));
+    return r; };
   expect(tryDry(envelope("marker-dry", markerSummary("dry_run", { orgs_refused: 1, orgs_ready: 2 }))).err).toContain("refused 1 orgs");
   expect(tryDry(envelope("marker-dry", markerSummary("dry_run"), { scope: "orgs_" + "0".repeat(32) })).err).toContain("receipt scope");
   expect(tryDry(envelope("marker-dry", markerSummary("dry_run"), { run: "1" })).err).toContain("expected");
@@ -213,22 +246,32 @@ test("receipts: the canonical envelope passes; refused, foreign-scope, wrong-run
   expect(tryDry(envelope("marker-dry", markerSummary("dry_run"))).code).toBe(0);
 });
 
-test("quiet: a pass must observe this chain's stop deploy (stop_at = its live readback)", () => {
+test("quiet: must name this chain's stop run, find it in force, observe its stop_at, and pass", () => {
   ok(run("scope")); ok(run("stop-plan")); ok(run("stop-deploy", lastRun())); const deploy = lastRun();
-  put("receipt_admission-quiet-dry", envelope("admission-quiet-dry", quietSummary({ stop_at: STOP_AT - 60_000 })));
-  expect(run("quiet", deploy).err).toContain("not this chain's stop deploy");
-  ok(run("record", "quiet", "none"));
-  put("receipt_admission-quiet-dry", envelope("admission-quiet-dry", quietSummary({ verdict: "fail" })));
-  expect(run("quiet", deploy).err).toContain("quiet verdict");
+  const tryQuiet = (receipt: string) => { put("receipt_admission-quiet-dry", receipt); const r = run("quiet", deploy);
+    writeFileSync(join(state, SCOPE, SHA, "chain"), chain().split("\n").filter((l) => !l.startsWith("quiet.")).join("\n"));
+    return r; };
+  expect(tryQuiet(quietEnvelope({}, { stop_deploy_run: "999" })).err).toContain("not this chain's");
+  expect(tryQuiet(quietEnvelope({}, { stop_in_force: false })).err).toContain("stop in force");
+  expect(tryQuiet(quietEnvelope({ stop_at: STOP_AT - 60_000 })).err).toContain("not this chain's stop deploy");
+  expect(tryQuiet(quietEnvelope({ verdict: "fail" })).err).toContain("quiet verdict");
+  expect(tryQuiet(quietEnvelope()).code).toBe(0);
 });
 
-test("marker-execute: the stop deploy must still serve and the mirror be unchanged since it", () => {
+test("marker-execute: any later ingest deploy run, a changed mirror or a stale quiet stops it; re-running quiet heals staleness", () => {
   const { dry, deploy } = throughMarkerDry();
-  put("latest_deploy", "777");
-  expect(run("marker-execute", dry).err).toContain("replaced this chain's stop deploy");
-  put("latest_deploy", deploy);
+  put("extra_runs.json", JSON.stringify([{ databaseId: Number(dry) + 100, displayTitle: `private-ingest deploy ${SHA}`,
+    createdAt: "2026-12-12T12:00:00Z" }]));                                // a later (even failed) deploy
+  expect(run("marker-execute", dry).err).toContain("came after this chain's stop deploy");
+  rmSync(join(fake, "extra_runs.json"));
   put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR.at", "2026-12-12T11:00:00Z");
   expect(run("marker-execute", dry).err).toContain("changed after the stop deploy");
+  put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR.at", "2026-11-14T15:37:55Z");
+  put("stale_quiet", "");
+  expect(run("marker-execute", dry).err).toContain("run 'quiet");
+  rmSync(join(fake, "stale_quiet"));
+  ok(run("quiet", deploy));                                              // a fresh live check
+  ok(run("marker-execute", dry));
 });
 
 test("unstop: needs a verified marker receipt, STOPPED_BY_MARKER=true and a readable stop list", () => {
@@ -239,22 +282,40 @@ test("unstop: needs a verified marker receipt, STOPPED_BY_MARKER=true and a read
   expect(run("unstop-plan").err).toContain("is not true");
   put("vars/PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER", "true");
   ok(run("unstop-plan")); const plan = lastRun();
-  put("fail_var_read", "");
+  put("fail_stop_read", "");                                             // by-marker reads fine, the stop list fails
   const r = run("unstop-deploy", plan);
   expect(r.err).toContain("cannot read");
+  expect(dispatches()).toBe(Number(plan) - 999);
   expect(read(`vars/${STOP}`)).toBe(OTHER);
 });
 
-test("cleanup: a partial earlier cleanup can be finished; another delete failure stops", () => {
+test("scope: a partial scope (second secret failed) recovers; an unfinished cohort can be aborted", () => {
+  put("secret_set_fail_session-backlog-execute", "");
+  expect(run("scope").err).toContain("setting BACKLOG_OPS_ORGS on session-backlog-execute failed");
+  rmSync(join(fake, "secret_set_fail_session-backlog-execute"));
+  expect(run("scope").err).toContain("may have acted");
+  ok(run("record", "scope_set", "none"));
+  ok(run("scope"));
+  const r = run("cleanup"); ok(r);
+  expect(r.out).toContain("ABORTED");
+});
+
+test("cleanup: a lost response after both deletes recovers, and a successor's cohort is never touched", () => {
   ok(run("scope"));
   put("secret_delete_fail", "");
   expect(run("cleanup").err).toContain("deleting BACKLOG_OPS_ORGS");
   rmSync(join(fake, "secret_delete_fail"));
-  rmSync(join(fake, "secrets/session-schema-production__BACKLOG_OPS_ORGS")); // half done before
+  rmSync(join(fake, "secrets/session-schema-production__BACKLOG_OPS_ORGS"));  // both deletes happened,
+  rmSync(join(fake, "secrets/session-backlog-execute__BACKLOG_OPS_ORGS"));    // the response was lost
+  expect(run("cleanup").err).toContain("may have acted");
   ok(run("record", "cleanup", "none"));
   ok(run("cleanup"));
-  expect(existsSync(join(fake, "secrets/session-backlog-execute__BACKLOG_OPS_ORGS"))).toBe(false);
   expect(chain()).toContain("cleanup=1");
+  const other = join(dir, "state-2"), cohort2 = join(dir, "c2.txt");
+  writeFileSync(cohort2, OTHER + "\n"); chmodSync(cohort2, 0o600);
+  ok(shAt(other, "scope", cohort2, SHA));                                 // the successor opens
+  expect(run("cleanup").err).toContain("is closed");                      // the old chain cannot touch it
+  expect(existsSync(join(fake, "secrets/session-schema-production__BACKLOG_OPS_ORGS"))).toBe(true);
 });
 
 test("input refusals: mode, non-UUID lines, duplicates, more than 64, unpinned dispatcher, moved main", () => {
