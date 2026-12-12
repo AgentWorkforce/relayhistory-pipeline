@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { AGENT_CARD_FILE, HOT_UPDATE_LANE_FILES, OPTIONAL_KIT_FILES, DEFAULT_LEAD_MODEL, DEFAULT_SESSION_ROTATION, DELEGATION_KIT_FILES, EC2_USER_DATA_ENCODED_LIMIT, ISSUE_WATCH_FILE, ISSUE_WATCH_KIT_FILES, RELAY_SESSIONS_KIT_FILES, STEWARDSHIP_FILE, STEWARDSHIP_KIT_FILES, WORKER_KIT_FILES, decide, fileReader, hostBoundaryPolicy, hostRolePolicy, hostRoleProps, hostTemplate, issueWatchConfig, leadHarness, networkParams, renderAgentCard, renderIssueWatch, renderStewardship, sessionRotationEnvLines, stewardship, userDataBase64 } from "@agentworkforce/layered-agent";
+import { AGENT_CARD_FILE, HOT_UPDATE_LANE_FILES, OPTIONAL_KIT_FILES, DEFAULT_LEAD_MODEL, DEFAULT_SESSION_ROTATION, DELEGATION_KIT_FILES, EC2_USER_DATA_ENCODED_LIMIT, ISSUE_WATCH_FILE, ISSUE_WATCH_KIT_FILES, RELAY_SESSIONS_KIT_FILES, STEWARDSHIP_FILE, STEWARDSHIP_KIT_FILES, WORKER_KIT_FILES, decide, fileReader, KIT_DIR, hostBoundaryPolicy, hostRolePolicy, hostRoleProps, hostTemplate, issueWatchConfig, leadHarness, networkParams, renderAgentCard, renderIssueWatch, renderStewardship, sessionRotationEnvLines, stewardship, userDataBase64 } from "@agentworkforce/layered-agent";
 import agent from "../agent.config.ts";
 
 const AGENT_DIR = fileURLToPath(new URL("..", import.meta.url));
@@ -161,11 +161,14 @@ test("the lead runs on Codex (GPT-6.2 Astra) until the Anthropic credit is toppe
   // Khaliq, 2026-11-24: the Anthropic credit ran out, so the lead moves to
   // Codex. The env file names the harness, model, Codex CLI and the OpenAI
   // key parameter (a name, never a value); lead-run.sh execs headless.py
-  // with --harness codex. The relay workers run Codex too.
+  // with --harness codex. The relay workers run Codex too. Since kit 0.1.52
+  // the lead's service tier defaults to fast (lead.serviceTier is unset here),
+  // so the env file carries LEAD_SERVICE_TIER=fast.
   assert.deepEqual(agent.input.lead, { harness: "codex", model: "gpt-6.2-astra", openaiKeyParam: "/relaycast-agent-host/dev/openai-api-key-sessions-pipeline" });
-  assert.deepEqual(leadHarness(agent.input), { harness: "codex", model: "gpt-6.2-astra", openaiKeyParam: "/relaycast-agent-host/dev/openai-api-key-sessions-pipeline" });
+  assert.deepEqual(leadHarness(agent.input), { harness: "codex", model: "gpt-6.2-astra", openaiKeyParam: "/relaycast-agent-host/dev/openai-api-key-sessions-pipeline", serviceTier: "fast" });
   assert.match(agent.envFile, /^LEAD_HARNESS=codex$/m);
   assert.match(agent.envFile, /^LEAD_MODEL=gpt-6.2-astra$/m);
+  assert.match(agent.envFile, /^LEAD_SERVICE_TIER=fast$/m);
   assert.match(agent.envFile, /^OPENAI_KEY_PARAM=\/relaycast-agent-host\/dev\/openai-api-key-sessions-pipeline$/m);
   assert.equal(agent.input.workers?.harness, "codex");
   assert.equal(agent.input.workers?.model, "gpt-6.2-astra");
@@ -173,7 +176,8 @@ test("the lead runs on Codex (GPT-6.2 Astra) until the Anthropic credit is toppe
   const launch = script.split("\n").filter((l) => l.startsWith("ExecStart=/opt/agent-host/lead-run.sh "));
   assert.equal(launch.length, 1);
   assert.equal(launch[0], "ExecStart=/opt/agent-host/lead-run.sh /opt/agent-host/lead-prompt.md");
-  assert.match(script, /--harness "\$harness" --model "\$model" --prompt-file "\$state\/system\.md"/);
+  // lead-run.sh itself reaches the host after first boot (kit 0.1.56): check the kit's copy.
+  assert.match(readFileSync(join(KIT_DIR, "lead-run.sh"), "utf8"), /--harness "\$harness" --model "\$model" --prompt-file "\$state\/system\.md"/);
   assert.equal(DEFAULT_LEAD_MODEL, "claude-fable-5-2");
 });
 
@@ -186,9 +190,11 @@ test("lead session rotation: on by default since module 0.1.35, left unset here,
   assert.deepEqual(sessionRotationEnvLines(agent.input), []);
   assert.doesNotMatch(agent.envFile, /LEAD_ROTAT/);
   assert.deepEqual(DEFAULT_SESSION_ROTATION, { maxEvents: 60_000, maxBytes: 48 * 1024 * 1024 });
-  const script = gunzipSync(Buffer.from(userDataBase64(agent, read), "base64")).toString("utf8");
-  assert.match(script, /^rotation=\(--rotate "\$\{LEAD_ROTATION:-on\}"\)$/m);
-  assert.match(script, /--startup-note "\$HOME\/state\/lead-restart-note\.md" "\$\{rotation\[@\]\}" "\$\{resume\[@\]\}"$/m);
+  // lead-run.sh reaches the host after first boot (kit 0.1.56), so read the kit's own copy.
+  assert.ok(OPTIONAL_KIT_FILES.includes("lead-run.sh"), "lead-run.sh rides the post-boot delivery");
+  const leadRun = readFileSync(join(KIT_DIR, "lead-run.sh"), "utf8");
+  assert.match(leadRun, /^rotation=\(--rotate "\$\{LEAD_ROTATION:-on\}"\)$/m);
+  assert.match(leadRun, /--startup-note "\$HOME\/state\/lead-restart-note\.md" "\$\{rotation\[@\]\}" /m);
 });
 
 test("the env file sources cleanly in bash, with both repos and the relay identity", () => {
@@ -335,4 +341,34 @@ test("first deploy through the CLI: refused without --allow-restart (exit 2), al
   } finally {
     await fake.close();
   }
+});
+
+test("kit version: @agentworkforce/layered-agent 0.1.57, the first with the staging Relay profile pinned below", () => {
+  assert.equal(JSON.parse(source("package.json")).dependencies["@agentworkforce/layered-agent"], "0.1.57");
+});
+
+test("Relay profile: dev pins the staging sessions MCP and Relay core; prod keeps the kit's production default", () => {
+  // The dev host already runs the staging MCP URL and a staging CLI login
+  // (set outside this config). Kit 0.1.57 refuses a hot update that would
+  // drop a non-default endpoint unless the caller pins url or profile, so dev
+  // pins profile "staging"; url and profile together are refused.
+  const configUrl = new URL("../agent.config.ts", import.meta.url).href;
+  const evaluate = `const { default: a } = await import(${JSON.stringify(configUrl)}); console.log(JSON.stringify({ relaySessions: a.input.relaySessions, envFile: a.envFile }));`;
+  for (const stage of ["dev", "prod"]) {
+    const rendered = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", evaluate], {
+      env: { ...process.env, LAYERED_AGENT_STAGE: stage }, encoding: "utf8",
+    })) as { relaySessions: { tokenParam: string; profile?: string; url?: string }; envFile: string };
+    assert.equal(rendered.relaySessions.tokenParam, `/relaycast-agent-host/${stage}/relay-sessions-token-sessions-pipeline`);
+    assert.equal(rendered.relaySessions.url, undefined, "the profile supplies the endpoint");
+    if (stage === "dev") {
+      assert.deepEqual(rendered.relaySessions, { tokenParam: "/relaycast-agent-host/dev/relay-sessions-token-sessions-pipeline", profile: "staging" });
+      assert.match(rendered.envFile, /^RELAY_SESSIONS_MCP_URL=https:\/\/api\.public-staging\.agentrelay\.com\/cloud\/api\/v1\/mcp\/shared-sessions$/m);
+      assert.match(rendered.envFile, /^RELAY_PROFILE=staging$/m);
+    } else {
+      assert.deepEqual(rendered.relaySessions, { tokenParam: "/relaycast-agent-host/prod/relay-sessions-token-sessions-pipeline" });
+      assert.doesNotMatch(rendered.envFile, /^RELAY_SESSIONS_MCP_URL=|^RELAY_PROFILE=/m);
+    }
+  }
+  // The imported (default dev) definition agrees.
+  assert.deepEqual(agent.input.relaySessions, { tokenParam: "/relaycast-agent-host/dev/relay-sessions-token-sessions-pipeline", profile: "staging" });
 });
