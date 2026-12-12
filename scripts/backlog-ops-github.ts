@@ -43,6 +43,13 @@
  * head sha as the step outputs `stop_run_created_ms`, `stop_run_updated_ms` and `stop_run_sha`, the window the
  * credential step checks the readback's createdOn (stop_at) against; none of them is ever an input. It also refuses
  * when a later deploy of that workflow succeeded or is still running (backlog_ops_stop_later_deploy; admission-stop.ts).
+ *
+ * Marker live stop (marker-execute; src/session-ingest/backlog-ops.ts header, "Marker"): its stop_deploy_run is checked
+ * exactly as admission-quiet-dry's, with the same three step outputs, and its quiet_run must be a successful
+ * admission-quiet-dry of this workflow (run-name `backlog ops admission-quiet-dry <sha>`) at this sha, on main,
+ * dispatched, first attempt, by a pinned dispatcher who is also this run's, created after the stop run and under
+ * BACKLOG_OPS_BINDING_MAX_AGE_MS old, with exactly one unexpired receipt artifact (backlog_ops_gate_quiet_run /
+ * backlog_ops_gate_quiet_artifact). The credential step checks that receipt's content and age, and the live stop.
  */
 import { appendFileSync } from "node:fs";
 import { requireNoLaterStopDeploy } from "../src/session-ingest/admission-stop.ts";
@@ -62,7 +69,7 @@ import {
   backlogOpsEnvironment,
   backlogOpsRunName,
   backlogOpsStopRunName,
-  isAdmissionQuiet,
+  bindsStopDeploy,
   isCatchup,
   isMarker,
   isEmptyLedgerMarker,
@@ -153,8 +160,10 @@ export async function backlogOpsGithubGate(
     });
   // The marker's catch-up created_at (its deadline and its controls floor), from this API only.
   const catchupCreatedMs = markerBackfill ? created.backfill! : null;
-  // admission-quiet-dry: the stop deploy's window, from this API only.
-  const stop = isAdmissionQuiet(input.mode) ? await stopDeployWindow(get, base, input.stopDeployRun ?? "", now) : null;
+  // admission-quiet-dry and marker-execute: the stop deploy's window, from this API only.
+  const stop = bindsStopDeploy(input.mode) ? await stopDeployWindow(get, base, input.stopDeployRun ?? "", now) : null;
+  // marker-execute: its quiet observation, after that stop.
+  if (input.mode === "marker-execute") await quietRunCheck(get, base, run, input.quietRun ?? "", input.sha, env.GITHUB_RUN_ID!, stop!.createdMs, now);
   return { ...input, environment, revisionsSinceMs, catchupCreatedMs, stop };
 }
 
@@ -181,6 +190,27 @@ async function stopDeployWindow(get: Get, base: string, runId: string, now: numb
   return { createdMs: created, updatedMs: updated, sha: stop.head_sha as string };
 }
 
+/**
+ * marker-execute's quiet_run (header, "Marker live stop"): a successful admission-quiet-dry of this workflow at this sha
+ * by this run's pinned dispatcher, created after the stop run, fresh, with one receipt; or backlog_ops_gate_quiet_run /
+ * backlog_ops_gate_quiet_artifact.
+ */
+async function quietRunCheck(get: Get, base: string, run: Obj, runId: string, sha: string, selfId: string, stopCreatedMs: number, now: number) {
+  if (!/^[1-9][0-9]{0,19}$/u.test(runId)) refuse("backlog_ops_gate_quiet_run");
+  const quiet = await get(base + "/actions/runs/" + runId);
+  const at = Date.parse(quiet.created_at);
+  if (String(quiet.id) !== runId || String(quiet.id) === selfId || quiet.path !== BACKLOG_OPS_WORKFLOW || quiet.head_sha !== sha ||
+      quiet.head_branch !== "main" || quiet.event !== "workflow_dispatch" || quiet.run_attempt !== 1 || quiet.status !== "completed" ||
+      quiet.conclusion !== "success" || !isPinnedOrAutomationDispatcher(quiet) || !isSameDispatcher(run, quiet) ||
+      quiet.display_title !== backlogOpsRunName("admission-quiet-dry", sha) || !Number.isSafeInteger(at) || !(at > stopCreatedMs) ||
+      at > now || now - at >= BACKLOG_OPS_BINDING_MAX_AGE_MS)
+    refuse("backlog_ops_gate_quiet_run");
+  const artifacts = await get(base + "/actions/runs/" + runId + "/artifacts?per_page=100");
+  const named = (artifacts.artifacts ?? []).filter((a: Obj) => a.name === BACKLOG_OPS_RECEIPT_ARTIFACT);
+  if (artifacts.total_count !== artifacts.artifacts?.length || named.length !== 1 || named[0].expired !== false)
+    refuse("backlog_ops_gate_quiet_artifact");
+}
+
 if (import.meta.main)
   backlogOpsGithubGate(process.env, githubGet(), process.argv.includes("--approved"))
     .then((r) => {
@@ -191,7 +221,7 @@ if (import.meta.main)
         (r.revisionsSinceMs !== null ? `revisions_since_ms=${r.revisionsSinceMs}\n` : "") +
         // The marker's catch-up created_at, for the credential step; never an input.
         (r.catchupCreatedMs !== null ? `catchup_created_ms=${r.catchupCreatedMs}\n` : "") +
-        // The stop deploy's window and commit (admission-quiet-dry), for the credential step; never inputs.
+        // The stop deploy's window and commit (admission-quiet-dry, marker-execute), for the credential step; never inputs.
         (r.stop !== null ? `stop_run_created_ms=${r.stop.createdMs}\nstop_run_updated_ms=${r.stop.updatedMs}\nstop_run_sha=${r.stop.sha}\n` : ""));
     })
     .catch((error) => {

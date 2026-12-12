@@ -33,7 +33,7 @@ See [decision 0005](decisions/0005-s3-native-upload-ledger.md), "The buffered ba
 | `verify-dry` | nothing (dry only; there is no `verify-execute`) | none |
 | `admission-quiet-dry` | nothing (dry only; there is no `admission-quiet-execute`) | `stop_deploy_run` (a deploy-private-ingest-worker run; no confirmation) |
 | `marker-dry` | nothing | `backfill_run` (the catch-up) and `full_backfill_run` (no confirmation) |
-| `marker-execute` | the per-org fence-authority markers, create-only | `DRY <marker-dry run> BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run> ATTEST <scope id> worker_http_admission_off,control_mirror_on` |
+| `marker-execute` | the per-org fence-authority markers, create-only | `DRY <marker-dry run> BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run> STOP <stop_deploy_run> QUIET <quiet_run> ATTEST <scope id> worker_http_admission_off,control_mirror_on` |
 
 The confirmation is exactly `<MODE uppercase> <sha> DRY <id> [BACKFILL <id>] [FULL <id>] [EXPORT <id>]`, for example
 `DRAIN-EXECUTE <sha> DRY 111 BACKFILL 222 FULL 444 EXPORT 333`, `BACKFILL-REFRESH-EXECUTE <sha> DRY 555` or
@@ -356,7 +356,8 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
 - **What the dispatcher attests.** Two facts the tool cannot read, typed into the confirmation as
   `ATTEST <scope id> worker_http_admission_off,control_mirror_on` and recorded in the receipt's `attested`. The scope
   id is the marker-dry receipt's `scope` (`orgs_<32 hex>`); the credential step refuses another
-  (`backlog_ops_marker_attest_scope`).
+  (`backlog_ops_marker_attest_scope`). Their present tense is no longer only the dispatcher's word: the protected job
+  checks it itself right before the write ([the live stop binding](#the-live-stop-binding-marker-execute), below).
   - `worker_http_admission_off`: the org is in the Worker's `INGEST_HTTP_ADMISSION_STOPPED_ORGS` (deployed), the
     admission queue has drained, and the org's turns write path is `neon`, all before the catch-up was dispatched.
     The SQL proof covers most of it (nothing reached SQL after the catch-up began); the queue drain and turns on `neon`
@@ -431,9 +432,61 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
   - A re-enable deletes its `upload_deletions` row rather than stamping one, so the controls check cannot see it.
     That is the safe direction (S3 refuses a session SQL now allows), and the fence mirror carries the re-enable.
   - A control in the 15 minutes before the catch-up refuses too (fail closed): rerun the catch-up.
-  - The two attested facts are not machine-checked.
+  - Of the two attested facts, the job checks only what holds at write time (the live stop and mirror, and a fresh
+    quiet observation). That the queue drained, turns are on `neon`, and both facts held since before the catch-up
+    stay the dispatcher's word.
 - **Undo.** Nothing here deletes a marker. To stop admission for every org at once, write the deployment-wide stop
   (decision 0005); removing one org's marker is a separate operator action with its own approval.
+
+#### The live stop binding (marker-execute)
+
+`marker-execute` (both the with-backlog and the empty-ledger form) also binds the admission stop and a fresh quiet
+observation of it, and the protected job re-proves the stop live right before the marker tool writes. It fails
+closed: any missing, unreadable or mismatched input refuses before the tool starts, and nothing is written.
+
+- **Inputs and confirmation.** `stop_deploy_run` (the `deploy-private-ingest-worker` deploy run that stopped the
+  scope's HTTP admission, as for [`admission-quiet-dry`](#admission-quiet-admission-quiet-dry)) and `quiet_run` (a
+  successful `admission-quiet-dry` run of this workflow), both required and digits only (`backlog_ops_stop_deploy_run`,
+  `backlog_ops_quiet_run`). `quiet_run` is refused on every other mode. The confirmation gains
+  `STOP <stop_deploy_run> QUIET <quiet_run>` immediately before `ATTEST`:
+  `MARKER-EXECUTE <sha> DRY <dry> [BACKFILL <b> FULL <f>] [EMPTY-LEDGER] STOP <s> QUIET <q> ATTEST <scope id> worker_http_admission_off,control_mirror_on`.
+- **Gate.** The stop deploy is checked exactly as for `admission-quiet-dry` (`backlog_ops_gate_stop_run`,
+  `backlog_ops_gate_stop_artifact`, `backlog_ops_stop_later_deploy`), and its window is handed on as the same step
+  outputs. The quiet run must be this workflow's, on `main` at the dispatched sha, `workflow_dispatch`, first attempt,
+  completed with success, by a pinned dispatcher who also dispatched this run, named
+  `backlog ops admission-quiet-dry <sha>`, created after the stop run and under 24 hours old, holding exactly one
+  unexpired receipt artifact (`backlog_ops_gate_quiet_run`, `backlog_ops_gate_quiet_artifact`).
+- **Before any credential.** The job downloads the stop deploy's readback and the quiet run's receipt. The credential
+  step derives the stop from the readback (as for `admission-quiet-dry`) and checks the quiet receipt
+  (`backlog_ops_bound_quiet_missing` when absent). It must be an `admission-quiet-dry` receipt of that run at this
+  sha with exit 0, gate `quiet_observation`, the same `stop_deploy_run`, `stop_in_force: true`
+  (`backlog_ops_bound_quiet_receipt`), and exactly this run's scope id (`backlog_ops_bound_quiet_scope`). Its
+  `summary.verdict` must be `pass` over exactly the scope's org count (`backlog_ops_bound_quiet_verdict`), and its
+  `summary.stop_at` must be the readback's `createdOn` (`backlog_ops_bound_quiet_stop_at`). Its `summary.read3_end`
+  must be at most 10 minutes old (`BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS`) and at most 1 minute in the future
+  (`backlog_ops_bound_quiet_stale`). So run `admission-quiet-dry` on the stop deploy right before `marker-execute`,
+  after the marker-dry, and dispatch and approve the execute within those 10 minutes.
+- **Immediately before the write** (after the role session, after every other read): the live Worker is still the
+  readback's deployment and version (`backlog_ops_stop_superseded`). Its `INGEST_HTTP_ADMISSION_STOPPED_ORGS` names
+  every scoped org (`backlog_ops_stop_scope`). Its plain-text `INGEST_S3_FENCE_MIRROR` is exactly `on`
+  (`backlog_ops_stop_mirror`; absent or anything else refuses). No later deploy succeeded or is unfinished
+  (`backlog_ops_stop_later_deploy`). Then the quiet receipt's age is checked again with a fresh clock reading
+  (`backlog_ops_bound_quiet_stale`): a receipt fresh at entry but expired by now refuses. Nothing is awaited between
+  that check and the spawn. Any of these refuses the run with no write and no receipt.
+- **After the write.** The same live checks run again once the tool has exited. This is post-write evidence only: a
+  failure cannot undo a marker. It is bound into the receipt: `stop_in_force: false`, `stop_refused: <code>`,
+  `reconcile_required: true`, and exit 1. The tool's summary (its `orgs_written` / `orgs_present` counts) is kept
+  unchanged, so a retry or a reviewer never assumes zero writes. Reconcile by hand: rerun `marker-dry` to see which orgs
+  now hold a marker, find what moved the Worker (a redeploy, the mirror turned off, an org dropped from the stop
+  list), and decide with the owner whether the written markers stand. Nothing here removes one. The receipt also
+  records `stop_deploy_run` and `quiet_run`.
+- **Credential prerequisite.** The live read uses the environment secret `BACKLOG_OPS_CLOUDFLARE_READ_TOKEN` of
+  the mode's own environment, here `session-backlog-execute`. It must be set there too, a read-only token (Workers
+  Scripts: Read) like the dry environment's, with the same name. Setting it is a credential change that needs
+  Khaliq's explicit OK; this change does not make it. Until it is set, every `marker-execute` refuses
+  (`backlog_ops_stop_live_token`) before any credential is read. The workflow passes it, and the job's
+  `GITHUB_TOKEN`, to the credential step for `admission-quiet-dry` and `marker-execute` only; neither reaches the
+  tool.
 
 ## Org scope
 
@@ -780,7 +833,8 @@ inputs are refused on every other mode.
 
 **Prerequisite: a read-only Cloudflare token.** The environment **secret** `BACKLOG_OPS_CLOUDFLARE_READ_TOKEN` on
 `session-schema-production`, a Cloudflare API token limited to Workers Scripts: Read on the ingest Worker's account.
-Without it every run refuses (`backlog_ops_stop_live_token`). The workflow passes it, and the job's `GITHUB_TOKEN`
+Without it every run refuses (`backlog_ops_stop_live_token`). `marker-execute` needs the same secret on
+`session-backlog-execute` ([the live stop binding](#the-live-stop-binding-marker-execute)). The workflow passes it, and the job's `GITHUB_TOKEN`
 (`actions: read`), to the credential step for this mode only; neither reaches the tool. Creating the token and the
 secret is a credential change that needs Khaliq's explicit OK; this repository only reads it.
 
