@@ -27,20 +27,20 @@ export default defineLayeredAgent({
   // Pinned to the AMI the host runs: a new Canonical "current" AMI would
   // otherwise turn every deploy into a host replacement. Move it deliberately.
   ami: "ami-08cf17e3856f70154",
-  // 2 vCPU / 8 GiB burstable: one lead plus a few subagents running bun
-  // install, tsc and vitest (PGlite, in process) over two TypeScript repos.
-  // Nothing here compiles native code or runs containers. Measured over 14
-  // days on m7i.xlarge: CPU avg 4.1%, p95 5.8%, max 87%; memory peak 2.8 GB.
-  // Unlimited credits, so a burst bills surplus CPU instead of being
-  // throttled to the 30% baseline.
+  // 2 vCPU / 8 GiB burstable. Under the current policy the lead orchestrates
+  // and runs remote workers only; no on-host build or check is verified to
+  // need 16 GiB or 4 vCPU. Measured over 14 days on m7i.xlarge: CPU avg 4.1%
+  // (~0.16 vCPU), p95 5.8%, max 87% (~3.5 vCPU in a parallel peak); about
+  // 1.5 GiB used. 2 vCPU covers the average but caps such a peak at 2 vCPU
+  // whatever the credit mode. Unlimited credits avoid throttling to the 30%
+  // baseline but can add surplus CPU charges.
   instanceType: "t3.large",
   cpuCredits: "unlimited",
   rootVolumeGiB: 100,
   laneFiles: ["lead-prompt.md", "setup-lane.sh", "share-lead-session.sh"],
   // Relay workers (module 0.1.7): long-running parallel work, e.g. one worker
-  // per PR stack from the triage. Two at a time on this 2-vCPU / 8 GiB box
-  // (the default is 3); in-process subagents stay the default for
-  // implementation.
+  // per PR stack from the triage, run off this host. Two at a time (the
+  // default is 3).
   workers: { maxConcurrent: 2, harness: "codex", model: "gpt-6.2-sol" },
   // The first repo is the lead's working directory and the ledger's
   // repository (LEDGER_REPO=~/build/sessions-pipeline).
