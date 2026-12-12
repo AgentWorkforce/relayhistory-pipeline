@@ -89,15 +89,9 @@ touch "$CHAIN"
 [ -n "${DIRECT_S3_EXECUTOR_HOST:-}" ] || die "DIRECT_S3_EXECUTOR_HOST is not set: the runner runs only on the designated executor"
 [ "$(hostname -s)" = "$DIRECT_S3_EXECUTOR_HOST" ] || die "this host is not the designated executor ($DIRECT_S3_EXECUTOR_HOST)"
 # Host-wide (not per HOME or per user): every invocation on the executor shares it. Created 0700 by the executor
-# account, so another account on the host cannot take the lock or open a cohort. Not settable from the environment:
-# the offline tests run a COPY of this script next to a file naming their own directory; the repository's entry point
-# has no such file (and the test fixture name is refused in a git checkout).
+# account, so another account on the host cannot take the lock or open a cohort. Fixed and unconditional: nothing in
+# the environment or next to the script can change it (the offline tests rewrite this one line in their own copy).
 HOSTDIR=/var/tmp/relayhistory-direct-s3-executor
-SEAM="$(cd "$(dirname "$0")" && pwd)/.direct-s3-offline-test-executor-dir"
-if [ -f "$SEAM" ]; then
-  ! git -C "$(dirname "$SEAM")" rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "offline test seam found inside a git checkout"
-  HOSTDIR=$(cat "$SEAM")
-fi
 mkdir -p "$HOSTDIR" 2>/dev/null || true
 [ -O "$HOSTDIR" ] || die "$HOSTDIR is owned by another account: this account is not the executor"
 chmod 700 "$HOSTDIR"
@@ -184,6 +178,8 @@ DISPATCHED=""
 dispatch() {
   local wf=$1 mode=$2; shift 2
   need_main
+  need_idle_all   # again, immediately before this dispatch: a run queued since the phase's first check (e.g. during the
+                  # stop-list write) must not be replaced by it
   local out id seen
   if ! out=$(gh workflow run "$wf" -R "$R" --ref main -f mode="$mode" -f sha="$SHA" "$@" 2>&1); then
     # A 4xx is GitHub refusing the dispatch before creating a run; anything else (5xx, timeout) may have created one.
@@ -204,10 +200,34 @@ await() {
   local id=$1 tag=$2 c
   while [ "$(gh run view "$id" -R "$R" --json status --jq .status)" != completed ]; do sleep "$POLL"; done
   c=$(gh run view "$id" -R "$R" --json conclusion --jq .conclusion)
-  gh run view "$id" -R "$R" --log > "$STATE/$tag-$id.log" 2>/dev/null || true
-  { grep -m1 'backlog_ops_receipt' "$STATE/$tag-$id.log" || true; } | sed 's/.*backlog_ops_receipt //' > "$STATE/$tag-$id.json"
+  fetch_receipt "$id" "$tag"
   log "$tag run $id $c"
+  if [ "$tag" = marker-execute ] && [ "$c" != success ]; then
+    # A failed marker-execute may still have written markers (a post-write refusal fails the run on purpose). Classify
+    # its evidence before reporting the failure; never record it as a success.
+    local j=$STATE/$tag-$id.json
+    [ -s "$j" ] || die "RECONCILE: marker-execute $id concluded $c and its receipt is unavailable (log and artifact): markers may exist. Hold; reconcile by hand (marker-dry shows which orgs hold one)."
+    [ "$(rf "$j" reconcile_required)" != True ] || die "RECONCILE: marker-execute $id concluded $c with reconcile_required (stop_refused=$(rf "$j" stop_refused); written=$(rf "$j" summary.orgs_written)). Markers may exist; reconcile by hand."
+    die "RECONCILE: marker-execute $id concluded $c (written=$(rf "$j" summary.orgs_written), refused=$(rf "$j" summary.orgs_refused)); check before any retry (receipt: $j)"
+  fi
   [ "$c" = success ] || die "$tag run $id concluded $c (log: $STATE/$tag-$id.log)"
+}
+
+# The run's receipt: from its log, else from its backlog-ops-receipt artifact. Never an empty file on failure: a
+# missing receipt is left absent so callers treat it as missing evidence.
+fetch_receipt() { # $1 run id, $2 tag
+  local id=$1 tag=$2 j=$STATE/$2-$1.json d
+  rm -f "$j"
+  if gh run view "$id" -R "$R" --log > "$STATE/$tag-$id.log" 2>/dev/null; then
+    { grep -m1 'backlog_ops_receipt' "$STATE/$tag-$id.log" || true; } | sed 's/.*backlog_ops_receipt //' > "$j.tmp"
+    if [ -s "$j.tmp" ]; then mv "$j.tmp" "$j"; return 0; fi
+    rm -f "$j.tmp"
+  fi
+  d=$(mktemp -d "$STATE/artifact.XXXXXX")
+  if gh run download "$id" -R "$R" -n backlog-ops-receipt -D "$d" >/dev/null 2>&1 && [ -s "$d/backlog-ops-receipt.json" ]; then
+    mv "$d/backlog-ops-receipt.json" "$j"
+  fi
+  rm -rf "$d"
 }
 
 # Receipt field reader (python stdlib, isolated): an EXACT dotted path into the receipt envelope

@@ -4,7 +4,7 @@
 #   dispatches (every dispatch's argv), extra_runs.json (runs created outside the runner, newest last).
 # Switches (files): fail_var_read, fail_stop_read, concurrent_writer, edit_before_write, dispatch_fail,
 #   dispatch_fail_after_create, no_url, foreign_actor, busy, secret_delete_fail, secret_set_fail_<env>, stale_quiet,
-#   late_start, env_gate, receipt_<mode>, conclusion_<mode>. Receipt placeholders: __RUN__, __SHA__, __STOP__ (the
+#   late_start, env_gate, queue_during_write, no_logs, no_artifact, receipt_<mode>, conclusion_<mode>. Receipt placeholders: __RUN__, __SHA__, __STOP__ (the
 #   stop_deploy_run input), __QUIET__ (the quiet_run input), __NOWMS__ (now in epoch ms; 1000 s earlier with
 #   stale_quiet). busy_<workflow file>_<state>: the run count need_idle_all reads; fail_idle_read: that read fails.
 set -u
@@ -60,6 +60,7 @@ case "$1 $2" in
   "variable set")
     name=$3; cat > "$F/vars/$name"; bump > "$F/vars/$name.at"
     [ -e "$F/concurrent_writer" ] && [ "$name" = PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS ] && printf 'zzzz' > "$F/vars/$name"
+    [ -e "$F/queue_during_write" ] && [ "$name" = PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS ] && echo 1 > "$F/busy_deploy-private-ingest-worker.yml_pending"
     true ;;
   "secret set")
     env=$(arg_after --env "$@")
@@ -99,7 +100,10 @@ PY
     nowms=$(( $(date +%s) * 1000 )); [ -e "$F/stale_quiet" ] && nowms=$(( nowms - 1000000 ))
     if [ -e "$F/conclusion_$mode" ]; then cp "$F/conclusion_$mode" "$F/runs/$id.conclusion"; else echo success > "$F/runs/$id.conclusion"; fi
     : > "$F/runs/$id.log"
-    [ -e "$F/receipt_$mode" ] && printf 'job\tstep\tT backlog_ops_receipt %s\n' "$(sed "s/__RUN__/$id/g; s/__SHA__/$sha/g; s/__STOP__/$stop/g; s/__QUIET__/$quiet/g; s/__NOWMS__/$nowms/g" "$F/receipt_$mode")" >> "$F/runs/$id.log"
+    if [ -e "$F/receipt_$mode" ]; then
+      sed "s/__RUN__/$id/g; s/__SHA__/$sha/g; s/__STOP__/$stop/g; s/__QUIET__/$quiet/g; s/__NOWMS__/$nowms/g" "$F/receipt_$mode" > "$F/runs/$id.receipt"
+      printf 'job\tstep\tT backlog_ops_receipt %s\n' "$(cat "$F/runs/$id.receipt")" >> "$F/runs/$id.log"
+    fi
     if [ "$wf" != backlog-ops.yml ] && [ "$mode" = deploy ]; then
       printf 'job\tstep\tT {"status":"PRIVATE_INGEST_LIVE_READBACK_PASS","createdOn":"2026-12-12T10:00:30.000Z"}\n' >> "$F/runs/$id.log"
     fi
@@ -109,9 +113,13 @@ PY
   "run view")
     id=$3
     case "$args" in
-      *"--log"*) cat "$F/runs/$id.log" ;;
+      *"--log"*) [ -e "$F/no_logs" ] && { echo "logs unavailable" >&2; exit 1; }; cat "$F/runs/$id.log" ;;
       *conclusion*) cat "$F/runs/$id.conclusion" ;;
       *status*) echo completed ;;
     esac ;;
+  "run download")
+    id=$3; d=$(arg_after -D "$@")
+    [ -e "$F/runs/$id.receipt" ] && [ ! -e "$F/no_artifact" ] || { echo "no artifact" >&2; exit 1; }
+    mkdir -p "$d"; cp "$F/runs/$id.receipt" "$d/backlog-ops-receipt.json" ;;
   *) echo "fake gh: unknown $args" >&2; exit 2 ;;
 esac
