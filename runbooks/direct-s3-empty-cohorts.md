@@ -68,6 +68,15 @@ stops the run), and the value is read back after the write (a later edit stops t
 authoritative checks are the workflows' own gates; see "Binding the attestations" for the one this runner cannot
 make authoritative.
 
+## The shared queue
+
+Before EVERY dispatch into the shared concurrency group (ingest plans and deploys, and `marker-execute`), and before
+the plan phases write the stop list, the runner requires both `backlog-ops.yml` and `deploy-private-ingest-worker.yml`
+to have no run `queued`, `waiting`, `pending`, `requested` or `in_progress`. It reads server-side filtered counts per
+state, so an old pending run is never hidden behind recent completed ones, and any failed read stops. This is
+pipeline-3's accepted pre-check (Khaliq accepted the queue semantics, #owner-decisions 257579007445561344). The
+post-check stays manual: after each run, list the deploy workflow's runs concluded `cancelled` and report them.
+
 ## Replays and interrupted phases
 
 Before any side effect a phase records its intent in `chain`; when gh reports the run a dispatch created, its id is
@@ -94,19 +103,21 @@ open cohort is never touched by it.
 `marker-execute` attests `worker_http_admission_off,control_mirror_on` as typed text. Before it dispatches, the runner
 requires:
 
-- the latest quiet run (`quiet` may be re-run until the markers are written) to have passed for every org with
+- as an early local filter (the protected job is authoritative): the latest quiet run (`quiet` may be re-run until the markers are written) to have passed for every org with
   `gate` `quiet_observation`, `stop_deploy_run` equal to this chain's stop deploy, `stop_in_force` true (its
   credential step re-read the live Worker's deployment, version and stop list after its last read), and
   `summary.stop_at` equal to the live readback `createdOn` from that deploy's log;
 - that quiet's last observation (`summary.read3_end`) to be at most 600 s old (fixed), so after any wait run
   `quiet <stop deploy run>` again;
-- `session-backlog-execute` to have no required-reviewer or wait-timer rule (nothing may hold the job after the check);
 - no ingest deploy run of any status after the stop deploy (the workflow can change the Worker before it fails);
 - `PRIVATE_INGEST_S3_FENCE_MIRROR` `on` and unchanged since before the stop deploy was created, and every cohort org
   on the live stop list.
 
-After the run, its job must have started within 900 s (fixed) of that observation and no ingest deploy run may have
-appeared; otherwise the runner stops with ATTESTATION WINDOW BROKEN (escalate; markers are never removed to undo).
+After the run, the marker-execute receipt must record the exact `stop_deploy_run` and `quiet_run` the runner
+dispatched, `stop_in_force: true` and no `reconcile_required`; otherwise the runner stops with RECONCILE (markers may
+exist; the receipt stays in the chain directory as evidence; reconcile by hand, never remove a marker to undo).
+Environment protections on `session-backlog-execute` are left as they are: the protected job re-checks freshness and
+the live stop after any approval, right before the write.
 
 **Authoritative check (precondition):** the protected `marker-execute` job re-proves all of this itself right before
 it writes (review/claude-marker-execute-live-stop: it takes `stop_deploy_run` and `quiet_run`, verifies the quiet

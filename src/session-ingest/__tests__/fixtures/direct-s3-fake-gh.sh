@@ -5,7 +5,8 @@
 # Switches (files): fail_var_read, fail_stop_read, concurrent_writer, edit_before_write, dispatch_fail,
 #   dispatch_fail_after_create, no_url, foreign_actor, busy, secret_delete_fail, secret_set_fail_<env>, stale_quiet,
 #   late_start, env_gate, receipt_<mode>, conclusion_<mode>. Receipt placeholders: __RUN__, __SHA__, __STOP__ (the
-#   stop_deploy_run input), __NOWMS__ (now in epoch ms; 1000 s earlier with stale_quiet).
+#   stop_deploy_run input), __QUIET__ (the quiet_run input), __NOWMS__ (now in epoch ms; 1000 s earlier with
+#   stale_quiet). busy_<workflow file>_<state>: the run count need_idle_all reads; fail_idle_read: that read fails.
 set -u
 F=$FAKE
 args="$*"
@@ -33,6 +34,11 @@ if [ "$1" = api ]; then
       else cat "$F/vars/$name"; fi ;;
     repos/*/environments/*)
       if [ -e "$F/env_gate" ]; then echo 1; else echo 0; fi ;;
+    repos/*/actions/workflows/*/runs\?status=*)
+      # need_idle_all: a server-side filtered count per workflow and state (busy_<workflow>_<state> holds a count).
+      [ -e "$F/fail_idle_read" ] && { echo "gh: Server Error (HTTP 500)" >&2; exit 1; }
+      wfp=${path#repos/*/actions/workflows/}; wfn=${wfp%%/*}; st=${path#*status=}; st=${st%%&*}
+      cat "$F/busy_${wfn}_${st}" 2>/dev/null || echo 0 ;;
     repos/*/actions/runs/*)
       id=${path##*/}
       if [ "$jq" = .created_at ]; then echo "2026-12-12T10:00:00Z"; exit 0; fi
@@ -89,11 +95,11 @@ PY
     id=$(cat "$F/next"); echo $((id + 1)) > "$F/next"
     case "$wf" in backlog-ops.yml) t="backlog ops $mode $sha" ;; *) t="private-ingest $mode $sha" ;; esac
     echo "$t" > "$F/runs/$id.title"; date -u +%Y-%m-%dT%H:%M:%SZ > "$F/runs/$id.created"
-    stop=$(fval stop_deploy_run "$@")
+    stop=$(fval stop_deploy_run "$@"); quiet=$(fval quiet_run "$@")
     nowms=$(( $(date +%s) * 1000 )); [ -e "$F/stale_quiet" ] && nowms=$(( nowms - 1000000 ))
     if [ -e "$F/conclusion_$mode" ]; then cp "$F/conclusion_$mode" "$F/runs/$id.conclusion"; else echo success > "$F/runs/$id.conclusion"; fi
     : > "$F/runs/$id.log"
-    [ -e "$F/receipt_$mode" ] && printf 'job\tstep\tT backlog_ops_receipt %s\n' "$(sed "s/__RUN__/$id/g; s/__SHA__/$sha/g; s/__STOP__/$stop/g; s/__NOWMS__/$nowms/g" "$F/receipt_$mode")" >> "$F/runs/$id.log"
+    [ -e "$F/receipt_$mode" ] && printf 'job\tstep\tT backlog_ops_receipt %s\n' "$(sed "s/__RUN__/$id/g; s/__SHA__/$sha/g; s/__STOP__/$stop/g; s/__QUIET__/$quiet/g; s/__NOWMS__/$nowms/g" "$F/receipt_$mode")" >> "$F/runs/$id.log"
     if [ "$wf" != backlog-ops.yml ] && [ "$mode" = deploy ]; then
       printf 'job\tstep\tT {"status":"PRIVATE_INGEST_LIVE_READBACK_PASS","createdOn":"2026-12-12T10:00:30.000Z"}\n' >> "$F/runs/$id.log"
     fi
