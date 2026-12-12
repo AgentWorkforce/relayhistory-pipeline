@@ -108,9 +108,12 @@ requires:
 After the run, its job must have started within 900 s (fixed) of that observation and no ingest deploy run may have
 appeared; otherwise the runner stops with ATTESTATION WINDOW BROKEN (escalate; markers are never removed to undo).
 
-**Not closed by this runner:** the execute job itself does not re-prove the stop in force; it trusts the typed
-ATTEST within the window above. Closing that needs `marker-execute` to run admission-stop's live check in its own
-credential step (proposed separately).
+**Authoritative check (precondition):** the protected `marker-execute` job re-proves all of this itself right before
+it writes (review/claude-marker-execute-live-stop: it takes `stop_deploy_run` and `quiet_run`, verifies the quiet
+receipt and its 600 s age, the live deployment, the cohort on the live stop list and the live fence mirror, and binds
+any post-write drift into the receipt with `reconcile_required`). The runner passes both inputs and the matching
+confirmation (`... STOP <stop deploy> QUIET <quiet> ATTEST ...`); until that change is on `main`, the dispatch fails
+closed (the workflow refuses the unknown inputs). The runner's own checks above remain as an early, local filter.
 
 Receipts are checked against the canonical `backlog-ops-receipt/v1` envelope: `contract`, `mode` (the workflow
 mode), `sha`, `run`, `scope`, `exitCode` 0 at the top, and the tool's counts under `summary`.
