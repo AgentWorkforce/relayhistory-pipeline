@@ -30,18 +30,32 @@ checks between steps and stops on the first failure.
 S=scripts/ops/direct-s3-empty-cohort.sh; C=<cohort file>; SHA=<main sha>
 $S preflight      $C $SHA
 $S scope          $C $SHA                # BACKLOG_OPS_ORGS on both backlog environments
-$S stop-plan      $C $SHA                # cohort added to the stop list; ingest plan
+$S stop-plan      $C $SHA                # WRITES the stop-list variable (cohort added), then the ingest plan
 $S stop-deploy    $C $SHA <plan run>     # after reviewing the plan: only the stop list changes
 $S quiet          $C $SHA <deploy run>   # admission-quiet-dry: a quiet OBSERVATION, not a fence
 $S marker-dry     $C $SHA                # refuses unless sql=empty and every org is ready/present
 $S marker-execute $C $SHA <dry run>      # EMPTY-LEDGER ATTEST <scope> worker_http_admission_off,control_mirror_on
-$S unstop-plan    $C $SHA                # cohort removed from the stop list (the marker now carries the stop)
+$S unstop-plan    $C $SHA                # WRITES the stop-list variable (cohort removed; the marker now carries the stop)
 $S unstop-deploy  $C $SHA <plan run>
 $S cleanup        $C $SHA                # BACKLOG_OPS_ORGS removed
 ```
 
-Each phase keeps the run's log and receipt under `~/.agent-tmp/direct-s3-cohorts/<scope>/` (mode 0700) and appends
-to `journal.txt` there. The journal holds counts only.
+Each phase keeps the run's log and receipt under `~/.agent-tmp/direct-s3-cohorts/<scope>/<sha>/` (mode 0700) and
+appends to `journal.txt` there; the journal holds counts only. `chain` there binds the phases: each records its run
+id once, and a later phase refuses unless its argument is exactly that recorded id and the earlier receipts still
+verify (same scope, same sha). Starting over at a new `main` sha starts a new chain.
+
+## Ownership of shared settings
+
+`PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS` and the `BACKLOG_OPS_ORGS` secrets are shared. While cohorts run, only
+this runner, on ONE executor host, edits them:
+
+- a host-wide lock (`.lock`) serializes invocations;
+- `.backlog-ops-orgs-owner` records which scope and sha the secret holds; `scope` refuses while another scope holds
+  it, and `cleanup` deletes only its own;
+- the stop list is rewritten from a successful read (a failed read stops; it is never treated as empty), its
+  pre-image kept as `stop-list-before-add|remove`, and read back after the write: anything but exactly the written
+  value stops the run (a concurrent writer). Hand edits of either setting during a cohort are not allowed.
 
 ## Stop rules
 
