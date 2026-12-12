@@ -56,6 +56,10 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_origin_claim_buffered_batch(jsonb)',
  'sessions.ingest_origin_commit_buffered_batch(jsonb)',
  'sessions.ingest_origin_prepare_buffer_stage(jsonb)',
+ 'sessions.ingest_owner_erase_begin(text,text,text,text,text,text,text,text,text)',
+ 'sessions.ingest_owner_erase_begin_azure(text,text,text,text,text,text,text,text,text,text)',
+ 'sessions.ingest_owner_erase_capability(boolean)',
+ 'sessions.ingest_owner_erase_receipt(text,text,text,text,text)',
  'sessions.ingest_prepare_buffer_stage(jsonb)',
  'sessions.ingest_privacy_authority_begin(jsonb)',
  'sessions.ingest_privacy_authority_complete(jsonb)',
@@ -140,6 +144,11 @@ BEGIN
  -- Generic runtime RPCs are required once their 050020 table is installed.
  IF to_regclass('sessions.session_erasure_writes') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_operator\_runtime\_%');
+ END IF;
+ -- The owner erase entries arrive with their binding table (20261211001000) and leave with its guarded rollback:
+ -- required exactly while that table is installed, never before it or after it.
+ IF to_regclass('sessions.session_erasure_owner_bindings') IS NULL THEN
+  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_owner\_erase\_%');
  END IF;
  SELECT array_agg(to_regprocedure(fn)::oid) INTO v_oids FROM unnest(v_allowed) fn;
  IF cardinality(v_oids)<>cardinality(v_allowed) OR array_position(v_oids,NULL) IS NOT NULL

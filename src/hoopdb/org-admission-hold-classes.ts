@@ -28,7 +28,7 @@ export interface HoldClassification {
 const A = (why: string, via?: string): HoldClassification => ({ class: "admission", why, ...(via ? { via } : {}) });
 const P = (why: string): HoldClassification => ({ class: "publication", why });
 const C = (why: string): HoldClassification => ({ class: "control", why });
-const E = (why: string): HoldClassification => ({ class: "erasure", why });
+const E = (why: string, via?: string): HoldClassification => ({ class: "erasure", why, ...(via ? { via } : {}) });
 const U = (why: string): HoldClassification => ({ class: "unaffected", why });
 
 export const ORG_ADMISSION_HOLD_CLASSES: Readonly<Record<string, HoldClassification>> = Object.freeze({
@@ -85,6 +85,10 @@ export const ORG_ADMISSION_HOLD_CLASSES: Readonly<Record<string, HoldClassificat
   "sessions.ingest_origin_claim_buffered_batch(jsonb)": A("origin claim wrapper; checked first, before its origin advisory and mark"),
   "sessions.ingest_origin_commit_buffered_batch(jsonb)": A("origin commit wrapper; checked first, before its origin advisory and mark"),
   "sessions.ingest_origin_prepare_buffer_stage(jsonb)": A("origin stage wrapper; checked first, before its origin advisory and mark"),
+  "sessions.ingest_owner_erase_begin(text,text,text,text,text,text,text,text,text)": E("owner session erase begin: records the erasure once the caller is proven the sole owner; a refused request takes no key", "sessions.ingest_owner_erase_begin_any"),
+  "sessions.ingest_owner_erase_begin_azure(text,text,text,text,text,text,text,text,text,text)": E("owner session erase begin (Azure, namespace-bound): as the S3 entry", "sessions.ingest_owner_erase_begin_any"),
+  "sessions.ingest_owner_erase_capability(boolean)": U("STABLE read-only readiness"),
+  "sessions.ingest_owner_erase_receipt(text,text,text,text,text)": U("STABLE read-only erase receipt for the bound owner"),
   "sessions.ingest_prepare_buffer_stage(jsonb)": A("stage intent of a claim"),
   "sessions.ingest_privacy_authority_begin(jsonb)": U("privacy authority heads and frozen-source state only"),
   "sessions.ingest_privacy_authority_complete(jsonb)": U("privacy authority; a GC-priority bump only on stages"),
@@ -136,5 +140,7 @@ export const ORG_ADMISSION_HOLD_CLASSES: Readonly<Record<string, HoldClassificat
 /** Owner-only functions the migration also checks (erasure class), outside the runtime-granted set. */
 export const ORG_ADMISSION_HOLD_OWNER_CHECKED: Readonly<Record<string, HoldClass>> = Object.freeze({
   "sessions.operator_user_erase_begin": "erasure",
+  // The one body of both owner erase entries (20261211001000): the org key, shared, immediately before the erase gate.
+  "sessions.ingest_owner_erase_begin_any": "erasure",
   "sessions.ingest_claim_batch_mode": "admission",
 });

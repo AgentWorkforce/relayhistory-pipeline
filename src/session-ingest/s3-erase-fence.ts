@@ -79,10 +79,20 @@ export async function writeSessionEraseTombstones(store: ObjectStore, keyRoot: s
   }
 }
 
-/** The SQL erase service, plus the tombstones before the receipt (or the too_many_owners error) is returned. `receipt` is unchanged. */
+/**
+ * The SQL erase service, plus the tombstones before the receipt (or the too_many_owners error) is returned. `receipt`
+ * is unchanged.
+ *
+ * OPERATOR methods only. The owner route ("delete your own session") is REFUSED on the S3 ledger: its ownership proof
+ * reads SQL, and with INGEST_LEDGER=s3 claims and ownership never touch SQL, so the proof cannot see another user's
+ * accepted, pending S3 claim for the session. It would authorize the SQL pointer's owner and the tombstone would then
+ * refuse the other user's upload. The result is therefore built from `erase` and `receipt` alone, never by spreading
+ * the inner service: an inner service that has eraseOwn, ownReceipt or ownerCapability does not pass them through, so
+ * on this ledger the owner paths answer the route's authenticated 501 and the capability false, before any read.
+ */
 export function withS3EraseTombstones(service: SessionEraseService, store: ObjectStore, keyRoot: string, nowMs: () => number = Date.now): SessionEraseService {
   return {
-    ...service,
+    receipt: (key) => service.receipt(key),
     async erase(key, request) {
       let receipt;
       try { receipt = await service.erase(key, request); }

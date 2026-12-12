@@ -2762,6 +2762,13 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     expect(await names()).toContain(GC_DEFER);
     expect((await failure(rollback("20261206213000_session_claim_analysis_coverage.down.sql")))?.code).toBe("55000");
     expect((await failure(rollback("20261208000000_buffered_gc_defer_over_budget.down.sql")))?.code).toBe("55000");
+    // 20261211001000 (owner session erase) is newest now: every older down refuses until it is off, and its own
+    // down drops only what it created (the binding table and the owner functions).
+    const ownerSessionErase = "upstream:20261211001000_owner_session_erase.sql";
+    expect(await names()).toContain(ownerSessionErase);
+    expect((await failure(rollback("20261208012000_work_group_evidence_bootstrap_activation.down.sql")))?.code).toBe("55000");
+    await rollback("20261211001000_owner_session_erase.down.sql");
+    expect(await names()).not.toContain(ownerSessionErase);
     await rollback("20261208012000_work_group_evidence_bootstrap_activation.down.sql");
     expect(await names()).not.toContain(workGroupEvidenceBootstrapActivation);
     await rollback("20261208011000_work_group_evidence_catch_up.down.sql");

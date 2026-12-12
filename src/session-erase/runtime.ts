@@ -1,7 +1,7 @@
 /** Runtime ports for the default-off self-host operator erase. Provider messages never leave here. */
 import { layoutComponent } from "../shared/layout-component.ts";
 import type { SqlRun } from "../session-ingest/ledger-sql.ts";
-import type { SessionEraseRequest, SessionEraseService } from "../session-ingest/session-erase.ts";
+import { OWNER_REFUSAL_REASONS, type OwnerEraseResult, type OwnerRefusalReason, type SessionEraseRequest, type SessionEraseService } from "../session-ingest/session-erase.ts";
 import { dbErrorSnapshot } from "../session-ingest/db-error-class.ts";
 import { DeliveryError } from "../session-ingest/vendor/delivery/delivery-contracts.ts";
 import { erasureReceipt, SessionEraseServiceError, type ArtifactKey, type EraseKey, type ErasureReceipt } from "./receipt.ts";
@@ -23,11 +23,14 @@ const fn = {
   authorize: "ingest_operator_runtime_authorize", release: "ingest_operator_runtime_release", purge: "ingest_operator_runtime_purge",
   step: "ingest_operator_runtime_step", writeBegin: "ingest_operator_runtime_write_begin", writeFinish: "ingest_operator_runtime_write_finish", writeFailed: "ingest_operator_runtime_write_failed",
   decisionEvidenceErase: "relayfacts_evidence_erase_session_v1",
+  // Owner route (20261211001000). `ownerRead` and `ownerCapability` serve both storage variants.
+  ownerBegin: "ingest_owner_erase_begin", ownerRead: "ingest_owner_erase_receipt", ownerCapability: "ingest_owner_erase_capability",
 } as const;
 const azureFn = {
   begin: "ingest_operator_runtime_begin_azure", next: "ingest_operator_runtime_next_azure",
   authorize: "ingest_operator_runtime_authorize_azure", release: "ingest_operator_runtime_release_azure", purge: "ingest_operator_runtime_purge_azure",
   step: "ingest_operator_runtime_step_azure", decisionEvidenceErase: "relayfacts_evidence_erase_session_azure_v1",
+  ownerBegin: "ingest_owner_erase_begin_azure",
 } as const;
 function namespace(identity?: EraseStoreIdentity): string | undefined {
   const value = identity?.storageNamespaceSha256;
@@ -46,6 +49,18 @@ async function call(run: SqlRun, name: typeof fn[keyof typeof fn] | typeof azure
     const code = dbErrorSnapshot(error).code;
     throw new SessionEraseServiceError(code === "RH010" ? "too_many_owners" : code === "RH011" || code === "RH013" ? "unsupported_storage" : "unavailable");
   }
+}
+
+/**
+ * The owner functions' answer: `{authorized:true, receipt}` (the receipt validated like any other) or
+ * `{authorized:false, reason}` with a known reason. Anything else is a fault (`unavailable`), never an authorization.
+ */
+function ownerResult(value: unknown, key: EraseKey): OwnerEraseResult {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new SessionEraseServiceError();
+  const v = value as { authorized?: unknown; receipt?: unknown; reason?: unknown };
+  if (v.authorized === true) return { authorized: true, receipt: erasureReceipt(v.receipt, key) };
+  if (v.authorized !== false || typeof v.reason !== "string" || !(OWNER_REFUSAL_REASONS as readonly string[]).includes(v.reason)) throw new SessionEraseServiceError();
+  return { authorized: false, reason: v.reason as OwnerRefusalReason };
 }
 
 /** Successful writes close their obligation only after all object writes and the commit resolve.
@@ -76,9 +91,21 @@ export function sqlSessionWriteGuard(run: SqlRun): SessionWriteGuard {
   };
 }
 
-export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdentity): EraseLedger {
+/**
+ * How long one process reuses the owner capability's answer. The readiness function checks that no org holds a
+ * buffered batch, which has no supporting index, and Control polls the capability from every instance (every 10 to
+ * 60 s each); cached, the database is asked at most once a minute per ingest process. Only a boolean answer is
+ * kept, true or false; an error is never cached. Staleness is bounded by this and is safe either way: a stale
+ * `false` hides the button a minute longer, and a stale `true` leads only to an owner request that the database
+ * still decides (403, or 503 unsupported_storage).
+ */
+export const OWNER_CAPABILITY_CACHE_MS = 60_000;
+
+export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdentity, options: { nowMs?: () => number } = {}): EraseLedger {
   const identity = Object.freeze({ ...configuredIdentity });
   const digest = namespace(identity);
+  const nowMs = options.nowMs ?? Date.now;
+  let capability: { sessionDeleteOwn: boolean; atMs: number } | undefined;
   const bound = (name: "authorize" | "release" | "purge" | "step", values: unknown[]) =>
     call(run, digest === undefined ? fn[name] : azureFn[name], digest === undefined ? values : [...values, digest, identity.storeRef]);
   return {
@@ -92,6 +119,29 @@ export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdenti
     async receipt(key) {
       const value = await call(run, fn.read, params(key));
       return value === null ? null : erasureReceipt(value, key);
+    },
+    // Owner route. One statement each: the proof, the operator begin and the binding are one transaction in SQL.
+    async eraseOwn(key: EraseKey, ownerUserId: string, request: SessionEraseRequest) {
+      const values = [...params(key), ownerUserId, request.requestId, identity.bucket, identity.keyRoot, identity.storeRef];
+      const r = ownerResult(await call(run, digest === undefined ? fn.ownerBegin : azureFn.ownerBegin,
+        digest === undefined ? values : [...values, digest]), key);
+      if (r.authorized) {
+        const receipt = r.receipt as ErasureReceipt;
+        if (receipt.failure?.step === "fence" && receipt.failure.code === "RH010") throw new SessionEraseServiceError("too_many_owners");
+      }
+      return r;
+    },
+    async ownReceipt(key: EraseKey, ownerUserId: string) {
+      return ownerResult(await call(run, fn.ownerRead, [...params(key), ownerUserId]), key);
+    },
+    async ownerCapability() {
+      const at = nowMs();
+      // A clock that went backwards is not trusted: ask again.
+      if (capability && at >= capability.atMs && at - capability.atMs < OWNER_CAPABILITY_CACHE_MS) return { sessionDeleteOwn: capability.sessionDeleteOwn };
+      const value = await call(run, fn.ownerCapability, [digest !== undefined]);
+      if (!value || typeof value !== "object" || typeof (value as { sessionDeleteOwn?: unknown }).sessionDeleteOwn !== "boolean") throw new SessionEraseServiceError();
+      capability = { sessionDeleteOwn: (value as { sessionDeleteOwn: boolean }).sessionDeleteOwn, atMs: at };
+      return { sessionDeleteOwn: capability.sessionDeleteOwn };
     },
     async next(lease) {
       const value = await call(run, digest === undefined ? fn.next : azureFn.next,
