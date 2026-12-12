@@ -163,7 +163,8 @@ test("the lead runs on Codex (GPT-6.3 Astra) until the Anthropic credit is toppe
   // key parameter (a name, never a value); lead-run.sh execs headless.py
   // with --harness codex. The relay workers run Codex too.
   assert.deepEqual(agent.input.lead, { harness: "codex", model: "gpt-6.3-astra", openaiKeyParam: "/relaycast-agent-host/dev/openai-api-key-sessions-pipeline" });
-  assert.deepEqual(leadHarness(agent.input), { harness: "codex", model: "gpt-6.3-astra", openaiKeyParam: "/relaycast-agent-host/dev/openai-api-key-sessions-pipeline" });
+  // Kit 0.1.58: a Codex lead also carries its service tier (fast by default).
+  assert.deepEqual(leadHarness(agent.input), { harness: "codex", model: "gpt-6.3-astra", openaiKeyParam: "/relaycast-agent-host/dev/openai-api-key-sessions-pipeline", serviceTier: "fast" });
   assert.match(agent.envFile, /^LEAD_HARNESS=codex$/m);
   assert.match(agent.envFile, /^LEAD_MODEL=gpt-6.3-astra$/m);
   assert.match(agent.envFile, /^OPENAI_KEY_PARAM=\/relaycast-agent-host\/dev\/openai-api-key-sessions-pipeline$/m);
@@ -186,9 +187,10 @@ test("lead session rotation: on by default since module 0.1.35, left unset here,
   assert.deepEqual(sessionRotationEnvLines(agent.input), []);
   assert.doesNotMatch(agent.envFile, /LEAD_ROTAT/);
   assert.deepEqual(DEFAULT_SESSION_ROTATION, { maxEvents: 60_000, maxBytes: 48 * 1024 * 1024 });
-  const script = gunzipSync(Buffer.from(userDataBase64(agent, read), "base64")).toString("utf8");
+  // lead-run.sh rides the hot update now (not user data): read the kit's copy.
+  const script = read({ name: "lead-run.sh", source: "kit" });
   assert.match(script, /^rotation=\(--rotate "\$\{LEAD_ROTATION:-on\}"\)$/m);
-  assert.match(script, /--startup-note "\$HOME\/state\/lead-restart-note\.md" "\$\{rotation\[@\]\}" "\$\{resume\[@\]\}"$/m);
+  assert.match(script, /--startup-note "\$HOME\/state\/lead-restart-note\.md" "\$\{rotation\[@\]\}" \$\{resume\[@\]\+"\$\{resume\[@\]\}"\}$/m);
 });
 
 test("the env file sources cleanly in bash, with both repos and the relay identity", () => {
