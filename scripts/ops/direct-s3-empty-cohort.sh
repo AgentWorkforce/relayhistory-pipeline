@@ -59,8 +59,7 @@ PINNED_DISPATCHERS="AgentRelayBot"
 ATTEST_CLAUSE="worker_http_admission_off,control_mirror_on"
 STOP_LIST_MAX_BYTES=5000
 POLL=${DIRECT_S3_POLL_SECONDS:-20}
-QUIET_MAX_AGE_SECONDS=600        # fixed: the latest quiet's last live read must be this recent when marker-execute dispatches
-ATTEST_WINDOW_SECONDS=900        # fixed: ...and when its job actually starts (checked after the run)
+QUIET_MAX_AGE_SECONDS=600        # fixed: an early local filter; the protected job enforces the same 600 s itself
 NONE_SETTLE_SECONDS=120          # 'record <key> none' waits this long after the intent for a created run to become visible
 
 die() { echo "STOP: $*" >&2; exit 1; }
@@ -90,9 +89,15 @@ touch "$CHAIN"
 [ -n "${DIRECT_S3_EXECUTOR_HOST:-}" ] || die "DIRECT_S3_EXECUTOR_HOST is not set: the runner runs only on the designated executor"
 [ "$(hostname -s)" = "$DIRECT_S3_EXECUTOR_HOST" ] || die "this host is not the designated executor ($DIRECT_S3_EXECUTOR_HOST)"
 # Host-wide (not per HOME or per user): every invocation on the executor shares it. Created 0700 by the executor
-# account, so another account on the host cannot take the lock or open a cohort. DIRECT_S3_EXECUTOR_DIR exists only as
-# the offline test seam.
-HOSTDIR=${DIRECT_S3_EXECUTOR_DIR:-/var/tmp/relayhistory-direct-s3-executor}
+# account, so another account on the host cannot take the lock or open a cohort. Not settable from the environment:
+# the offline tests run a COPY of this script next to a file naming their own directory; the repository's entry point
+# has no such file (and the test fixture name is refused in a git checkout).
+HOSTDIR=/var/tmp/relayhistory-direct-s3-executor
+SEAM="$(cd "$(dirname "$0")" && pwd)/.direct-s3-offline-test-executor-dir"
+if [ -f "$SEAM" ]; then
+  ! git -C "$(dirname "$SEAM")" rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "offline test seam found inside a git checkout"
+  HOSTDIR=$(cat "$SEAM")
+fi
 mkdir -p "$HOSTDIR" 2>/dev/null || true
 [ -O "$HOSTDIR" ] || die "$HOSTDIR is owned by another account: this account is not the executor"
 chmod 700 "$HOSTDIR"
@@ -129,10 +134,21 @@ need_dispatcher() {
   for d in $PINNED_DISPATCHERS; do [ "$ME" = "$d" ] && return 0; done
   die "gh login '$ME' is not a pinned dispatcher; the workflow gates would refuse the run"
 }
-need_idle() {
-  local busy; busy=$(gh run list -R "$R" --workflow "$1" --limit 20 --json status --jq '[.[]|select(.status!="completed")]|length')
-  [ "$busy" = 0 ] || die "$1 has a run in progress"
+# Nothing may be queued, waiting, pending, requested or running in EITHER workflow of the shared concurrency group
+# (backlog-ops and the ingest deploy, private-ingest-production) before any dispatch into it: a new queued run would
+# cancel a pending one (the accepted queue semantics). Each state is a server-side filtered count (total_count), so an
+# old pending run is never hidden behind recent completed ones; any failed or malformed read stops.
+need_idle_all() {
+  local wf st n
+  for wf in "$BACKLOG" "$INGEST"; do
+    for st in queued waiting pending requested in_progress; do
+      n=$(gh api "repos/$R/actions/workflows/$wf/runs?status=$st&per_page=1" --jq .total_count) || die "cannot list $wf runs ($st)"
+      [[ "$n" =~ ^[0-9]+$ ]] || die "unreadable $wf run count ($st)"
+      [ "$n" = 0 ] || die "$wf has $n run(s) $st: nothing is dispatched into the shared group until it is idle"
+    done
+  done
 }
+need_idle() { need_idle_all; }
 
 # Read an environment variable. Unset (404) reads as empty; any other failure STOPS: the stop list is rewritten from
 # this read, so a failed read must never be mistaken for an empty list (that would drop every stopped org).
@@ -216,7 +232,7 @@ verify_envelope() { # $1 receipt, $2 workflow mode, $3 run id
 }
 
 # The marker receipt checks, reused whenever a later phase re-verifies the chain.
-verify_marker() { # $1 dry|execute, $2 run id
+verify_marker() { # $1 dry|execute, $2 run id (execute: the stop deploy and quiet run it was dispatched with are bound)
   local j=$STATE/marker-$1-$2.json ready present written refused orgs
   if [ "$1" = dry ]; then verify_envelope "$j" marker-dry "$2"; else verify_envelope "$j" marker-execute "$2"; fi
   orgs=$(num "$j" summary.orgs); refused=$(num "$j" summary.orgs_refused)
@@ -230,6 +246,13 @@ verify_marker() { # $1 dry|execute, $2 run id
     [ $((ready + present)) = "$N" ] && [ "$written" = 0 ] || die "marker-dry: ready+present != $N"
   else
     [ "$(rf "$j" summary.mode)" = execute ] || die "not an execute marker summary"
+    # The protected job's own live binding, as it recorded it: the exact stop deploy and quiet run dispatched, the
+    # stop still in force after the write, and no reconciliation flag. Anything else keeps the receipt as evidence
+    # (it stays in $STATE) and stops: markers may exist; reconcile by hand (never remove one to undo).
+    [ "$(rf "$j" stop_deploy_run)" = "$(get stop_deploy)" ] || die "RECONCILE: marker-execute $2 records stop deploy '$(rf "$j" stop_deploy_run)', dispatched with $(get stop_deploy)"
+    [ "$(rf "$j" quiet_run)" = "$(get marker_execute_quiet)" ] || die "RECONCILE: marker-execute $2 records quiet run '$(rf "$j" quiet_run)', dispatched with $(get marker_execute_quiet)"
+    [ "$(rf "$j" stop_in_force)" = True ] || die "RECONCILE: marker-execute $2 did not find the stop in force after the write (stop_refused=$(rf "$j" stop_refused))"
+    [ "$(rf "$j" reconcile_required)" != True ] || die "RECONCILE: marker-execute $2 is marked reconcile_required"
     [ $((written + present)) = "$N" ] && [ "$ready" = 0 ] || die "marker-execute: written+present != $N"
   fi
 }
@@ -307,25 +330,8 @@ print(max((r["databaseId"] for r in runs), default=""))') || die "cannot list $I
   observed_ms=$(num "$STATE/quiet-$q.json" summary.read3_end)   # its last read; the stop was re-proven in force after it
   age=$(( $(date +%s) - observed_ms / 1000 ))
   [ "$age" -le "$QUIET_MAX_AGE_SECONDS" ] || die "the latest quiet observation (run $q) is ${age}s old (max $QUIET_MAX_AGE_SECONDS): run 'quiet $dep' again first"
-  # No approval gate or wait timer may sit between this check and the execute job (it would outlast the window).
-  prot=$(gh api "repos/$R/environments/$EXEC_ENV" --jq '[.protection_rules[]?|select(.type=="required_reviewers" or .type=="wait_timer")]|length') || die "cannot read $EXEC_ENV"
-  [ "$prot" = 0 ] || die "$EXEC_ENV has a reviewer or wait-timer gate: the attestation window cannot be bounded"
-  printf '%s' "$observed_ms" > "$STATE/attest-observed-ms"
-}
-
-# After marker-execute: its job must have started within ATTEST_WINDOW_SECONDS of the quiet observation, and no ingest
-# deploy run may have appeared since the stop deploy. A violation means markers were written outside the attested
-# window: stop the rollout and escalate (the markers are not undone: decision 0005, never remove a marker to undo).
-verify_attest_window() { # $1 marker-execute run
-  local started observed latest
-  observed=$(cat "$STATE/attest-observed-ms")
-  started=$(gh api "repos/$R/actions/runs/$1" --jq .run_started_at | python3 -I -c 'import sys,datetime
-print(int(datetime.datetime.strptime(sys.stdin.read().strip(),"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()))') || die "cannot read run $1"
-  [ $(( started - observed / 1000 )) -le "$ATTEST_WINDOW_SECONDS" ] || die "ATTESTATION WINDOW BROKEN: marker-execute $1 started $(( started - observed / 1000 ))s after the quiet observation (max $ATTEST_WINDOW_SECONDS). Stop the rollout and escalate."
-  latest=$(gh run list -R "$R" --workflow "$INGEST" --limit 50 --json databaseId,displayTitle | python3 -I -c 'import json,sys
-runs=[r for r in json.load(sys.stdin) if str(r.get("displayTitle","")).startswith("private-ingest deploy ")]
-print(max((r["databaseId"] for r in runs), default=""))') || die "cannot list $INGEST runs"
-  [ "$latest" = "$(get stop_deploy)" ] || die "ATTESTATION WINDOW BROKEN: ingest deploy run $latest appeared during marker-execute $1. Stop the rollout and escalate."
+  # An early local filter only: the protected job re-checks freshness itself after any environment approval, right
+  # before the write (backlog-ops marker-execute), so environment protections stay as they are.
 }
 
 ingest_confirmation() { # the exact deploy confirmation (scripts/private-ingest-ci.ts preflightPrivateIngest)
@@ -390,10 +396,11 @@ marker-execute)
   # (backlog-ops marker-execute: stop_deploy_run, quiet_run). Until that workflow change is on main this dispatch
   # fails closed: the workflow refuses the unknown inputs.
   q=$(latest_quiet)
+  drop marker_execute_quiet; echo "marker_execute_quiet=$q" >> "$CHAIN"   # with the intent: the receipt must name this quiet run
   dispatch "$BACKLOG" marker-execute -f dry_run="$ARG" -f stop_deploy_run="$(get stop_deploy)" -f quiet_run="$q" \
     -f confirmation="MARKER-EXECUTE $SHA DRY $ARG EMPTY-LEDGER STOP $(get stop_deploy) QUIET $q ATTEST $SCOPE $ATTEST_CLAUSE"
   await "$DISPATCHED" marker-execute
-  verify_marker execute "$DISPATCHED"; verify_attest_window "$DISPATCHED"; put marker_execute "$DISPATCHED"
+  verify_marker execute "$DISPATCHED"; put marker_execute "$DISPATCHED"
   log "markers written=$(rf "$STATE/marker-execute-$DISPATCHED.json" orgs_written) present=$(rf "$STATE/marker-execute-$DISPATCHED.json" orgs_present); next: unstop-plan" ;;
 unstop-plan)
   need marker_execute; verify_marker execute "$(get marker_execute)"
@@ -479,7 +486,7 @@ print(" ".join(str(r["databaseId"]) for r in runs if r.get("displayTitle")==titl
   await "$val" "$tag"
   case "$key" in
     marker_dry) verify_marker dry "$val" ;;
-    marker_execute) verify_marker execute "$val"; [ -s "$STATE/attest-observed-ms" ] || die "no attested observation recorded for this chain"; verify_attest_window "$val" ;;
+    marker_execute) verify_marker execute "$val" ;;
     quiet.[0-9]*) verify_quiet "$val" ;;
     stop_deploy) ms=$(readback_created_ms "$STATE/stop-deploy-$val.log"); [[ "$ms" =~ ^[0-9]+$ ]] || die "no live readback in $val"; printf '%s' "$ms" > "$STATE/stop-readback-created-ms" ;;
   esac

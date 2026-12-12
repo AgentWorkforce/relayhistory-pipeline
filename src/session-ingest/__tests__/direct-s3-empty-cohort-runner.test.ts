@@ -15,7 +15,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
-const SCRIPT = join(ROOT, "scripts/ops/direct-s3-empty-cohort.sh");
+const SCRIPT_SRC = join(ROOT, "scripts/ops/direct-s3-empty-cohort.sh");
+let SCRIPT = "";   // a copy outside the git checkout, next to the offline seam file (the entry point has none)
 const FAKE_GH = readFileSync(join(ROOT, "src/session-ingest/__tests__/fixtures/direct-s3-fake-gh.sh"), "utf8");
 const SHA = "a".repeat(40);
 const ORGS = [
@@ -36,7 +37,7 @@ let dir = "", fake = "", state = "", cohort = "";
 let host = "";
 function shAt(stateRoot: string, ...a: string[]) {
   const r = Bun.spawnSync(["bash", SCRIPT, ...a], {
-    env: { DIRECT_S3_EXECUTOR_DIR: join(dir, "executor"), PATH: `${join(dir, "bin")}:/usr/bin:/bin:/opt/homebrew/bin`, FAKE: fake, HOME: dir,
+    env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin:/opt/homebrew/bin`, FAKE: fake, HOME: dir,
       DIRECT_S3_STATE: stateRoot, DIRECT_S3_POLL_SECONDS: "0", DIRECT_S3_EXECUTOR_HOST: host },
   });
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
@@ -70,6 +71,9 @@ beforeEach(() => {
   fake = join(dir, "fake"); state = join(dir, "state"); host = HOST;
   for (const d of ["bin", "fake/vars", "fake/secrets", "fake/runs"]) mkdirSync(join(dir, d), { recursive: true });
   writeFileSync(join(dir, "bin/gh"), FAKE_GH); chmodSync(join(dir, "bin/gh"), 0o755);
+  mkdirSync(join(dir, "runner")); SCRIPT = join(dir, "runner", "direct-s3-empty-cohort.sh");
+  writeFileSync(SCRIPT, readFileSync(SCRIPT_SRC)); chmodSync(SCRIPT, 0o755);
+  writeFileSync(join(dir, "runner", ".direct-s3-offline-test-executor-dir"), join(dir, "executor"));
   put("login", "AgentRelayBot"); put("main", SHA); put("next", "1000");
   put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR", "on");
   put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR.at", "2026-11-14T15:37:55Z");
@@ -77,7 +81,8 @@ beforeEach(() => {
   put(`vars/${STOP}`, OTHER);
   put("receipt_admission-quiet-dry", quietEnvelope());
   put("receipt_marker-dry", envelope("marker-dry", markerSummary("dry_run")));
-  put("receipt_marker-execute", envelope("marker-execute", markerSummary("execute")));
+  put("receipt_marker-execute", envelope("marker-execute", markerSummary("execute"),
+    { stop_deploy_run: "__STOP__", quiet_run: "__QUIET__", stop_in_force: true }));
   cohort = join(dir, "cohort.txt");
   writeFileSync(cohort, ORGS.join("\n") + "\n\n"); chmodSync(cohort, 0o600);
 });
@@ -280,17 +285,60 @@ test("marker-execute: any later ingest deploy run, a changed mirror or a stale q
   put("stale_quiet", ""); ok(run("quiet", deploy)); rmSync(join(fake, "stale_quiet"));   // an old OBSERVATION, fresh run
   expect(run("marker-execute", dry).err).toContain("run 'quiet");
   ok(run("quiet", deploy));                                              // a fresh live check
-  put("env_gate", "");
-  expect(run("marker-execute", dry).err).toContain("wait-timer gate");
-  rmSync(join(fake, "env_gate"));
+  put("env_gate", "");                                                  // environment protections are left alone
   ok(run("marker-execute", dry));
 });
 
-test("marker-execute: a job that starts outside the attested window stops the rollout", () => {
-  const { dry } = throughMarkerDry();
-  put("late_start", "");
-  expect(run("marker-execute", dry).err).toContain("ATTESTATION WINDOW BROKEN");
-  expect(chain()).not.toContain("marker_execute=");
+test("marker-execute: the receipt must bind the dispatched stop and quiet runs, stop in force, no reconcile flag", () => {
+  const base = { stop_deploy_run: "__STOP__", quiet_run: "__QUIET__", stop_in_force: true };
+  for (const [o, want] of [[{ stop_deploy_run: "1" }, "records stop deploy"], [{ quiet_run: "1" }, "records quiet run"],
+    [{ stop_in_force: false, stop_refused: "backlog_ops_stop_mirror" }, "did not find the stop in force"],
+    [{ reconcile_required: true }, "reconcile_required"]] as Array<[Record<string, unknown>, string]>) {
+    rmSync(dir, { recursive: true, force: true }); mkdirSync(dir);                  // a fresh world per case
+    for (const d of ["bin", "fake/vars", "fake/secrets", "fake/runs", "runner"]) mkdirSync(join(dir, d), { recursive: true });
+    writeFileSync(join(dir, "bin/gh"), FAKE_GH); chmodSync(join(dir, "bin/gh"), 0o755);
+    writeFileSync(SCRIPT, readFileSync(SCRIPT_SRC)); chmodSync(SCRIPT, 0o755);
+    writeFileSync(join(dir, "runner", ".direct-s3-offline-test-executor-dir"), join(dir, "executor"));
+    put("login", "AgentRelayBot"); put("main", SHA); put("next", "1000");
+    put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR", "on"); put("vars/PRIVATE_INGEST_S3_FENCE_MIRROR.at", "2026-11-14T15:37:55Z");
+    put("vars/PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER", "true"); put(`vars/${STOP}`, OTHER);
+    put("receipt_admission-quiet-dry", quietEnvelope());
+    put("receipt_marker-dry", envelope("marker-dry", markerSummary("dry_run")));
+    put("receipt_marker-execute", envelope("marker-execute", markerSummary("execute"), { ...base, ...o }));
+    writeFileSync(cohort, ORGS.join("\n")); chmodSync(cohort, 0o600);
+    const { dry } = throughMarkerDry();
+    const r = run("marker-execute", dry);
+    expect(r.err).toContain("RECONCILE");
+    expect(r.err).toContain(want);
+    expect(chain()).not.toContain("marker_execute=");
+    expect(existsSync(join(state, SCOPE, SHA, `marker-execute-${lastRun()}.json`))).toBe(true);   // evidence kept
+  }
+});
+
+test("idle: an old pending run in either workflow, or an unreadable count, blocks every dispatch into the shared group", () => {
+  ok(run("scope"));
+  put("busy_deploy-private-ingest-worker.yml_pending", "1");            // an old pending recovery deploy
+  expect(run("stop-plan").err).toContain("deploy-private-ingest-worker.yml has 1 run(s) pending");
+  rmSync(join(fake, "busy_deploy-private-ingest-worker.yml_pending"));
+  put("busy_backlog-ops.yml_waiting", "1");                             // the other workflow of the group
+  expect(run("stop-plan").err).toContain("backlog-ops.yml has 1 run(s) waiting");
+  rmSync(join(fake, "busy_backlog-ops.yml_waiting"));
+  put("fail_idle_read", "");
+  expect(run("stop-plan").err).toContain("cannot list");
+  rmSync(join(fake, "fail_idle_read"));
+  expect(dispatches()).toBe(0);
+  expect(read(`vars/${STOP}`)).toBe(OTHER);
+  ok(run("stop-plan"));
+});
+
+test("the executor directory is not settable from the environment; the seam is refused inside a git checkout", () => {
+  rmSync(join(dir, "runner", ".direct-s3-offline-test-executor-dir"));
+  // Without the seam the fixed /var/tmp path is used: the test only checks the script does not read an env override.
+  const src = readFileSync(SCRIPT_SRC, "utf8");
+  expect(src).not.toMatch(/DIRECT_S3_EXECUTOR_DIR/u);
+  writeFileSync(join(dir, "runner", ".direct-s3-offline-test-executor-dir"), join(dir, "executor"));
+  Bun.spawnSync(["git", "init", "-q", join(dir, "runner")]);
+  expect(run("preflight").err).toContain("inside a git checkout");
 });
 
 test("unstop: needs a verified marker receipt, STOPPED_BY_MARKER=true and a readable stop list", () => {
