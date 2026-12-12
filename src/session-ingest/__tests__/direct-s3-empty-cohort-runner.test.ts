@@ -256,11 +256,12 @@ test("receipts: the canonical envelope passes; refused, foreign-scope, wrong-run
   ok(run("preflight")); ok(run("scope")); ok(run("stop-plan")); ok(run("stop-deploy", lastRun())); ok(run("quiet", lastRun()));
   const tryDry = (receipt: string) => { put("receipt_marker-dry", receipt); const r = run("marker-dry");
     // A refused receipt leaves the attempt open with a known run: reset the chain's attempt for the next case.
-    writeFileSync(join(state, SCOPE, SHA, "chain"), chain().split("\n").filter((l) => !l.startsWith("marker_dry")).join("\n"));
+    writeFileSync(join(state, SCOPE, SHA, "chain"), chain().split("\n").filter((l) => l && !l.startsWith("marker_dry")).join("\n") + "\n");
     return r; };
   expect(tryDry(envelope("marker-dry", markerSummary("dry_run", { orgs_refused: 1, orgs_ready: 2 }))).err).toContain("refused 1 orgs");
-  expect(tryDry(envelope("marker-dry", markerSummary("dry_run"), { scope: "orgs_" + "0".repeat(32) })).err).toContain("receipt scope");
-  expect(tryDry(envelope("marker-dry", markerSummary("dry_run"), { run: "1" })).err).toContain("expected");
+  // A receipt of another scope or run is not this dispatch's evidence at all: it is never accepted.
+  expect(tryDry(envelope("marker-dry", markerSummary("dry_run"), { scope: "orgs_" + "0".repeat(32) })).err).toContain("missing receipt");
+  expect(tryDry(envelope("marker-dry", markerSummary("dry_run"), { run: "1" })).err).toContain("missing receipt");
   expect(tryDry(envelope("marker-dry", markerSummary("dry_run", { sql: "not_empty" }))).err).toContain("not an empty-ledger");
   expect(tryDry(envelope("marker-dry", markerSummary("dry_run"), { exitCode: 1 })).err).toContain("exit code");
   expect(tryDry(envelope("marker-dry", markerSummary("dry_run"))).code).toBe(0);
@@ -347,6 +348,48 @@ test("idle is re-checked right before each dispatch: a run queued during the sto
   const r = run("stop-plan");
   expect(r.err).toContain("deploy-private-ingest-worker.yml has 1 run(s) pending");
   expect(dispatches()).toBe(0);
+  // Nothing was sent, so once the queue clears the attempt is cleared without a 4xx and the phase reruns (the
+  // stop-list write is idempotent).
+  rmSync(join(fake, "queue_during_write")); rmSync(join(fake, "busy_deploy-private-ingest-worker.yml_pending"));
+  expect(run("stop-plan").err).toContain("may have acted");
+  ok(run("record", "stop_plan", "none"));
+  ok(run("stop-plan"));
+  expect(dispatches()).toBe(1);
+});
+
+test("failed marker-execute evidence: kept across an unavailable refetch; a malformed or foreign log line never beats a valid artifact", () => {
+  const reconcile = () => envelope("marker-execute", markerSummary("execute"), { stop_deploy_run: "__STOP__", quiet_run: "__QUIET__",
+    stop_in_force: false, stop_refused: "backlog_ops_stop_mirror", reconcile_required: true, exitCode: 1 });
+  // (a) a valid receipt is saved; a later record retry during an outage (no log, no artifact) keeps it.
+  const { dry } = throughMarkerDry();
+  put("conclusion_marker-execute", "failure"); put("receipt_marker-execute", reconcile());
+  expect(run("marker-execute", dry).err).toContain("reconcile_required");
+  const id = lastRun();
+  put("no_logs", ""); put("no_artifact", "");
+  const rec = run("record", "marker_execute", id);
+  expect(rec.err).toContain("reconcile_required");                      // the held evidence was not erased
+  expect(existsSync(join(state, SCOPE, SHA, `marker-execute-${id}.json`))).toBe(true);
+  expect(existsSync(join(state, SCOPE, SHA, `marker-execute-${id}.log`))).toBe(true);   // nor the old log
+  expect(chain()).not.toContain("marker_execute=");
+});
+
+test("failed marker-execute evidence: the log's malformed and foreign receipt lines are skipped for the run's own artifact", () => {
+  const { dry } = throughMarkerDry();
+  put("conclusion_marker-execute", "failure"); put("foreign_log_receipt", "");
+  put("receipt_marker-execute", envelope("marker-execute", markerSummary("execute"), { stop_deploy_run: "__STOP__", quiet_run: "__QUIET__",
+    stop_in_force: false, stop_refused: "backlog_ops_stop_superseded", reconcile_required: true, exitCode: 1 }));
+  const r = run("marker-execute", dry);
+  expect(r.err).toContain("reconcile_required");                        // classified from the artifact
+  expect(r.err).toContain("backlog_ops_stop_superseded");
+  const rec = run("record", "marker_execute", lastRun());
+  expect(rec.err).toContain("reconcile_required");
+  // A receipt naming other stop/quiet runs is unusable evidence: an explicit hold, never counts from it.
+  rmSync(join(state, SCOPE, SHA, `marker-execute-${lastRun()}.json`));
+  rmSync(join(fake, "foreign_log_receipt"));
+  put(`runs/${lastRun()}.receipt`, envelope("marker-execute", markerSummary("execute"), { stop_deploy_run: "1", quiet_run: "2",
+    stop_in_force: false, reconcile_required: true, exitCode: 1 }).replace(/__RUN__/g, lastRun()).replace(/__SHA__/g, SHA));
+  writeFileSync(join(fake, "runs", `${lastRun()}.log`), "");
+  expect(run("record", "marker_execute", lastRun()).err).toContain("does not name the dispatched stop/quiet runs");
 });
 
 test("a failed marker-execute is classified from its evidence before the failure: reconcile, artifact fallback, missing evidence", () => {
@@ -357,7 +400,7 @@ test("a failed marker-execute is classified from its evidence before the failure
     ["logs unavailable, artifact read", () => { put("conclusion_marker-execute", "failure"); put("no_logs", ""); put("receipt_marker-execute",
       envelope("marker-execute", markerSummary("execute"), { stop_deploy_run: "__STOP__", quiet_run: "__QUIET__", stop_in_force: false,
         stop_refused: "backlog_ops_stop_superseded", reconcile_required: true, exitCode: 1 })); }, "reconcile_required"],
-    ["no evidence at all", () => { put("conclusion_marker-execute", "failure"); put("no_logs", ""); put("no_artifact", ""); }, "receipt is unavailable"],
+    ["no evidence at all", () => { put("conclusion_marker-execute", "failure"); put("no_logs", ""); put("no_artifact", ""); }, "no receipt for this exact dispatch"],
   ];
   for (const [, arrange, want] of cases) {
     rmSync(dir, { recursive: true, force: true }); mkdirSync(dir);

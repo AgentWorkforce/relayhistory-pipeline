@@ -177,10 +177,14 @@ run_title() { case "$1" in "$BACKLOG") echo "backlog ops $2 $SHA" ;; "$INGEST") 
 DISPATCHED=""
 dispatch() {
   local wf=$1 mode=$2; shift 2
+  # Until the request is actually sent, this attempt provably dispatched nothing: a pre-dispatch refusal (main moved,
+  # a queued run) leaves '<key>_not_sent', which 'record <key> none' accepts without a 4xx.
+  [ -n "$CUR_KEY" ] && echo "${CUR_KEY}_not_sent=1" >> "$CHAIN"
   need_main
   need_idle_all   # again, immediately before this dispatch: a run queued since the phase's first check (e.g. during the
                   # stop-list write) must not be replaced by it
   local out id seen
+  [ -n "$CUR_KEY" ] && drop "${CUR_KEY}_not_sent"   # from here on a request may reach GitHub
   if ! out=$(gh workflow run "$wf" -R "$R" --ref main -f mode="$mode" -f sha="$SHA" "$@" 2>&1); then
     # A 4xx is GitHub refusing the dispatch before creating a run; anything else (5xx, timeout) may have created one.
     case "$out" in *"HTTP 4"[0-9][0-9]*) [ -n "$CUR_KEY" ] && echo "${CUR_KEY}_dispatch_rejected=1" >> "$CHAIN" ;; esac
@@ -197,34 +201,52 @@ dispatch() {
 
 # Wait for a run, keep its log and receipt, require success.
 await() {
-  local id=$1 tag=$2 c
+  local id=$1 tag=$2 c j
   while [ "$(gh run view "$id" -R "$R" --json status --jq .status)" != completed ]; do sleep "$POLL"; done
   c=$(gh run view "$id" -R "$R" --json conclusion --jq .conclusion)
-  fetch_receipt "$id" "$tag"
+  fetch_evidence "$id" "$tag"
   log "$tag run $id $c"
   if [ "$tag" = marker-execute ] && [ "$c" != success ]; then
     # A failed marker-execute may still have written markers (a post-write refusal fails the run on purpose). Classify
-    # its evidence before reporting the failure; never record it as a success.
-    local j=$STATE/$tag-$id.json
-    [ -s "$j" ] || die "RECONCILE: marker-execute $id concluded $c and its receipt is unavailable (log and artifact): markers may exist. Hold; reconcile by hand (marker-dry shows which orgs hold one)."
+    # its VALIDATED evidence before reporting the failure; never record it as a success.
+    j=$STATE/$tag-$id.json
+    [ -s "$j" ] || die "RECONCILE: marker-execute $id concluded $c and no receipt for this exact dispatch is available (log and artifact): markers may exist. Hold; reconcile by hand (marker-dry shows which orgs hold one)."
+    [ "$(rf "$j" stop_deploy_run)" = "$(get stop_deploy)" ] && [ "$(rf "$j" quiet_run)" = "$(get marker_execute_quiet)" ] ||
+      die "RECONCILE: marker-execute $id concluded $c and its receipt does not name the dispatched stop/quiet runs: evidence unusable, markers may exist. Hold."
     [ "$(rf "$j" reconcile_required)" != True ] || die "RECONCILE: marker-execute $id concluded $c with reconcile_required (stop_refused=$(rf "$j" stop_refused); written=$(rf "$j" summary.orgs_written)). Markers may exist; reconcile by hand."
     die "RECONCILE: marker-execute $id concluded $c (written=$(rf "$j" summary.orgs_written), refused=$(rf "$j" summary.orgs_refused)); check before any retry (receipt: $j)"
   fi
   [ "$c" = success ] || die "$tag run $id concluded $c (log: $STATE/$tag-$id.log)"
 }
 
-# The run's receipt: from its log, else from its backlog-ops-receipt artifact. Never an empty file on failure: a
-# missing receipt is left absent so callers treat it as missing evidence.
-fetch_receipt() { # $1 run id, $2 tag
-  local id=$1 tag=$2 j=$STATE/$2-$1.json d
-  rm -f "$j"
-  if gh run view "$id" -R "$R" --log > "$STATE/$tag-$id.log" 2>/dev/null; then
-    { grep -m1 'backlog_ops_receipt' "$STATE/$tag-$id.log" || true; } | sed 's/.*backlog_ops_receipt //' > "$j.tmp"
-    if [ -s "$j.tmp" ]; then mv "$j.tmp" "$j"; return 0; fi
-    rm -f "$j.tmp"
+# The workflow mode a receipt-bearing tag stands for (backlog-ops runs only); empty for ingest plan/deploy runs.
+receipt_mode() { case "$1" in quiet) echo admission-quiet-dry ;; marker-dry|marker-execute) echo "$1" ;; *) echo "" ;; esac; }
+
+# A receipt envelope that belongs to exactly this dispatch: contract, workflow mode, sha, run id and scope. (The exit
+# code is judged by the caller: a failed run's receipt is still evidence.)
+envelope_is() { # $1 file, $2 mode, $3 run id
+  [ -s "$1" ] && [ "$(rf "$1" contract)" = backlog-ops-receipt/v1 ] && [ "$(rf "$1" mode)" = "$2" ] &&
+    [ "$(rf "$1" sha)" = "$SHA" ] && [ "$(rf "$1" run)" = "$3" ] && [ "$(rf "$1" scope)" = "$SCOPE" ]
+}
+
+# Fetch a run's evidence WITHOUT destroying what is already held. New material is staged beside the old and replaces
+# it only when it is better: the log only when a fresh fetch succeeded; the receipt only from a candidate (the log's
+# receipt line, else the run's backlog-ops-receipt artifact) whose envelope belongs to this exact dispatch. A receipt
+# already held and valid is kept as is; a malformed or foreign log match never suppresses the artifact.
+fetch_evidence() { # $1 run id, $2 tag
+  local id=$1 tag=$2 mode j l d
+  j=$STATE/$tag-$id.json; l=$STATE/$tag-$id.log; mode=$(receipt_mode "$tag")
+  if gh run view "$id" -R "$R" --log > "$l.new" 2>/dev/null && [ -s "$l.new" ]; then mv "$l.new" "$l"; else rm -f "$l.new"; fi
+  [ -n "$mode" ] || return 0
+  envelope_is "$j" "$mode" "$id" && return 0
+  if [ -s "$l" ]; then
+    { grep 'backlog_ops_receipt' "$l" || true; } | sed 's/.*backlog_ops_receipt //' | while IFS= read -r line; do
+      printf '%s' "$line" > "$j.cand"; if envelope_is "$j.cand" "$mode" "$id"; then mv "$j.cand" "$j"; break; fi; done || true
+    rm -f "$j.cand"
+    envelope_is "$j" "$mode" "$id" && return 0
   fi
   d=$(mktemp -d "$STATE/artifact.XXXXXX")
-  if gh run download "$id" -R "$R" -n backlog-ops-receipt -D "$d" >/dev/null 2>&1 && [ -s "$d/backlog-ops-receipt.json" ]; then
+  if gh run download "$id" -R "$R" -n backlog-ops-receipt -D "$d" >/dev/null 2>&1 && envelope_is "$d/backlog-ops-receipt.json" "$mode" "$id"; then
     mv "$d/backlog-ops-receipt.json" "$j"
   fi
   rm -rf "$d"
@@ -481,6 +503,12 @@ record)
     # adopted by inference (stop and unstop plans share a title). To get out of a held attempt, abort the cohort
     # ('cleanup'; its orgs stay stopped, which is safe) and start a new chain at a new main sha.
     [ "$val" = none ] || die "no run id is known for this attempt: a run cannot be adopted by inference. Abort with 'cleanup' and restart at a new sha"
+    if [ -n "$(get "${key}_not_sent")" ]; then
+      # The attempt stopped before any request left this host (e.g. a queued run blocked the dispatch after the
+      # stop-list write, which is idempotent on rerun): nothing to reconcile on GitHub's side.
+      drop "${key}_intent"; drop "${key}_not_sent"
+      log "intent for $key cleared: the attempt stopped before dispatching; rerun the phase"; exit 0
+    fi
     [ -n "$(get "${key}_dispatch_rejected")" ] || die "the dispatch did not fail with a definitive 4xx: a run may exist. Abort with 'cleanup' and restart at a new sha"
     waited=$(python3 -I -c 'import sys,datetime
 t=datetime.datetime.strptime(sys.argv[1],"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
