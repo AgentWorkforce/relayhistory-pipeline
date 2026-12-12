@@ -177,6 +177,8 @@ export const exportTransientBackoffMs = transientBackoffMs;
 export const EXPORT_REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
 /** The largest ExportOptions.pageSize with slotRead "set" (about 130 records a stage on production: ~4 MB of keys). */
 export const EXPORT_SLOT_SET_MAX_PAGE = 500;
+/** The largest verdict page (records' stages per page) for any slot read; the CLI parses against it. */
+export const EXPORT_MAX_PAGE = 5_000;
 /**
  * The SQLSTATEs that mean the server refused `SET LOCAL effective_io_concurrency` itself, which the set read tolerates
  * once: insufficient_privilege, invalid_parameter_value, numeric_value_out_of_range, feature_not_supported,
@@ -733,7 +735,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   const pageSize = opts.pageSize ?? 500;
   const concurrency = opts.concurrency ?? 8;
   const statementTimeoutMs = opts.statementTimeoutMs ?? 30_000;
-  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 5_000) throw new Error("export_page_size_invalid");
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > EXPORT_MAX_PAGE) throw new Error("export_page_size_invalid");
   if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > MAX_EXPORT_CONCURRENCY) throw new Error("export_concurrency_invalid");
   if (!Number.isInteger(statementTimeoutMs) || statementTimeoutMs < 1_000 || statementTimeoutMs > 600_000) throw new Error("export_statement_timeout_invalid");
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(opts.keyRoot)) throw new Error("export_key_root_invalid");
@@ -846,18 +848,24 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
         // In a savepoint: a server that does not allow the setting (a managed role, or a platform without read-ahead)
         // must not cost the transaction. Tried once per run; refused, the server's own value stays.
         await query("sql_set", "SAVEPOINT export_io");
+        // Only the SET is guarded, and only the server refusing the SETTING is tolerated: insufficient privilege, an
+        // invalid or out-of-range value, a parameter it cannot change or does not support. Anything else (a
+        // cancellation or statement timeout, a lost connection) propagates and fails the transaction as before. The
+        // RELEASE and the ROLLBACK TO are outside the guard: any error of theirs propagates too.
+        let refused = false;
         try {
           await query("sql_set", `SET LOCAL effective_io_concurrency = ${ioConcurrency}`);
-          await query("sql_set", "RELEASE SAVEPOINT export_io");
         } catch (e) {
-          // Only the server refusing the SETTING is tolerated: insufficient privilege, an invalid or out-of-range value,
-          // a parameter it cannot change or does not support. Anything else (a cancellation or statement timeout, a
-          // lost connection, a failed RELEASE) propagates and fails the transaction as before.
           const code = (e as { code?: unknown } | null)?.code;
           if (typeof code !== "string" || !EXPORT_IO_CONCURRENCY_REFUSAL_CODES.has(code)) throw e;
+          refused = true;
+        }
+        if (refused) {
           ioConcurrencyRefused = true;
           await query("sql_set", "ROLLBACK TO SAVEPOINT export_io");
           try { progress(EXPORT_IO_CONCURRENCY_REFUSED); } catch { /* diagnostics only: never fails the run */ }
+        } else {
+          await query("sql_set", "RELEASE SAVEPOINT export_io");
         }
       }
       return await work();

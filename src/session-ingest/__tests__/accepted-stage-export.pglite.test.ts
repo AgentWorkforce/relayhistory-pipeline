@@ -1997,7 +1997,8 @@ describe("set-based slot read (slotRead: \"set\"): the same verdict, the slots i
   test("the CLI page size is mode-specific and reaches the exporter valid: set omitted/500 pass, 501 refused at parsing; probe keeps 1000", async () => {
     const base = ["--dry-run", "--bucket", "my-bucket"];
     expect(parseExportArgs(base).pageSize).toBe(1_000);                                       // probe default unchanged
-    expect(parseExportArgs([...base, "--page-size", "10000"]).pageSize).toBe(10_000);         // probe range unchanged
+    expect(parseExportArgs([...base, "--page-size", "5000"]).pageSize).toBe(5_000);           // probe: the exporter's real cap
+    expect(() => parseExportArgs([...base, "--page-size", "5001"])).toThrow("--page-size must be an integer in [1, 5000]");
     expect(parseExportArgs([...base, "--slot-read", "set"]).pageSize).toBe(500);              // flag only: a valid default
     expect(parseExportArgs([...base, "--slot-read", "set", "--page-size", "500"]).pageSize).toBe(500);
     expect(() => parseExportArgs([...base, "--slot-read", "set", "--page-size", "501"])).toThrow("--page-size must be an integer in [1, 500]");
@@ -2011,6 +2012,10 @@ describe("set-based slot read (slotRead: \"set\"): the same verdict, the slots i
       await expect(run(store, { slotRead: a.slotRead, pageSize: a.pageSize })).resolves.toBeDefined();
     }
     await expect(run(store, { slotRead: "set", pageSize: 501 })).rejects.toThrow("export_slot_read_page_size");
+    // Probe through the same boundary: 5000 parses and runs; 5001 is refused by both.
+    const probe = parseExportArgs([...base, "--page-size", "5000"]);
+    await expect(run(store, { slotRead: probe.slotRead, pageSize: probe.pageSize })).resolves.toBeDefined();
+    await expect(run(store, { pageSize: 5_001 })).rejects.toThrow("export_page_size_invalid");
   });
 
   test("ioConcurrency: only a refusal of the setting itself is tolerated; a cancellation or a failed RELEASE propagates", async () => {
@@ -2022,7 +2027,9 @@ describe("set-based slot read (slotRead: \"set\"): the same verdict, the slots i
       return { rows: (await db.query(text, params as unknown[])).rows as Record<string, unknown>[] };
     } });
     for (const [code, on] of [["57014", /^SET LOCAL effective_io_concurrency/u], ["08006", /^SET LOCAL effective_io_concurrency/u],
-      ["25P02", /^RELEASE SAVEPOINT export_io/u]] as Array<[string, RegExp]>) {
+      ["25P02", /^RELEASE SAVEPOINT export_io/u],
+      // A refusal code is tolerated on the SET only: the same 42501 on the RELEASE propagates.
+      ["42501", /^RELEASE SAVEPOINT export_io/u]] as Array<[string, RegExp]>) {
       await expect(exportAcceptedStages({ sql: failing(code, on), store, keyRoot: ROOT, dryRun: true, slotRead: "set", ioConcurrency: 8,
         nowMs: () => 1_893_542_400_000, progressEvery: 0 })).rejects.toMatchObject({ code });
     }
