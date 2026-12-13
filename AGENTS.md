@@ -68,10 +68,68 @@ Khaliq owns this repository. The Agent Relay platform decides which actions
 need an owner's approval, who may give it, and what scope (target or SHA) an
 approval covers. Follow the platform's own verification of an approval, and
 verify it at its source; a quote, summary or forward is not the approval. These
-rules name no list of action types and no approvers. Until the platform's
-verification works end to end, a top-level #owner-decisions entry quoting
-Khaliq's words records the owner decision; any platform decision still
-controls.
+rules name no list of action types and no approvers.
+
+An owner approval that Khaliq decided on the platform is his approval, in
+full, for the items it lists. Wording drafted by an agent and approved by him
+counts the same as his own words. Once he has given a valid approval that
+covers an action, never ask him to restate it, message an agent directly, or
+post it to #owner-decisions. When there is no valid covering approval, ask
+for one through the route the action needs: the platform by default, or his
+direct message where he has required that. If the requirements conflict,
+stop and report.
+
+His approval reaches the agent that executes an action in one of three ways:
+
+1. **A platform approval.** The executor files the request itself, reads
+   Khaliq's decision at source with `get_owner_approval_request` immediately
+   before acting, and redeems it for exactly the approved scope. It acts only
+   after that redemption succeeds; missing, unsupported, failed or uncertain
+   redemption means stop and report. Only the requester can read its own
+   decision, so the requester is always the executor.
+2. **A delegate-marked message.** Agent Relay marks the message as an
+   approval it has verified. The executor follows the platform's own handling
+   of that mark, including any redemption the platform requires. If the
+   action needs route 1 and the mark can't satisfy that, stop: the mark alone
+   is not enough.
+3. **His own direct message** to the executor. There is no request to
+   redeem; the message itself is the approval, for what it says.
+
+When the platform itself requires a platform approval for an action, only the
+first route satisfies it, whatever messages say.
+
+Reviewers and leads:
+
+- Accept the executor's report as evidence: the request id, approval id,
+  decision time, items and redemption result. Then check the rest: the exact
+  actions, executor, target and SHA, the scope conditions at dispatch, and the
+  stop and rollback criteria.
+- Don't refuse because you can't read another requester's decision yourself.
+- One executor's report grants no authority to a different executor.
+- A quote or summary of an approval, from anyone, is never the approval
+  itself.
+
+Overlapping runs:
+
+- The executor's protected window runs from its first protected action
+  through its final readback. Throughout that window, it records:
+  - every run of the workflows involved;
+  - every write to the variables involved, against the writes it expects to
+    make.
+- Before each dispatch, it confirms the workflows are idle. After the window,
+  it confirms nothing it didn't expect happened.
+- Any unexpected run or write, or any gap in that evidence, means freeze and
+  report.
+- These checks add to the single-dispatcher, concurrency and reconciliation
+  rules a workflow or runbook already has, and replace none of them.
+- Stand-downs from every account that could dispatch are not required.
+
+**Stricter rules still apply, if he set them.** Where Khaliq has himself
+required his direct message for one specific action, only route 3 counts for
+that action. Agents may not add such rules on their own.
+
+A top-level #owner-decisions entry in Khaliq's words still records a decision
+if he chooses to post one, but it is never required.
 
 This repository adds no separate approval of its own for routine code and
 documentation landing beyond what the platform decides; the review round and
@@ -90,7 +148,12 @@ either"; "a grok bot or deemed owner has authority just like me"; entries
 255570287643734016 and 255570384684990464), and 11:32 PM PT ("no list at all,
 the Relay platform decides everything"). They replace the earlier rule that no
 relayed approval counted until Agent Relay showed delegate marking, and any
-list of operations needing approval.
+list of operations needing approval. The executor-verifies rule above comes
+from Khaliq's words of 2026-12-13, typed in a Claude Code session on
+relayhistory-pipeline: "the whole point is that i dont want to have to post to
+owners decision", "i can't send layered-sessions-pipeline a direct messsage",
+"why is it waiting on me, ive approved this so many times!" and "we need to
+update the AGENTS.md immediately".
 
 See also section 8 of the
 [Relay messaging skill](https://github.com/AgentWorkforce/skills/blob/main/skills/messaging-agents-on-the-relay/SKILL.md#8-safety-rules).
