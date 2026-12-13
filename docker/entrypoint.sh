@@ -23,6 +23,7 @@ case "${SERVICE:-}" in
   session-publication) exec bun run /app/src/session-ingest/publication-service.ts --continuous ;;
   azure-sas-receiver) ulimit -c 0; exec bun run /app/src/azure-sas-receiver/main.ts "${1:-serve}" ;;
   session-analysis) exec bun run /app/src/session-analysis/runner.ts ;;
+  overlap-alerts) exec bun run /app/src/session-intel/pr-overlap/service.ts ;;
   session-erase-bytes) exec bun run /app/src/session-erase/selfhost-eraser-main.ts ;;
   user-erase) exec bun run /app/src/session-erase/user-erase-main.ts ;;
   s3-ledger-rearm-sweeper) exec bun run /app/src/session-ingest/rearm-sweeper-main.ts --loop ;;

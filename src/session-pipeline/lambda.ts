@@ -102,6 +102,7 @@ import type { PipelineRuntimeRegistry } from "@rhc/adapters/defaults.ts";
 import { dispatchRegisteredLambda, type PipelineLambdaEvent } from "./lambda-runtime.ts";
 import { writerTransactionSql } from "./transaction-sql.ts";
 import { briefConfig, modelKey } from "../session-brief/config.ts";
+import { overlapAlertsFromEnv, OverlapAlertsConfigError, type OverlapAlerts } from "../session-intel/pr-overlap/config.ts";
 import { createAnalysisTransport } from "../session-brief/engine/transport.ts";
 import {checkedAnalysisCursor,reconcileAnalysisPage} from "./analysis-reconcile.ts";
 import {analysisRefreshTick,enqueueAnalysisScope,type AnalysisRefreshDeps} from "./analysis-refresh.ts";
@@ -130,6 +131,13 @@ interface PipelineSecret {
   analysis_source_readonly_url?: unknown;
   clickhouse?: { url: string; user: string; password: string; database: string };
   openai_api_key?: string;
+  /**
+   * Overlap alerts' credentials, `{ "relaycast_token": "…", "nango_secret_key": "…" }` (or `"github_app_key"` for a
+   * directly held GitHub App key). Carried raw and
+   * read only when OVERLAP_ALERTS_WORKSPACES is set (session-intel/pr-overlap/config.ts); a bad value turns overlap
+   * alerts off with a logged reason, never the shared runtime. Provisioning them needs Khaliq's explicit OK.
+   */
+  overlap_alerts?: unknown;
   search?: unknown;
   /**
    * The buffered search feeder's own login (buffered_search_feed_runtime) and its CA. Carried raw and
@@ -592,6 +600,8 @@ export interface Runtime {
   brief: ReturnType<typeof briefTick>;
   /** Session analysis jobs (lane F1); claims nothing unless enabled AND a model key is set. */
   sessionAnalysis: ReturnType<typeof analysisTick>;
+  /** Overlap alerts' GitHub poll ({"overlapAlerts": true}); null when not configured or refused at startup. */
+  overlapAlerts?: OverlapAlerts | null;
   store: ReturnType<typeof createS3Store>;
   /** Raw, unvalidated secret field; see analysisDeps(). */
   analysisSourceUrl?: unknown;
@@ -621,13 +631,25 @@ async function init(composition?: SearchComposition): Promise<Runtime> {
   return runtimeFromSecret(env, SecretString, publicationSchema.expected.generation, composition);
 }
 
+/** process.env plus the overlap alert credentials from the secret, as config.ts reads them; unchanged without them. */
+export function overlapAlertsEnv(raw: unknown, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return base;
+  const v = raw as Record<string, unknown>;
+  return {
+    ...base,
+    ...(typeof v.relaycast_token === "string" ? { OVERLAP_ALERTS_RELAYCAST_TOKEN: v.relaycast_token } : {}),
+    ...(typeof v.github_app_key === "string" ? { OVERLAP_ALERTS_GITHUB_APP_KEY: v.github_app_key } : {}),
+    ...(typeof v.nango_secret_key === "string" ? { OVERLAP_ALERTS_NANGO_SECRET_KEY: v.nango_secret_key } : {}),
+  };
+}
+
 /**
  * The Lambda's analysisTick deps: the shared builder over this runtime's pool, bucket and
  * execution-role credentials. Exported so the EKS runner's parity test can compare the two
  * (`ports.eraserFactory` is that test's port only; runtimeFromSecret never passes it).
  */
 export function lambdaAnalysisDeps(env: Pick<LambdaEnv, "bucket" | "region" | "keyPrefix" | "readerMaxRuleset">, db: HoopDb, store: ObjectStore, key: string | null,
-  ports: Pick<AnalysisRuntimeInputs, "eraserFactory" | "markAdvisorDirty"> = {}): AnalysisTickDeps {
+  ports: Pick<AnalysisRuntimeInputs, "eraserFactory" | "markAdvisorDirty" | "env"> = {}): AnalysisTickDeps {
   return analysisTickDeps({
     db,
     transact: (work) => transaction(db, work),
@@ -640,6 +662,7 @@ export function lambdaAnalysisDeps(env: Pick<LambdaEnv, "bucket" | "region" | "k
     credentials: () => lambdaCredentials(),
     ...(ports.eraserFactory ? { eraserFactory: ports.eraserFactory } : {}),
     ...(ports.markAdvisorDirty ? { markAdvisorDirty: ports.markAdvisorDirty } : {}),
+    ...(ports.env ? { env: ports.env } : {}),
   });
 }
 
@@ -761,12 +784,18 @@ export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGene
   });
   // Session analysis (lane F1): the same secret-only model key; no key = no claim. The deps come from
   // the builder the EKS runner shares (src/session-analysis/runtime-deps.ts), so both run one path.
-  const sessionAnalysis = analysisTick(lambdaAnalysisDeps(env, db, store, key, markAdvisorDirty ? { markAdvisorDirty } : {}));
+  const overlapEnv = overlapAlertsEnv(secret.overlap_alerts);
+  const sessionAnalysis = analysisTick(lambdaAnalysisDeps(env, db, store, key, { env: overlapEnv, ...(markAdvisorDirty ? { markAdvisorDirty } : {}) }));
+  // Overlap alerts' own schedule: the GitHub poll, independent of analysis jobs. A refused setting logs its code and
+  // leaves the runtime serving everything else.
+  let overlapAlerts: OverlapAlerts | null = null;
+  try { overlapAlerts = overlapAlertsFromEnv(overlapEnv, { store, transport: key ? createAnalysisTransport({ apiKey: () => key }) : null }); }
+  catch (e) { log.error("overlap alerts off", { stage: "overlap-alerts", reason: e instanceof OverlapAlertsConfigError ? e.code : "overlap_alerts_setup_failed" }); }
   log.info("session pipeline ready", { stage: "init", ok: true, state: env.searchEnabled ? "search_on" : "search_off" });
   // Semantic copier fields are carried raw and validated only in semanticCopyDeps().
   const semanticSecret = env.semanticCopyEnabled ? { hoopdbUrl: secret.hoopdb_url, clickhouse: secret.clickhouse, sourceUrl: secret.analysis_source_readonly_url } : undefined;
   // Under Neon exit, carry the source only when the explicit frozen-Supabase selector passed startup.
-  return { env, deps, brief, sessionAnalysis, store, analysisSourceUrl: env.neonExit && env.legacyReadSource !== "frozen-supabase" ? undefined : secret.analysis_source_readonly_url, semanticSecret, ...(bufferedErasure ? { bufferedErasure } : {}) };
+  return { env, deps, brief, sessionAnalysis, overlapAlerts, store, analysisSourceUrl: env.neonExit && env.legacyReadSource !== "frozen-supabase" ? undefined : secret.analysis_source_readonly_url, semanticSecret, ...(bufferedErasure ? { bufferedErasure } : {}) };
 }
 
 /**
@@ -1301,6 +1330,18 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
       // schedule's async retry see it; a swallowed {ok:false} would be invisible.
       throw new Error("session analysis tick failed");
     }
+  }
+  if (event?.overlapAlerts === true) {
+    // Off: return before init (no secret read, no pool), as the brief tick does.
+    if (!process.env.OVERLAP_ALERTS_WORKSPACES?.trim()) return { ok: true };
+    const started = Date.now();
+    const rt = await ready();
+    if (!rt.overlapAlerts) return { ok: true };
+    const counts: Record<string, number> = {};
+    // Never throws: every outcome is a count (hook.ts), bounded by one tick deadline.
+    await rt.overlapAlerts.forTick(counts).poll();
+    log.info("overlap alerts tick", { stage: "overlap-alerts", ...counts, duration_ms: Date.now() - started });
+    return { ok: true };
   }
   log.warn("unknown invocation", { stage: "init", reason: "unknown_event" });
   return { ok: false };
