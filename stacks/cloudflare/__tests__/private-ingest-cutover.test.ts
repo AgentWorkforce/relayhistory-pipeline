@@ -417,6 +417,17 @@ test("the guarded release accepts and reads back the marker stop at the current 
   expect(privateIngestTransitionReadback(on, before.active, before.version)).toMatchObject({ from: phase, to: phase });
   expect(privateIngestTransitionReadback(on, after.active, after.version)).toMatchObject({ from: phase, to: phase });
   expect(privateIngestVersionReadback(on, after.active, after.version)).toMatchObject({ phase });
+  // Rollback on -> off (the operator's marker unbind): from a live "true" Worker the off profile is a same-phase
+  // transition, its readback accepts the binding absent, rejects it still bound "true", and keeps STOPPED_ORGS.
+  expect(sessionIngestVars(off.sessionIngest)[name]).toBeUndefined();
+  expect(Object.keys(sessionIngestVars(off.sessionIngest)).filter((k) => k !== name))
+    .toEqual(Object.keys(sessionIngestVars(on.sessionIngest)).filter((k) => k !== name));
+  expect(sessionIngestVars(off.sessionIngest).INGEST_HTTP_ADMISSION_STOPPED_ORGS)
+    .toBe(sessionIngestVars(on.sessionIngest).INGEST_HTTP_ADMISSION_STOPPED_ORGS);
+  expect(sessionIngestVars(off.sessionIngest).INGEST_HTTP_ADMISSION_STOPPED_ORGS).toBeDefined();
+  expect(privateIngestTransitionReadback(off, after.active, after.version)).toMatchObject({ from: phase, to: phase });
+  expect(privateIngestVersionReadback(off, before.active, before.version)).toMatchObject({ phase });
+  expect(code(() => privateIngestVersionReadback(off, after.active, after.version))).toBe("private_ingest_live_unknown_flag");
   // The stop survives an overlap cleanup: a live G+H Worker (still bound to the pair's G) returns to H-only. The
   // production contract is dormant after the H -> H2 window (lifecycle step 3), so the cleanup runs under an
   // explicit synthetic pair ending at the tracked generation, as the other synthetic tests do.

@@ -817,15 +817,67 @@ async function actualPlanProof(declared: "canonical" | "buffered" | "admission" 
       const { [SID]: _marker, ...unbindEnv } = worker.props.env;
       const { httpAdmissionStoppedByMarker: _flag, ...withoutMarker } = input.sessionIngest as any;
       const omitted = { ...input, sessionIngest: withoutMarker };
-      // Rollback to off: live (state) has "true", the candidate omits it, so the plan deletes the binding.
+      // Rollback to off: live (state) has "true", the candidate omits it, so the plan deletes the binding and
+      // every sibling binding is a noop (the owned fanout queue in Alchemy's noop identity shape).
+      const queueId = "9".repeat(32), queueName = "96bulls-session-ingest-fanout";
+      const queueData = { type: "queue", name: "INGEST_FANOUT", queueId, queueName };
+      const fanoutRow = rowsOf["session-ingest-fanout"];
+      const rowsIso = { ...rowsOf, "session-ingest-fanout": { ...fanoutRow,
+        state: { ...fanoutRow.state, attr: { queueId, queueName, accountId: secrets.accountId } } } };
+      const noopSibling = (b: any) => b.sid === "INGEST_FANOUT"
+        ? { ...b, action: "noop", data: { bindings: [queueData] } } : { ...b, action: "noop" };
       const unbindWorker = {
         ...worker,
         action: "update",
         props: { ...worker.props, env: unbindEnv },
         state: { status: "updated", props: worker.props },
-        bindings: worker.bindings.map((b: any) => b === markerBinding ? { ...b, action: "delete" } : b),
+        bindings: worker.bindings.map((b: any) => b === markerBinding ? { ...b, action: "delete" } : noopSibling(b)),
       };
-      const at = (w: any) => ({ ...native, native: { ...native.native, resources: { ...rowsOf, "session-ingest": w } } });
+      const at = (w: any) => ({ ...native, native: { ...native.native, resources: { ...rowsIso, "session-ingest": w } } });
+      // Isolation: a sibling create or update rides along with the unbind, even one whose data matches the
+      // candidate exactly, in either row order -> refused. The same plan with every sibling noop is admitted.
+      expect(worker.bindings.some((b: any) => b.sid !== SID && b.action !== "noop")).toBe(true);
+      for (const sibling of ["INGEST_FANOUT", worker.bindings.find((b: any) =>
+        b.sid !== SID && b.sid !== "INGEST_FANOUT").sid]) {
+        for (const action of ["update", "create"]) {
+          const riding = unbindWorker.bindings.map((b: any) => b.sid !== sibling ? b :
+            { ...worker.bindings.find((w: any) => w.sid === sibling), action });
+          for (const order of [riding, [...riding].reverse()])
+            expect(() => assertOperatorSnapshot(at({ ...unbindWorker, bindings: order }), omitted))
+              .toThrow("native_binding_target");
+        }
+      }
+      expect(assertOperatorSnapshot(at({ ...unbindWorker, bindings: [...unbindWorker.bindings].reverse() }), omitted)
+        .filter((e) => e.action === "delete")).toEqual([
+        { sid: SID, action: "delete", target: { type: "plain_text", name: SID, text: "true" } }]);
+      // Positive controls, then the combination. A real sibling change, valid on its own under a profile that
+      // keeps the marker stop: (a) create INGEST_INFLIGHT_LEASE "on"; (b) update a live lease "on" -> "observe".
+      // Each passes alone (marker binding noop); the exact marker removal passes alone (above); the same sibling
+      // change together with the marker removal is refused in either binding order.
+      const LEASE = "INGEST_INFLIGHT_LEASE";
+      const markerNoop = { ...markerBinding, action: "noop" };
+      const siblingsNoop = unbindWorker.bindings.filter((b: any) => b.sid !== SID);
+      const leaseRow = (action: string, text: string) =>
+        ({ sid: LEASE, action, data: { bindings: [{ type: "plain_text", name: LEASE, text }] } });
+      for (const [label, liveLease, lease] of [["create on", undefined, "on"], ["update on -> observe", "on", "observe"]] as const) {
+        const liveEnv = { ...worker.props.env, ...(liveLease ? { [LEASE]: liveLease } : {}) };
+        const keepProfile = { ...input, sessionIngest: { ...input.sessionIngest, inflightLease: lease } };
+        const dropProfile = { ...omitted, sessionIngest: { ...omitted.sessionIngest, inflightLease: lease } };
+        const row = leaseRow(liveLease ? "update" : "create", lease);
+        const alone = { ...worker, action: "update", props: { ...worker.props, env: { ...worker.props.env, [LEASE]: lease } },
+          state: { status: "updated", props: { ...worker.props, env: liveEnv } },
+          bindings: [...siblingsNoop, markerNoop, row] };
+        expect(assertOperatorSnapshot(at(alone), keepProfile).find((e) => e.sid === LEASE), label)
+          .toMatchObject({ sid: LEASE, action: row.action });
+        const both = { ...alone, props: { ...worker.props, env: { ...unbindEnv, [LEASE]: lease } },
+          bindings: [...siblingsNoop, { ...markerBinding, action: "delete" }, row] };
+        for (const order of [both.bindings, [...both.bindings].reverse()])
+          expect(() => assertOperatorSnapshot(at({ ...both, bindings: order }), dropProfile), label)
+            .toThrow("native_binding_target");
+      }
+      // The pre-isolation shape (siblings as the fresh plan rendered them) is refused too.
+      expect(() => assertOperatorSnapshot(at({ ...unbindWorker, bindings: worker.bindings.map((b: any) =>
+        b === markerBinding ? { ...b, action: "delete" } : b) }), omitted)).toThrow("native_binding_target");
       const withLive = (w: any, live: unknown) => ({ ...w, state: { ...w.state, props: {
         ...w.state.props, env: { ...w.state.props.env, [SID]: live } } } });
       const withDeleted = (w: any, value: unknown) => ({ ...w, bindings: w.bindings.map((b: any) =>

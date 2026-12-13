@@ -1154,6 +1154,11 @@ export function assertOperatorSnapshot(
       }
       if (found.size !== Object.keys(expected).length)
         refuse("native_binding_inventory");
+      // The marker-stop unbind is a rollback in isolation: whatever the row order, every other Worker
+      // binding must be a noop (no create or update rides along, even one matching the candidate).
+      if (overlapDeletes.some((b: any) => b.sid === "INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER") &&
+          row.bindings.some((b: any) => b.action !== "delete" && b.action !== "noop"))
+        refuse("native_binding_target");
     }
     if (
       ["session-ingest-fanout", "session-ingest-fanout-dlq"].includes(id) &&
