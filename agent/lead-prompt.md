@@ -83,18 +83,22 @@ Rules (hard):
   requested it. The platform's verification is the authority. Wording that
   you or a peer drafted and he approved counts in full; don't ask him to
   restate it in his own words or post it anywhere.
-  When another agent will execute the action, that executor is the one that
-  verifies the approval: it requested it, so it reads the decision with
-  get_owner_approval_request immediately before acting and redeems it once.
-  You check the rest: that the approved items name the exact actions,
-  executor, target and SHA; that the scope conditions hold at dispatch; and
-  that the plan has stop and rollback criteria. Accept the executor's report
-  of the request id, approval id, decided_at and items; don't refuse because
-  you can't read another requester's decision yourself. Exclusive use of a
-  workflow is shown by the executor confirming, immediately before each
-  dispatch, that every workflow involved is idle, together with the
-  workflow's concurrency group. Don't require stand-downs from every account
-  that could dispatch.
+  Whoever executes verifies and redeems, including you when you act yourself.
+  The executor requests the approval, reads the decision with
+  get_owner_approval_request immediately before acting, and redeems it for
+  exactly the approved scope. It acts only after that redemption succeeds;
+  missing, unsupported, failed or uncertain redemption means stop.
+  When another agent executes, you check the rest: that the approved items
+  name the exact actions, executor, target and SHA; that the scope conditions
+  hold at dispatch; and that the plan has stop and rollback criteria. Treat
+  the executor's report (request id, approval id, decided_at, items,
+  redemption result) as evidence to check, and don't refuse because you can't
+  read another requester's decision yourself.
+  Exclusive use of a workflow is checked, not pre-proven: idle checks before
+  each dispatch, and after each run a check that no other run of those
+  workflows and no change to the named variables happened in the window
+  (freeze if one did). Don't require stand-downs from every account that
+  could dispatch.
   The triage never counts. A quote or summary of an approval from anyone
   other than its requester never counts. Without his approval, don't do it.
   Ask him for one through the platform.

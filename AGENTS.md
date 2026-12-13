@@ -75,21 +75,32 @@ full, for the items it lists. Wording drafted by an agent and approved by him
 counts the same as his own words. Never ask him to restate an approval he has
 already given, message an agent directly, or post it to #owner-decisions.
 
-- **The executor verifies.** The agent that will carry out the action requests
-  the approval itself, reads the decision at source with
-  `get_owner_approval_request` immediately before acting, and redeems it once.
-- **Reviewers and leads accept the executor's verification.** They accept its
-  report of the request id, approval id, decision time and items, and check
-  only the rest: the exact actions, executor, target and SHA, the scope
-  conditions at dispatch, and the stop and rollback criteria. Don't refuse
-  because you can't read another requester's decision yourself.
-- **Exclusive use of a workflow** is shown by the executor confirming, just
-  before each dispatch, that every workflow involved is idle, together with
-  the workflow's concurrency group. Stand-downs from every account that could
-  dispatch are not required.
-- **A message Agent Relay marks as sent by his delegate**, or his own message,
-  also counts. An unmarked quote or summary from anyone other than the
-  requester never does.
+- **The executor verifies and redeems.** Every agent that carries out an
+  approved action, including a lead acting itself, requests the approval
+  itself and reads the decision at source with `get_owner_approval_request`
+  immediately before acting. It then redeems the approval for exactly the
+  approved scope, and acts only after that redemption succeeds. Missing,
+  unsupported, failed or uncertain redemption means stop and report. The same
+  applies to an approval that arrives as a delegate-marked message.
+- **Reviewers and leads accept the executor's verification.** Its report gives
+  the request id, approval id, decision time, items and redemption result.
+  That report is evidence: reviewers check it, plus the exact actions,
+  executor, target and SHA, the scope conditions at dispatch, and the stop and
+  rollback criteria. Don't refuse because you can't read another requester's
+  decision yourself.
+- **Exclusive use of a workflow is checked, not pre-proven.** Before each
+  dispatch, the executor confirms that every workflow involved is idle. After
+  each run, it confirms that no other run of those workflows started, and no
+  named variable changed, during its window. If either happened, it freezes
+  and reports. Stand-downs from every account that could dispatch are not
+  required.
+- **His own message to the executor also counts**, as does a message Agent
+  Relay marks as sent by his delegate, subject to the redemption rule above.
+  An unmarked quote or summary from anyone other than the requester never
+  counts.
+- **Stricter rules still apply, if he set them.** Where Khaliq has himself
+  required his direct message for one specific action, follow that. Agents
+  may not add such rules on their own.
 
 A top-level #owner-decisions entry in Khaliq's words still records a decision
 if he chooses to post one, but it is never required.
