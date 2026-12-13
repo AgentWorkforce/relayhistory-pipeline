@@ -63,7 +63,11 @@ export default defineLayeredAgent({
   // the team's shared sessions as agent-relay-sessions. The host role and its
   // boundary read exactly this parameter; the boundary comes from this
   // agent's entry in layered-agents infra/agents.ts, which must match.
-  relaySessions: { tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-sessions-pipeline` },
+  // Pinned to what the host already uses (staging on dev); kit 0.1.58 refuses an implicit endpoint change.
+  relaySessions: {
+    tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-sessions-pipeline`,
+    ...(stage === "dev" ? { profile: "staging" as const } : {}),
+  },
   // The A2A card the lead publishes on the relay (set_relay_agent_card,
   // module 0.1.17), so a peer can see what to send it before delegating.
   // Delivered by hot update, never in the user data.
