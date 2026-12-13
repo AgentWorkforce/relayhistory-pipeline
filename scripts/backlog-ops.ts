@@ -47,6 +47,14 @@
  * refuses the run; a failure after is bound into the receipt (stop_in_force false, exit 1). Neither token reaches the
  * tool.
  *
+ * marker-execute (both variants) binds the same stop (backlog-ops.ts header, "Marker"): before any credential it derives
+ * the stop from the downloaded readback as above and verifies the bound admission-quiet-dry receipt the workflow
+ * downloaded to $RUNNER_TEMP/backlog-ops-bound/quiet (backlogOpsMarkerQuiet: missing or unparseable refuses). After the
+ * role session, immediately before spawning the marker tool, it proves the stop in force and the live fence mirror
+ * "on" (backlogOpsStopInForce), then re-checks the quiet receipt's age with a fresh clock; any failure refuses with no
+ * write. After the tool exits it re-runs the live checks; a failure is bound into the receipt (stop_in_force false,
+ * stop_refused, reconcile_required, the tool's summary unchanged, exit 1).
+ *
  * The child's single stdout summary line becomes a counts-only receipt (any non-code string refuses it), written to
  * $RUNNER_TEMP/backlog-ops-out and echoed to the log. The step's exit code is the tool's.
  */
@@ -55,7 +63,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseConnection, SCHEMA_RELEASE } from "../src/hoopdb/schema-release-contract.ts";
-import { checkLiveStop, readLiveStop, requireNoLaterStopDeploy, type Get } from "../src/session-ingest/admission-stop.ts";
+import { checkLiveMirror, checkLiveStop, readLiveStop, requireNoLaterStopDeploy, type Get } from "../src/session-ingest/admission-stop.ts";
 import { githubGet } from "./schema-release-github.ts";
 import {
   BACKLOG_OPS_FINGERPRINT_FIELDS,
@@ -86,8 +94,11 @@ import {
   BACKLOG_OPS_STOP_READBACK_FILE,
   backlogOpsToolArgs,
   checkBoundReceipt,
+  checkMarkerQuietReceipt,
   checkRefreshFingerprint,
   checkStsExpiration,
+  bindsStopDeploy,
+  isAdmissionQuiet,
   isCatchup,
   isMarker,
   isEmptyLedgerMarker,
@@ -108,8 +119,13 @@ export function backlogOpsPaths(env: Record<string, string | undefined>) {
   return {
     bound: (kind: string) => join(temp, "backlog-ops-bound", kind, BACKLOG_OPS_RECEIPT_FILE),
     receipt: join(temp, "backlog-ops-out", BACKLOG_OPS_RECEIPT_FILE),
-    /** admission-quiet-dry: the stop deploy's live readback, downloaded by the workflow (never a receipt of this workflow). */
+    /**
+     * admission-quiet-dry and marker-execute: the stop deploy's live readback, downloaded by the workflow (never a
+     * receipt of this workflow).
+     */
     stopReadback: join(temp, "backlog-ops-bound", "stop", BACKLOG_OPS_STOP_READBACK_FILE),
+    /** marker-execute: the bound admission-quiet-dry run's receipt. */
+    quiet: join(temp, "backlog-ops-bound", "quiet", BACKLOG_OPS_RECEIPT_FILE),
   };
 }
 
@@ -255,7 +271,7 @@ export function backlogOpsMarkerStdin(env: Record<string, string | undefined>, d
 }
 
 /**
- * admission-quiet-dry's stop_at, before any credential: the gate's window (backlogOpsStopWindow) and the downloaded
+ * admission-quiet-dry's (and marker-execute's) stop, before any credential: the gate's window (backlogOpsStopWindow) and the downloaded
  * readback (backlogOpsStopAtFromReadback; missing refuses backlog_ops_stop_readback). Null for every other mode, which
  * must see no window variable.
  */
@@ -268,7 +284,26 @@ export function backlogOpsStopAt(env: Record<string, string | undefined>, d: Bac
   return { ...backlogOpsStopAtFromReadback(raw, w, now), stopRunCreatedMs: w.createdMs };
 }
 
-/** The stop check's GitHub reads (the job's read-only token, given to this step for admission-quiet-dry only). */
+/**
+ * marker-execute's bound quiet observation, before any credential: its downloaded receipt (missing or unreadable
+ * refuses backlog_ops_bound_quiet_missing) checked against this run's sha, quiet run, scope, stop deploy and the stop
+ * readback's stop_at, and fresh at `now` (checkMarkerQuietReceipt). Null for every other mode. Returns the raw receipt
+ * and the expectation, so the caller re-checks the age right before the spawn.
+ */
+export interface MarkerQuiet { raw: string; expect: Parameters<typeof checkMarkerQuietReceipt>[1] }
+export function backlogOpsMarkerQuiet(env: Record<string, string | undefined>, d: BacklogOpsDispatch, stop: BacklogOpsStop | null,
+  read = (p: string) => readFileSync(p, "utf8"), now = Date.now()): MarkerQuiet | null {
+  if (d.mode !== "marker-execute") return null;
+  if (stop === null || d.quietRun === undefined || d.stopDeployRun === undefined) return refuse("backlog_ops_bound_quiet_receipt");
+  const scope = backlogOpsScope(env);
+  let raw: string;
+  try { raw = read(backlogOpsPaths(env).quiet); } catch { return refuse("backlog_ops_bound_quiet_missing"); }
+  const expect = { sha: d.sha, run: d.quietRun, scope: scope.id, scopeSize: scope.orgs?.length ?? 0, stopDeployRun: d.stopDeployRun, stopAtMs: stop.stopAtMs };
+  checkMarkerQuietReceipt(raw, expect, now);
+  return { raw, expect };
+}
+
+/** The stop check's GitHub reads (the job's read-only token, given to this step for admission-quiet-dry and marker-execute only). */
 function stopGithub(token: string | undefined): Get {
   if (!token) refuse("backlog_ops_stop_github_token");
   const get = githubGet(token);
@@ -277,12 +312,15 @@ function stopGithub(token: string | undefined): Get {
 
 /**
  * The stop in force (admission-stop.ts): the live Worker is still the readback's deployment and version and stops
- * every scoped org, and no later deploy-private-ingest-worker deploy exists. Throws a fixed code.
+ * every scoped org, for marker-execute its fence mirror is "on" (backlog_ops_stop_mirror), and no later
+ * deploy-private-ingest-worker deploy exists. Throws a fixed code.
  */
 export async function backlogOpsStopInForce(d: BacklogOpsDispatch, stop: BacklogOpsStop & { stopRunCreatedMs: number }, orgs: readonly string[],
   token: string, io: { cloudflare: typeof fetch; github: Get }): Promise<void> {
-  checkLiveStop(await readLiveStop(token, io.cloudflare), stop, orgs);
-  await requireNoLaterStopDeploy(io.github, SCHEMA_RELEASE.repository, d.stopDeployRun!, stop.stopRunCreatedMs);
+  const live = await readLiveStop(token, io.cloudflare);
+  checkLiveStop(live, stop, orgs);
+  if (d.mode === "marker-execute") checkLiveMirror(live);
+  await requireNoLaterStopDeploy(io.github, SCHEMA_RELEASE.repository, d.stopDeployRun!, stop.stopRunCreatedMs, d.mode === "marker-execute");
 }
 
 /** GitHub OIDC token (audience sts.amazonaws.com) for STS: in memory only. */
@@ -342,8 +380,13 @@ function runChild(child: ChildSpec): Promise<{ code: number; stdout: string }> {
 export async function backlogOpsRun(
   env: Record<string, string | undefined>,
   deps: { fetcher?: typeof fetch; runChild?: (child: ChildSpec) => Promise<{ code: number; stdout: string }>;
-    /** admission-quiet-dry: the Cloudflare and GitHub reads of the stop check (defaults: fetch, githubGet(GITHUB_TOKEN)). */
-    cloudflare?: typeof fetch; github?: Get } = {},
+    /**
+     * admission-quiet-dry and marker-execute: the Cloudflare and GitHub reads of the stop check (defaults: fetch,
+     * githubGet(GITHUB_TOKEN)).
+     */
+    cloudflare?: typeof fetch; github?: Get;
+    /** The clock of marker-execute's quiet-receipt age checks (default Date.now), read afresh for each. */
+    now?: () => number } = {},
 ) {
   const d = backlogOpsDispatch(env);
   if (env.GITHUB_SHA !== d.sha || !/^[1-9][0-9]*$/u.test(env.GITHUB_RUN_ID ?? "")) refuse("backlog_ops_checkout");
@@ -360,9 +403,11 @@ export async function backlogOpsRun(
   const catchupCreated = backlogOpsCatchupCreated(env, d, since);
   // The sweeper expectation's shape (and, for every other mode, that none was passed), before any credential.
   backlogOpsRearm(env, d);
-  // admission-quiet-dry's stop_at from the stop deploy's readback (and, for every other mode, no stop window), before
-  // any credential.
-  const stop = backlogOpsStopAt(env, d), stopAt = stop?.stopAtMs ?? null;
+  const clock = deps.now ?? Date.now;
+  // admission-quiet-dry's stop_at (and marker-execute's stop) from the stop deploy's readback (and, for every other
+  // mode, no stop window), before any credential. Only admission-quiet-dry's tool gets stop_at.
+  const stop = backlogOpsStopAt(env, d), stopAt = isAdmissionQuiet(d.mode) ? stop?.stopAtMs ?? null : null;
+  if (bindsStopDeploy(d.mode) && stop === null) refuse("backlog_ops_stop_window");
   // Its read-only Cloudflare token's shape (and, for every other mode, that none was passed).
   const cfToken = backlogOpsCloudflareToken(env, d);
   const t = backlogOpsTarget(env), spec = backlogOpsToolArgs(d, t, scope, isCatchup(d.mode) ? since : null, toolOf(d.mode) === "export" ? nhp : null, catchupCreated, stopAt);
@@ -370,6 +415,8 @@ export async function backlogOpsRun(
   const ledger = backlogOpsLedgerId(d, backlogOpsLedgerTarget(env, t));
   checkBoundReceipts(env, d, undefined, since);
   const marker = backlogOpsMarkerStdin(env, d);
+  // marker-execute: its quiet observation, fresh now, before any credential.
+  const markerQuiet = backlogOpsMarkerQuiet(env, d, stop, undefined, clock());
   const nhpId = nhp?.id ?? BACKLOG_OPS_NO_HEAD_PARITY_NONE;
   const paths = backlogOpsPaths(env);
   if (existsSync(paths.receipt)) refuse("backlog_ops_receipt_exists");
@@ -377,11 +424,15 @@ export async function backlogOpsRun(
   const dbUrl = spec.needsDb ? toolDbUrl(env.SUPABASE_MIGRATION_OWNER_URL) : null;
   const aws = await assumeRole(env, backlogOpsRole(d, t), t.region, backlogOpsSessionName(d.mode, env.GITHUB_RUN_ID!), deps.fetcher);
   const child = backlogOpsChildSpawn(env, d, aws, dbUrl, session, marker, stopAt);
-  // admission-quiet-dry: the stop covers the scope and is in force right before the tool's reads (refuses otherwise).
+  // admission-quiet-dry: the stop covers the scope and is in force right before the tool's reads; marker-execute: the
+  // same and the fence mirror on, right before its write (refuses otherwise).
   const stopIo = stop === null ? null : { cloudflare: deps.cloudflare ?? fetch, github: deps.github ?? stopGithub(env.GITHUB_TOKEN) };
   if (stop !== null) await backlogOpsStopInForce(d, stop, scope.orgs ?? [], cfToken!, stopIo!);
+  // marker-execute: the quiet observation is still fresh by a clock read after every other read, nothing awaited
+  // between this and the spawn.
+  if (markerQuiet !== null) checkMarkerQuietReceipt(markerQuiet.raw, markerQuiet.expect, clock());
   const { code, stdout } = await (deps.runChild ?? runChild)(child);
-  // ... and still after its last read (the child has exited): a failure is bound into the receipt.
+  // ... and still after its last read or its write (the child has exited): a failure is bound into the receipt.
   let stopRefusal: string | null = null;
   if (stop !== null)
     stopRefusal = await backlogOpsStopInForce(d, stop, scope.orgs ?? [], cfToken!, stopIo!).then(() => null, (e) => String((e as { code?: unknown })?.code ?? "backlog_ops_stop_live_failed"));

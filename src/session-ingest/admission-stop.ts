@@ -20,6 +20,11 @@
  * failed or cancelled run is left to the live check: if it changed the Worker, the version moved. That workflow runs in
  * its own concurrency group (private-ingest-production), so nothing serialises it with this one; the checks do.
  *
+ * marker-execute (backlog-ops.ts header, "Marker") uses the same read right before and right after its write, and also
+ * requires the live version's plain-text INGEST_S3_FENCE_MIRROR binding to be exactly "on" (checkLiveMirror,
+ * backlog_ops_stop_mirror). readLiveStop reports that binding's text, or null when it is absent or is not one
+ * plain-text binding; it never refuses on it, so admission-quiet-dry's read is unchanged.
+ *
  * Every error is a fixed code; no response body, id or org is ever logged or returned.
  */
 import { PRIVATE_INGEST_RELEASE as P, privateIngestActiveVersion } from "./private-ingest-release.ts";
@@ -27,9 +32,13 @@ import { BACKLOG_OPS_STOP_WORKFLOW, backlogOpsStopRunName, refuseBacklogOps as r
 
 const ORG_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 export const STOPPED_ORGS_BINDING = "INGEST_HTTP_ADMISSION_STOPPED_ORGS";
+export const FENCE_MIRROR_BINDING = "INGEST_S3_FENCE_MIRROR";
 
-/** The live Worker's current deployment, version and stop list (null: the binding is absent). */
-export interface LiveStop { deploymentId: string; versionId: string; stoppedOrgs: string[] | null }
+/**
+ * The live Worker's current deployment, version and stop list (null: the binding is absent), and its fence mirror
+ * binding's text (null: absent, duplicated or not plain text; only "on" passes checkLiveMirror).
+ */
+export interface LiveStop { deploymentId: string; versionId: string; stoppedOrgs: string[] | null; fenceMirror: string | null }
 
 /** One read-only Cloudflare GET of the ingest Worker (the readback's path), bounded; fixed codes only. */
 async function cloudflareGet(token: string, path: string, fetcher: typeof fetch): Promise<unknown> {
@@ -54,14 +63,17 @@ export async function readLiveStop(token: string, fetcher: typeof fetch = fetch)
   const version = await cloudflareGet(token, `/versions/${active.versionId}`, fetcher) as { id?: unknown; resources?: { bindings?: unknown } };
   const bindings = version?.resources?.bindings;
   if (version?.id !== active.versionId || !Array.isArray(bindings)) refuse("backlog_ops_stop_live_shape");
+  const mirrorRows = (bindings as Array<Record<string, unknown>>).filter((b) => b?.name === FENCE_MIRROR_BINDING);
+  const fenceMirror = mirrorRows.length === 1 && mirrorRows[0]!.type === "plain_text" && typeof mirrorRows[0]!.text === "string"
+    ? mirrorRows[0]!.text as string : null;
   const rows = (bindings as Array<Record<string, unknown>>).filter((b) => b?.name === STOPPED_ORGS_BINDING);
   if (rows.length > 1) refuse("backlog_ops_stop_live_shape");
-  if (rows.length === 0) return { ...active, stoppedOrgs: null };
+  if (rows.length === 0) return { ...active, stoppedOrgs: null, fenceMirror };
   const row = rows[0]!;
   if (row.type !== "plain_text" || typeof row.text !== "string") refuse("backlog_ops_stop_live_shape");
   const orgs = (row.text as string).split(",");
   if (!orgs.every((o) => ORG_UUID.test(o))) refuse("backlog_ops_stop_live_shape");
-  return { deploymentId: active.deploymentId, versionId: active.versionId, stoppedOrgs: orgs };
+  return { deploymentId: active.deploymentId, versionId: active.versionId, stoppedOrgs: orgs, fenceMirror };
 }
 
 /** The live stop is the readback's deployment and version, and names every scoped org. */
@@ -71,12 +83,23 @@ export function checkLiveStop(live: LiveStop, readback: { deploymentId: string; 
   if (scopeOrgs.length === 0 || !scopeOrgs.every((o) => stopped.has(o))) refuse("backlog_ops_stop_scope");
 }
 
+/** marker-execute: the live fence mirror is exactly "on" (absent, off, or anything else refuses). */
+export function checkLiveMirror(live: Pick<LiveStop, "fenceMirror">): void {
+  if (live.fenceMirror !== "on") refuse("backlog_ops_stop_mirror");
+}
+
 export type Get = (path: string) => Promise<any>;
 /**
  * No later deploy-private-ingest-worker deploy (by run-name) created at or after the stop run that succeeded or is not
  * finished. One page of at most 100 runs; a longer listing refuses (backlog_ops_stop_runs_truncated).
  */
-export async function requireNoLaterStopDeploy(get: Get, repository: string, stopRunId: string, stopCreatedMs: number): Promise<void> {
+export async function requireNoLaterStopDeploy(get: Get, repository: string, stopRunId: string, stopCreatedMs: number,
+  /**
+   * marker-execute: ANY later deploy attempt refuses, whatever its status or conclusion. A failed or cancelled deploy
+   * may have changed the Worker before it ended, and a later restoration cannot prove the stop held without a gap
+   * (backlog-ops.ts header, "The live stop binding"). admission-quiet-dry keeps the rule above (default false).
+   */
+  anyAttempt = false): Promise<void> {
   const since = new Date(stopCreatedMs).toISOString().replace(/\.\d{3}Z$/u, "Z");
   const workflow = BACKLOG_OPS_STOP_WORKFLOW.split("/").at(-1)!;
   const listing = await get(`/repos/${repository}/actions/workflows/${workflow}/runs?per_page=100&created=${encodeURIComponent(">=" + since)}`);
@@ -89,6 +112,6 @@ export async function requireNoLaterStopDeploy(get: Get, repository: string, sto
     if (typeof run.display_title !== "string") refuse("backlog_ops_stop_later_deploy");
     // A plan (`private-ingest plan <sha>`) changes nothing; every deploy counts, whatever sha its title names.
     if (!run.display_title.startsWith(backlogOpsStopRunName(""))) continue;
-    if (run.status !== "completed" || run.conclusion === "success") refuse("backlog_ops_stop_later_deploy");
+    if (anyAttempt || run.status !== "completed" || run.conclusion === "success") refuse("backlog_ops_stop_later_deploy");
   }
 }

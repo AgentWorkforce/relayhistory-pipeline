@@ -14,6 +14,7 @@ import {
   BACKLOG_OPS_CHILD_ENV,
   assumeRole,
   backlogOpsChildSpawn,
+  backlogOpsMarkerQuiet,
   backlogOpsMarkerStdin,
   backlogOpsRun,
   backlogOpsStopAt,
@@ -22,7 +23,7 @@ import {
   type ChildSpec,
 } from "../../../scripts/backlog-ops.ts";
 import { SCHEMA_RELEASE as P } from "../../hoopdb/schema-release-contract.ts";
-import { checkLiveStop, readLiveStop, requireNoLaterStopDeploy } from "../admission-stop.ts";
+import { checkLiveMirror, checkLiveStop, readLiveStop, requireNoLaterStopDeploy } from "../admission-stop.ts";
 import { PRIVATE_INGEST_RELEASE } from "../private-ingest-release.ts";
 import {
   BACKLOG_OPS_BINDING_MAX_AGE_MS,
@@ -64,8 +65,11 @@ import {
   BACKLOG_OPS_QUIET_DEFAULT_SECONDS,
   BACKLOG_OPS_STOP_READBACK_STATUS,
   checkBoundReceipt,
+  checkMarkerQuietReceipt,
   checkRefreshFingerprint,
   checkStsExpiration,
+  BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS,
+  BACKLOG_OPS_MARKER_QUIET_SKEW_MS,
   countsOnly,
   parseStsCredentials,
   type BacklogOpsMode,
@@ -73,7 +77,7 @@ import {
 
 /** The stop deploy's head sha (deploy-private-ingest-worker runs at whatever main was then). */
 const STOP_SHA = "2".repeat(40);
-const sha = "1".repeat(40), DRY = "111", BACKFILL = "222", EXPORT = "333", FULL = "444", STOP = "666";
+const sha = "1".repeat(40), DRY = "111", BACKFILL = "222", EXPORT = "333", FULL = "444", STOP = "666", QUIET = "777";
 /** The marker tests' scope id (ORG1 alone), as a marker-dry receipt shows it. */
 const MARKER_SCOPE = () => backlogOpsScope({ BACKLOG_OPS_ORGS: "11111111-2222-4333-8444-555555555555" }).id;
 /** A marker's catch-up created_at (after SINCE, in the past). */
@@ -105,13 +109,15 @@ const dispatchEnv = (mode: BacklogOpsMode, extra: Record<string, string> = {}) =
     BACKLOG_OPS_EXPORT_RUN: exec && tool === "drain" ? EXPORT : "",
     // A catch-up always binds the FULL run it follows.
     ...(catchup || marker ? { BACKLOG_OPS_FULL_BACKFILL_RUN: FULL } : {}),
-    // admission-quiet-dry always names its stop deploy.
-    ...(mode === "admission-quiet-dry" ? { BACKLOG_OPS_STOP_DEPLOY_RUN: STOP } : {}),
+    // admission-quiet-dry always names its stop deploy; marker-execute its stop deploy and its quiet observation.
+    ...(mode === "admission-quiet-dry" || mode === "marker-execute" ? { BACKLOG_OPS_STOP_DEPLOY_RUN: STOP } : {}),
+    ...(mode === "marker-execute" ? { BACKLOG_OPS_QUIET_RUN: QUIET } : {}),
   };
   // A marker-execute's ATTEST clause names the scope id (ORG1's here, the scope the marker tests run under).
   const confirmation = exec ? backlogOpsConfirmation({ mode, sha, dryRun: d.BACKLOG_OPS_DRY_RUN,
     backfillRun: d.BACKLOG_OPS_BACKFILL_RUN || null, exportRun: d.BACKLOG_OPS_EXPORT_RUN || null, fullBackfillRun: catchup || marker ? FULL : null,
-    attestScope: mode === "marker-execute" ? MARKER_SCOPE() : null }) : "";
+    attestScope: mode === "marker-execute" ? MARKER_SCOPE() : null,
+    ...(mode === "marker-execute" ? { stopDeployRun: STOP, quietRun: QUIET } : {}) }) : "";
   return { ...d, BACKLOG_OPS_CONFIRMATION: confirmation, ...extra };
 };
 
@@ -507,8 +513,10 @@ function githubFixture(mode: BacklogOpsMode) {
       [BACKFILL]: bound(BACKFILL, mode.startsWith("marker-") ? "backfill-catchup-execute" : "backfill-execute", 2 * 3600_000),
       [EXPORT]: bound(EXPORT, "export-execute", 3600_000),
       [FULL]: bound(FULL, "backfill-execute", 6 * 3600_000),
+      // marker-execute's quiet observation: an admission-quiet-dry 10 min old (after the stop deploy, 2 h old).
+      [QUIET]: bound(QUIET, "admission-quiet-dry", 600_000),
     } as Record<string, any>,
-    artifacts: { [DRY]: 1, [BACKFILL]: 1, [EXPORT]: 1, [FULL]: 1 } as Record<string, number>,
+    artifacts: { [DRY]: 1, [BACKFILL]: 1, [EXPORT]: 1, [FULL]: 1, [QUIET]: 1 } as Record<string, number>,
     expired: false,
     artifactsTotalDelta: 0,
     // admission-quiet-dry's stop deploy: a deploy-private-ingest-worker deploy run 2 h old, done 10 min later, with
@@ -534,7 +542,7 @@ const githubGet = (f: Fixture, seen: string[] = []) => async (path: string): Pro
   if (path.includes("/actions/workflows/deploy-private-ingest-worker.yml/runs?")) return { total_count: f.stopLater.length, workflow_runs: f.stopLater };
   if (path.endsWith(`/actions/runs/${STOP}`)) return f.stop;
   if (path.endsWith(`/actions/runs/${STOP}/artifacts?per_page=100`)) return { total_count: f.stopArtifacts.length, artifacts: f.stopArtifacts };
-  for (const id of [DRY, BACKFILL, EXPORT, FULL]) {
+  for (const id of [DRY, BACKFILL, EXPORT, FULL, QUIET]) {
     if (path.endsWith(`/actions/runs/${id}`)) return f.bound[id];
     if (path.endsWith(`/actions/runs/${id}/artifacts?per_page=100`))
       return { total_count: f.artifacts[id]! + f.artifactsTotalDelta,
@@ -1401,7 +1409,7 @@ test("workflow: Path B comes from a secret and a variable for export and drain m
   expect(yml).not.toContain("vars.BACKLOG_OPS_NO_HEAD_PARITY_ORGS");
   expect(yml).not.toMatch(/inputs\.[a-z_]*(parity|head)/u);
   const inputs = yml.slice(yml.indexOf("    inputs:"), yml.indexOf("  pull_request:"));
-  expect(inputs.match(/^      [a-z_]+:$/gmu)?.length).toBe(14); // 10 + rematerialize (T97 gap a) + verify_after + stop_deploy_run + quiet_seconds
+  expect(inputs.match(/^      [a-z_]+:$/gmu)?.length).toBe(15); // 10 + rematerialize (T97 gap a) + verify_after + stop_deploy_run + quiet_seconds + quiet_run
 });
 
 // ---- marker: marker-dry / marker-execute (the no-hold fence-authority marker, after the catch-up, before the drain) ----
@@ -1413,20 +1421,21 @@ test("marker dispatch: the dry binds its catch-up and FULL; the execute adds its
   const ok = (e: Record<string, string>) => codeSync(() => backlogOpsDispatch(e, true));
   const scopeId = MARKER_SCOPE();
   const x = backlogOpsDispatch(dispatchEnv("marker-execute"), true);
-  expect(x.confirmation).toBe(`MARKER-EXECUTE ${sha} DRY ${DRY} BACKFILL ${BACKFILL} FULL ${FULL} ATTEST ${scopeId} ${ATTEST}`);
+  expect(x.confirmation).toBe(`MARKER-EXECUTE ${sha} DRY ${DRY} BACKFILL ${BACKFILL} FULL ${FULL} STOP ${STOP} QUIET ${QUIET} ATTEST ${scopeId} ${ATTEST}`);
+  expect([x.stopDeployRun, x.quietRun]).toEqual([STOP, QUIET]);
   expect(x.attestScope).toBe(scopeId);
   expect([x.dryRun, x.backfillRun, x.fullBackfillRun, x.exportRun]).toEqual([DRY, BACKFILL, FULL, null]);
   const dry = backlogOpsDispatch(dispatchEnv("marker-dry"), true);
   expect([dry.dryRun, dry.backfillRun, dry.fullBackfillRun, dry.confirmation, dry.attestScope]).toEqual([null, BACKFILL, FULL, "", null]);
   // Any well-formed scope id parses here (the gate has no scope secret); the credential step compares it with the run's.
   const other = backlogOpsScope({ BACKLOG_OPS_ORGS: ORG2 }).id;
-  const pre = `MARKER-EXECUTE ${sha} DRY ${DRY} BACKFILL ${BACKFILL} FULL ${FULL}`;
+  const pre = `MARKER-EXECUTE ${sha} DRY ${DRY} BACKFILL ${BACKFILL} FULL ${FULL} STOP ${STOP} QUIET ${QUIET}`;
   expect(backlogOpsDispatch(dispatchEnv("marker-execute", { BACKLOG_OPS_CONFIRMATION: `${pre} ATTEST ${other} ${ATTEST}` }), true).attestScope).toBe(other);
   // The clause: the scope id, then exactly the tokens, in order; without, reordered, partial, cased, extended or unscoped it refuses.
   for (const c of [pre, `${pre} ATTEST ${ATTEST}`, `${pre} ATTEST all ${ATTEST}`, `${pre} ATTEST ${scopeId}`, `${pre} ATTEST ${scopeId} control_mirror_on,worker_http_admission_off`,
     `${pre} ATTEST ${scopeId} worker_http_admission_off`, `${pre} ATTEST ${scopeId} ${ATTEST.toUpperCase()}`, `${pre} ATTEST ${scopeId} ${ATTEST},rearm_sweeper_live`,
     `${pre} attest ${scopeId} ${ATTEST}`, `${pre} ATTEST ${scopeId.toUpperCase()} ${ATTEST}`, `${pre} ATTEST ${scopeId}0 ${ATTEST}`, `${pre} ATTEST ${ATTEST} ${scopeId}`,
-    `MARKER-EXECUTE ${sha} DRY ${DRY} FULL ${FULL} BACKFILL ${BACKFILL} ATTEST ${scopeId} ${ATTEST}`, `${pre}  ATTEST ${scopeId} ${ATTEST}`, `${pre} ATTEST ${scopeId}  ${ATTEST}`])
+    `MARKER-EXECUTE ${sha} DRY ${DRY} FULL ${FULL} BACKFILL ${BACKFILL} STOP ${STOP} QUIET ${QUIET} ATTEST ${scopeId} ${ATTEST}`, `${pre}  ATTEST ${scopeId} ${ATTEST}`, `${pre} ATTEST ${scopeId}  ${ATTEST}`])
     expect(ok(dispatchEnv("marker-execute", { BACKLOG_OPS_CONFIRMATION: c }))).toBe("backlog_ops_confirmation");
   // Bindings each refuse missing, misplaced or duplicated.
   expect(ok(dispatchEnv("marker-execute", { BACKLOG_OPS_DRY_RUN: "" }))).toBe("backlog_ops_dry_run");
@@ -1532,7 +1541,8 @@ test("the credential step, marker stdin: the catch-up's fingerprint, the revisio
   // The ATTEST clause names another scope than the run's: refused before any credential.
   expect(codeSync(() => backlogOpsMarkerStdin({ ...env, BACKLOG_OPS_ORGS: ORG2 }, d, read))).toBe("backlog_ops_marker_attest_scope");
   // A dry run has no ATTEST clause; its scope is the run's by the bound receipts.
-  expect(backlogOpsMarkerStdin({ ...env, ...dispatchEnv("marker-dry") }, backlogOpsDispatch({ ...env, ...dispatchEnv("marker-dry") }, true), read)).not.toBeNull();
+  const dryEnv = { ...env, ...dispatchEnv("marker-dry"), BACKLOG_OPS_STOP_DEPLOY_RUN: "", BACKLOG_OPS_QUIET_RUN: "" };
+  expect(backlogOpsMarkerStdin(dryEnv, backlogOpsDispatch(dryEnv, true), read)).not.toBeNull();
   // A catch-up receipt without a whole fingerprint.
   for (const bad of [{ ...summary, fingerprint: undefined }, { ...summary, fingerprint: { ...catchupOk.fingerprint, slots_hash: -1 } },
     { ...summary, fingerprint: { ...catchupOk.fingerprint, revisions_count: "1" } }]) {
@@ -1621,7 +1631,7 @@ test("the credential step, marker: its catch-up and FULL exactly in scope, the c
   // The DRY bound another catch-up / FULL pair (each fresh, valid and in scope on its own): refused; so is a dry
   // without its pair recorded, or with anything else there.
   const execWith = (bf: string, full: string) => ({ ...dispatchEnv("marker-execute", { BACKLOG_OPS_BACKFILL_RUN: bf, BACKLOG_OPS_FULL_BACKFILL_RUN: full,
-    BACKLOG_OPS_CONFIRMATION: `MARKER-EXECUTE ${sha} DRY ${DRY} BACKFILL ${bf} FULL ${full} ATTEST ${MARKER_SCOPE()} ${ATTEST}` }),
+    BACKLOG_OPS_CONFIRMATION: `MARKER-EXECUTE ${sha} DRY ${DRY} BACKFILL ${bf} FULL ${full} STOP ${STOP} QUIET ${QUIET} ATTEST ${MARKER_SCOPE()} ${ATTEST}` }),
     RUNNER_TEMP: "/tmp/rt", BACKLOG_OPS_ORGS: ORG1, BACKLOG_OPS_REVISIONS_SINCE_MS: String(SINCE) });
   const other = { [base + "backfill/backlog-ops-receipt.json"]: put(receipt("backfill-catchup-execute", "555", catchupOk), scoped),
     [base + "full/backlog-ops-receipt.json"]: put(receipt("backfill-execute", "666", fullOk), scoped) };
@@ -1855,7 +1865,7 @@ test("a proof run is green only on an affirmative verify.ok: backlogOpsRun end t
 test("empty-ledger marker binds only its dry, the exact org digest and every indexed result", () => {
   const csv = `${ORG2},${ORG1}`;
   const scope = backlogOpsScope({ BACKLOG_OPS_ORGS: csv });
-  const confirmation = `MARKER-EXECUTE ${sha} DRY ${DRY} EMPTY-LEDGER ATTEST ${scope.id} ${ATTEST}`;
+  const confirmation = `MARKER-EXECUTE ${sha} DRY ${DRY} EMPTY-LEDGER STOP ${STOP} QUIET ${QUIET} ATTEST ${scope.id} ${ATTEST}`;
   const input = {
     ...target, ...REARM_ENV, ...dispatchEnv("marker-execute"), RUNNER_TEMP: "/synthetic-runner",
     BACKLOG_OPS_ORGS: csv, BACKLOG_OPS_BACKFILL_RUN: "", BACKLOG_OPS_FULL_BACKFILL_RUN: "", BACKLOG_OPS_CONFIRMATION: confirmation,
@@ -1890,7 +1900,7 @@ test("the GitHub gate for an empty-ledger marker requires its dry and reads no F
   const fixture = githubFixture("marker-execute");
   const env = dispatchEnv("marker-execute", {
     BACKLOG_OPS_BACKFILL_RUN: "", BACKLOG_OPS_FULL_BACKFILL_RUN: "",
-    BACKLOG_OPS_CONFIRMATION: `MARKER-EXECUTE ${sha} DRY ${DRY} EMPTY-LEDGER ATTEST ${MARKER_SCOPE()} ${ATTEST}`,
+    BACKLOG_OPS_CONFIRMATION: `MARKER-EXECUTE ${sha} DRY ${DRY} EMPTY-LEDGER STOP ${STOP} QUIET ${QUIET} ATTEST ${MARKER_SCOPE()} ${ATTEST}`,
   });
   delete fixture.bound[BACKFILL];
   delete fixture.bound[FULL];
@@ -1938,10 +1948,14 @@ test("admission-quiet dispatch: dry only, no confirmation or bound run; stop_dep
   expect(on({ BACKLOG_OPS_MAX_OBJECTS: "5" })).toBe("backlog_ops_max_objects");
   // Every other mode refuses either input set.
   for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "admission-quiet-dry")) {
-    expect(on({ BACKLOG_OPS_STOP_DEPLOY_RUN: STOP }, mode)).toBe("backlog_ops_stop_deploy_run");
     expect(on({ BACKLOG_OPS_QUIET_SECONDS: "600" }, mode)).toBe("backlog_ops_quiet_seconds");
+    // marker-execute binds the stop deploy too (its own test, below).
+    if (mode === "marker-execute") continue;
+    expect(on({ BACKLOG_OPS_STOP_DEPLOY_RUN: STOP }, mode)).toBe("backlog_ops_stop_deploy_run");
     expect("stopDeployRun" in backlogOpsDispatch(dispatchEnv(mode), true)).toBe(false);
   }
+  // admission-quiet-dry takes no quiet_run (that is marker-execute's binding of one).
+  expect(on({ BACKLOG_OPS_QUIET_RUN: QUIET })).toBe("backlog_ops_quiet_run");
   // There is no execute, under either name.
   for (const mode of ["admission-quiet-execute", "admission-execute"])
     expect(codeSync(() => backlogOpsDispatch({ BACKLOG_OPS_MODE: mode, BACKLOG_OPS_SHA: sha }, true))).toBe("backlog_ops_admission_dry_only");
@@ -1992,7 +2006,7 @@ test("admission-quiet stop_at: from the stop deploy's readback createdOn, inside
   for (const [k, v] of [["BACKLOG_OPS_STOP_RUN_CREATED_MS", ""], ["BACKLOG_OPS_STOP_RUN_CREATED_MS", "2026-12-08T10:00:00Z"], ["BACKLOG_OPS_STOP_RUN_UPDATED_MS", String(STOP_CREATED)],
     ["BACKLOG_OPS_STOP_RUN_UPDATED_MS", String(now + 1)], ["BACKLOG_OPS_STOP_RUN_SHA", "x".repeat(40)], ["BACKLOG_OPS_STOP_RUN_SHA", ""]] as const)
     expect(codeSync(() => backlogOpsStopWindow({ ...stopEnv, [k]: v }, d, now))).toBe("backlog_ops_stop_window");
-  for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "admission-quiet-dry")) {
+  for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "admission-quiet-dry" && m !== "marker-execute")) {
     expect(backlogOpsStopWindow({}, { mode })).toBeNull();
     for (const k of Object.keys(stopEnv)) expect(codeSync(() => backlogOpsStopWindow({ [k]: "1" }, { mode }))).toBe("backlog_ops_stop_unexpected");
   }
@@ -2064,8 +2078,8 @@ test("gate, admission-quiet: the stop deploy is a successful deploy-private-inge
   const got = await backlogOpsGithubGate({ ...context, ...dispatchEnv("admission-quiet-dry") }, githubGet(f), true, { enabled: true });
   expect(got.stop).toEqual({ createdMs: Date.parse(f.stop.created_at), updatedMs: Date.parse(f.stop.updated_at), sha: STOP_SHA });
   expect([got.revisionsSinceMs, got.catchupCreatedMs, got.environment]).toEqual([null, null, BACKLOG_OPS_DRY_ENVIRONMENT]);
-  // Every other mode reads no stop run.
-  for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "admission-quiet-dry")) {
+  // Every other mode but marker-execute (its own test, below) reads no stop run.
+  for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "admission-quiet-dry" && m !== "marker-execute")) {
     const seen: string[] = [];
     const r = await backlogOpsGithubGate({ ...context, ...dispatchEnv(mode) }, githubGet(githubFixture(mode), seen), true, { enabled: true });
     expect(r.stop).toBeNull();
@@ -2115,11 +2129,11 @@ test("workflow: admission-quiet-dry's inputs, the readback download, the window 
     expect(yml).toContain(`BACKLOG_OPS_STOP_RUN_${k.toUpperCase()}: \${{ steps.recheck.outputs.stop_run_${k} }}`);
     expect(code_.match(new RegExp(`stop_run_${k}`, "gu"))?.length).toBe(1);
   }
-  const dl = yml.indexOf("      - name: Download the stop deploy's live readback (admission-quiet-dry)");
+  const dl = yml.indexOf("      - name: Download the stop deploy's live readback (admission-quiet-dry, marker-execute)");
   expect(dl).toBeGreaterThan(yml.indexOf("id: recheck"));
   expect(dl).toBeLessThan(yml.indexOf("run: bun scripts/backlog-ops.ts"));
-  expect(yml.slice(dl, dl + 400)).toContain([
-    "        if: inputs.mode == 'admission-quiet-dry'",
+  expect(yml.slice(dl, dl + 500)).toContain([
+    "        if: inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute'",
     "        uses: actions/download-artifact@v4",
     "        with:",
     `          name: ${BACKLOG_OPS_STOP_READBACK_ARTIFACT}`,
@@ -2129,8 +2143,8 @@ test("workflow: admission-quiet-dry's inputs, the readback download, the window 
   ].join("\n"));
   // The live stop check's tokens: the read-only Cloudflare secret and the job's GITHUB_TOKEN, this mode only, in the
   // tool step only (the child's environment is an allowlist).
-  expect(yml).toContain("          BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: ${{ inputs.mode == 'admission-quiet-dry' && secrets.BACKLOG_OPS_CLOUDFLARE_READ_TOKEN || '' }}\n");
-  expect(yml).toContain("          GITHUB_TOKEN: ${{ inputs.mode == 'admission-quiet-dry' && github.token || '' }}\n");
+  expect(yml).toContain("          BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute') && secrets.BACKLOG_OPS_CLOUDFLARE_READ_TOKEN || '' }}\n");
+  expect(yml).toContain("          GITHUB_TOKEN: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute') && github.token || '' }}\n");
   expect(code_.match(/BACKLOG_OPS_CLOUDFLARE_READ_TOKEN/g)?.length).toBe(2);
   // The tool step is capped for this mode (settle + 30 min quiet + 15 min slack + the stop checks).
   const tool = yml.indexOf("      - name: Run the backlog tool (the only step holding the DB secret or the role session)");
@@ -2164,7 +2178,7 @@ function cloudflare(state: { deploymentId: string; versionId: string; stopped: s
 
 test("live stop: the bound deploy must still be live and must stop every scoped org; an idle org under a generic readback fails", async () => {
   const live = await readLiveStop(CF_TOKEN, cloudflare({ ...LIVE, stopped: `${ORG2},${ORG1}` }).fetcher);
-  expect(live).toEqual({ ...LIVE, stoppedOrgs: [ORG2, ORG1] });
+  expect(live).toEqual({ ...LIVE, stoppedOrgs: [ORG2, ORG1], fenceMirror: null });
   expect(codeSync(() => checkLiveStop(live, LIVE, [ORG1]))).toBeNull();
   expect(codeSync(() => checkLiveStop(live, LIVE, [ORG1, ORG2]))).toBeNull();
   // The lander's control: a valid readback of a deploy whose stop list does not name the (idle) org.
@@ -2211,6 +2225,22 @@ test("later deploys: a later successful or unfinished deploy-private-ingest-work
   // The gate refuses one too.
   expect(await gate("admission-quiet-dry", (f) => { f.stopLater.push(run({ created_at: new Date().toISOString() })); })).toBe("backlog_ops_stop_later_deploy");
   expect(await gate("admission-quiet-dry", (f) => { f.stopLater.push(run({ created_at: new Date().toISOString(), conclusion: "failure" })); })).toBeNull();
+  // marker-execute: ANY later deploy attempt refuses, failed and cancelled included (it may have changed the Worker).
+  const strict = (runs: unknown[]) => code(async () => { await requireNoLaterStopDeploy(async () => ({ total_count: runs.length, workflow_runs: runs }), P.repository, STOP, created, true); });
+  expect(await strict([run({ conclusion: "failure" })])).toBe("backlog_ops_stop_later_deploy");
+  expect(await strict([run({ conclusion: "cancelled" })])).toBe("backlog_ops_stop_later_deploy");
+  expect(await strict([run({ conclusion: "timed_out" })])).toBe("backlog_ops_stop_later_deploy");
+  expect(await strict([run({ display_title: `private-ingest plan ${STOP_SHA}` }), run({ id: Number(STOP), created_at: "2026-12-08T10:00:00Z" }),
+    run({ created_at: "2026-12-08T09:00:00Z" })])).toBeNull();          // plans, the stop itself and earlier runs still pass
+});
+
+test("marker-execute's operate job holds the ingest deploy's concurrency group; every other mode does not", () => {
+  const yml = readFileSync(fileURLToPath(new URL("../../../.github/workflows/backlog-ops.yml", import.meta.url)), "utf8");
+  const deploy = readFileSync(fileURLToPath(new URL("../../../.github/workflows/deploy-private-ingest-worker.yml", import.meta.url)), "utf8");
+  expect(deploy).toMatch(/concurrency:\n  group: private-ingest-production\n/u);
+  const operate = yml.slice(yml.indexOf("\n  operate:\n"));
+  expect(operate).toContain("group: ${{ inputs.mode == 'marker-execute' && 'private-ingest-production' || format('backlog-ops-operate-{0}', github.run_id) }}");
+  expect(operate.indexOf("concurrency:")).toBeLessThan(operate.indexOf("steps:"));
 });
 
 test("the read-only Cloudflare token: admission-quiet-dry only, shape-checked, never in an error; a stop check failing after read 2 fails the receipt", () => {
@@ -2218,7 +2248,7 @@ test("the read-only Cloudflare token: admission-quiet-dry only, shape-checked, n
   expect(backlogOpsCloudflareToken({ BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: CF_TOKEN }, d)).toBe(CF_TOKEN);
   for (const bad of ["", "short", "has space in the token value", "x".repeat(201)])
     expect(codeSync(() => backlogOpsCloudflareToken({ BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: bad }, d))).toBe("backlog_ops_stop_live_token");
-  for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "admission-quiet-dry")) {
+  for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "admission-quiet-dry" && m !== "marker-execute")) {
     expect(backlogOpsCloudflareToken({}, { mode })).toBeNull();
     expect(codeSync(() => backlogOpsCloudflareToken({ BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: CF_TOKEN }, { mode }))).toBe("backlog_ops_stop_live_token_unexpected");
   }
@@ -2284,4 +2314,345 @@ test("backlogOpsRun, admission-quiet-dry: the stop is checked before the tool an
     console.log = saved;
     for (const t of temps) rmSync(t, { recursive: true, force: true });
   }
+});
+
+// ---- marker-execute: the live stop binding (STOP <stop_deploy_run> QUIET <quiet_run>, re-proved before the write) ----
+
+const MIRROR_ON = [{ name: "INGEST_S3_FENCE_MIRROR", type: "plain_text", text: "on" }];
+
+test("marker-execute dispatch: stop_deploy_run and quiet_run required, typed as STOP <s> QUIET <q> right before ATTEST; quiet_run refused on every other mode", () => {
+  const ok = (e: Record<string, string>) => codeSync(() => backlogOpsDispatch(e, true));
+  const scopeId = MARKER_SCOPE();
+  // The empty-ledger variant: EMPTY-LEDGER, then STOP and QUIET, then ATTEST.
+  const empty = { BACKLOG_OPS_BACKFILL_RUN: "", BACKLOG_OPS_FULL_BACKFILL_RUN: "" };
+  const emptyConf = `MARKER-EXECUTE ${sha} DRY ${DRY} EMPTY-LEDGER STOP ${STOP} QUIET ${QUIET} ATTEST ${scopeId} ${ATTEST}`;
+  expect(backlogOpsDispatch(dispatchEnv("marker-execute", { ...empty, BACKLOG_OPS_CONFIRMATION: emptyConf }), true).confirmation).toBe(emptyConf);
+  expect(backlogOpsConfirmation({ mode: "marker-execute", sha, dryRun: DRY, backfillRun: null, exportRun: null, attestScope: scopeId, stopDeployRun: STOP, quietRun: QUIET }))
+    .toBe(emptyConf);
+  // Both inputs required and digits only.
+  for (const v of ["", "0", "-1", "2026-12-08T10:00:00Z", "7 ", "7".repeat(21)]) {
+    expect(ok(dispatchEnv("marker-execute", { BACKLOG_OPS_STOP_DEPLOY_RUN: v }))).toBe("backlog_ops_stop_deploy_run");
+    expect(ok(dispatchEnv("marker-execute", { BACKLOG_OPS_QUIET_RUN: v }))).toBe("backlog_ops_quiet_run");
+  }
+  // The quiet run is a run of this workflow: never also the DRY (or another binding).
+  expect(ok(dispatchEnv("marker-execute", { BACKLOG_OPS_QUIET_RUN: DRY }))).toBe("backlog_ops_bindings");
+  expect(ok(dispatchEnv("marker-execute", { BACKLOG_OPS_QUIET_RUN: FULL }))).toBe("backlog_ops_bindings");
+  // The confirmation must name exactly these runs, in this place.
+  const head = `MARKER-EXECUTE ${sha} DRY ${DRY} BACKFILL ${BACKFILL} FULL ${FULL}`, tail = `ATTEST ${scopeId} ${ATTEST}`;
+  for (const c of [`${head} ${tail}`, `${head} STOP ${STOP} ${tail}`, `${head} QUIET ${QUIET} ${tail}`, `${head} QUIET ${QUIET} STOP ${STOP} ${tail}`,
+    `${head} STOP ${QUIET} QUIET ${STOP} ${tail}`, `${head} STOP 999 QUIET ${QUIET} ${tail}`, `${head} STOP ${STOP} QUIET 999 ${tail}`,
+    `${head} ${tail} STOP ${STOP} QUIET ${QUIET}`, `${head} stop ${STOP} quiet ${QUIET} ${tail}`, `MARKER-EXECUTE ${sha} DRY ${DRY} STOP ${STOP} QUIET ${QUIET} BACKFILL ${BACKFILL} FULL ${FULL} ${tail}`])
+    expect(ok(dispatchEnv("marker-execute", { BACKLOG_OPS_CONFIRMATION: c }))).toBe("backlog_ops_confirmation");
+  // The empty-ledger order: EMPTY-LEDGER before STOP, not after.
+  expect(ok(dispatchEnv("marker-execute", { ...empty, BACKLOG_OPS_CONFIRMATION: `MARKER-EXECUTE ${sha} DRY ${DRY} STOP ${STOP} QUIET ${QUIET} EMPTY-LEDGER ${tail}` })))
+    .toBe("backlog_ops_confirmation");
+  // marker-dry and every mode but marker-execute refuse quiet_run; marker-dry refuses stop_deploy_run too.
+  for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "marker-execute")) {
+    expect(ok(dispatchEnv(mode, { BACKLOG_OPS_QUIET_RUN: QUIET }))).toBe("backlog_ops_quiet_run");
+    expect("quietRun" in backlogOpsDispatch(dispatchEnv(mode), true)).toBe(false);
+  }
+  expect(ok(dispatchEnv("marker-dry", { BACKLOG_OPS_STOP_DEPLOY_RUN: STOP }))).toBe("backlog_ops_stop_deploy_run");
+  // The bindings of this workflow are unchanged: the quiet run is checked on its own (gate and credential step).
+  expect(backlogOpsBindings(backlogOpsDispatch(dispatchEnv("marker-execute"), true)).map((b) => b.kind)).toEqual(["dry", "backfill", "full"]);
+  // Every other mode's confirmation is unchanged (no STOP or QUIET).
+  for (const mode of BACKLOG_OPS_MODES.filter((m) => m.endsWith("-execute") && m !== "marker-execute"))
+    expect(backlogOpsDispatch(dispatchEnv(mode), true).confirmation).not.toMatch(/ (STOP|QUIET) /u);
+});
+
+test("marker-execute: the stop window and the read-only Cloudflare token are required (fail closed while the secret is unset); marker-dry takes neither", () => {
+  const d = backlogOpsDispatch(dispatchEnv("marker-execute"), true);
+  const now = STOP_UPDATED + 3600_000;
+  expect(backlogOpsStopWindow(stopEnv, d, now)).toEqual({ createdMs: STOP_CREATED, updatedMs: STOP_UPDATED, sha: STOP_SHA });
+  expect(codeSync(() => backlogOpsStopWindow({}, d, now))).toBe("backlog_ops_stop_window");
+  expect(backlogOpsCloudflareToken({ BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: CF_TOKEN }, d)).toBe(CF_TOKEN);
+  expect(codeSync(() => backlogOpsCloudflareToken({}, d))).toBe("backlog_ops_stop_live_token");
+  const dry = backlogOpsDispatch(dispatchEnv("marker-dry"), true);
+  expect(codeSync(() => backlogOpsStopWindow(stopEnv, dry, now))).toBe("backlog_ops_stop_unexpected");
+  expect(codeSync(() => backlogOpsCloudflareToken({ BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: CF_TOKEN }, dry))).toBe("backlog_ops_stop_live_token_unexpected");
+  // stop_at never reaches the marker tool.
+  expect(codeSync(() => backlogOpsToolArgs(d, backlogOpsTarget(target), backlogOpsScope({ BACKLOG_OPS_ORGS: ORG1 }), null, null, CREATED, STOP_AT)))
+    .toBe("backlog_ops_stop_unexpected");
+});
+
+test("gate, marker-execute: the stop deploy as for admission-quiet-dry, and a fresh admission-quiet-dry by the same dispatcher after it, with one receipt", async () => {
+  const f = githubFixture("marker-execute");
+  const seen: string[] = [];
+  const got = await backlogOpsGithubGate({ ...context, ...dispatchEnv("marker-execute") }, githubGet(f, seen), true, { enabled: true });
+  expect(got.stop).toEqual({ createdMs: Date.parse(f.stop.created_at), updatedMs: Date.parse(f.stop.updated_at), sha: STOP_SHA });
+  expect(seen).toContain(`/repos/${P.repository}/actions/runs/${QUIET}`);
+  expect(seen).toContain(`/repos/${P.repository}/actions/runs/${QUIET}/artifacts?per_page=100`);
+  // The empty-ledger variant checks both too.
+  const emptyEnv = dispatchEnv("marker-execute", { BACKLOG_OPS_BACKFILL_RUN: "", BACKLOG_OPS_FULL_BACKFILL_RUN: "",
+    BACKLOG_OPS_CONFIRMATION: `MARKER-EXECUTE ${sha} DRY ${DRY} EMPTY-LEDGER STOP ${STOP} QUIET ${QUIET} ATTEST ${MARKER_SCOPE()} ${ATTEST}` });
+  expect(await gate("marker-execute", (x) => { x.bound[QUIET].conclusion = "failure"; }, emptyEnv)).toBe("backlog_ops_gate_quiet_run");
+  expect(await gate("marker-execute", (x) => { x.stopArtifacts = []; }, emptyEnv)).toBe("backlog_ops_gate_stop_artifact");
+  const other = { ...P.automationDispatcher, type: "User" };
+  const cases: Array<[(x: Fixture) => void, string]> = [
+    // The stop deploy: exactly admission-quiet-dry's checks.
+    [(x) => { x.stop.conclusion = "failure"; }, "backlog_ops_gate_stop_run"],
+    [(x) => { x.stop.display_title = `private-ingest plan ${STOP_SHA}`; }, "backlog_ops_gate_stop_run"],
+    [(x) => { x.stopArtifacts = []; }, "backlog_ops_gate_stop_artifact"],
+    [(x) => { x.stopLater.push({ id: 901, display_title: backlogOpsStopRunName(STOP_SHA), status: "completed", conclusion: "success", created_at: new Date().toISOString() }); },
+      "backlog_ops_stop_later_deploy"],
+    // The quiet run.
+    [(x) => { x.bound[QUIET].actor = { ...other }; x.bound[QUIET].triggering_actor = { ...other }; }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].actor.login = "relay-bot"; }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].display_title = backlogOpsRunName("marker-dry", sha); }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].display_title = backlogOpsRunName("admission-quiet-dry", "b".repeat(40)); }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].head_sha = "b".repeat(40); }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].path = BACKLOG_OPS_STOP_WORKFLOW; }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].run_attempt = 2; }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].status = "in_progress"; }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].conclusion = "failure"; }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].event = "push"; }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].head_branch = "dev"; }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].id = 778; }, "backlog_ops_gate_quiet_run"],
+    // Too old, in the future, or created before (or with) the stop run.
+    [(x) => { x.bound[QUIET].created_at = hoursAgo(24.1); }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].created_at = new Date(Date.now() + 3600_000).toISOString(); }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].created_at = hoursAgo(3); }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].created_at = x.stop.created_at; }, "backlog_ops_gate_quiet_run"],
+    [(x) => { x.bound[QUIET].created_at = "yesterday"; }, "backlog_ops_gate_quiet_run"],
+    // Exactly one unexpired receipt.
+    [(x) => { x.artifacts[QUIET] = 0; }, "backlog_ops_gate_quiet_artifact"],
+    [(x) => { x.artifacts[QUIET] = 2; }, "backlog_ops_gate_quiet_artifact"],
+  ];
+  for (const [mutate, want] of cases) expect(await gate("marker-execute", mutate)).toBe(want);
+  // marker-dry reads neither.
+  const drySeen: string[] = [];
+  expect((await backlogOpsGithubGate({ ...context, ...dispatchEnv("marker-dry") }, githubGet(githubFixture("marker-dry"), drySeen), true, { enabled: true })).stop).toBeNull();
+  expect(drySeen.some((x) => x.includes(`/runs/${STOP}`) || x.includes(`/runs/${QUIET}`))).toBe(false);
+});
+
+/** A passing admission-quiet-dry receipt of QUIET on STOP over ORG1, its read3_end `end`, its stop_at the readback's. */
+const quietReceipt = (o: { end: number; stopAt?: number; scope?: string; over?: Record<string, unknown>; summary?: Record<string, unknown>; refusal?: string | null }) => {
+  const d = backlogOpsDispatch(dispatchEnv("admission-quiet-dry"), true);
+  const summary = { ...quietSummary("pass"), stop_at: o.stopAt ?? STOP_AT, read3_start: o.end - 1000, read3_end: o.end, ...o.summary };
+  const r = backlogOpsWithStopInForce(backlogOpsReceipt(d, QUIET, 0, JSON.stringify(summary), o.scope ?? MARKER_SCOPE()), o.refusal ?? null);
+  return JSON.stringify({ ...r, ...o.over });
+};
+
+test("the credential step, the bound quiet receipt: this sha and run, the run's scope, the same stop deploy still in force, verdict pass over the scope, stop_at the readback's, read3_end fresh", () => {
+  const now = STOP_AT + 3600_000, end = now - 120_000;
+  const expect_ = { sha, run: QUIET, scope: MARKER_SCOPE(), scopeSize: 1, stopDeployRun: STOP, stopAtMs: STOP_AT };
+  const check = (raw: string, e = expect_, at = now) => codeSync(() => checkMarkerQuietReceipt(raw, e, at));
+  expect(checkMarkerQuietReceipt(quietReceipt({ end }), expect_, now)).toBe(end);
+  expect(BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS).toBe(600_000);
+  const cases: Array<[string, string]> = [
+    // Wrong scope (another scoped run's, or an unscoped one).
+    [quietReceipt({ end, scope: backlogOpsScope({ BACKLOG_OPS_ORGS: ORG2 }).id }), "backlog_ops_bound_quiet_scope"],
+    [quietReceipt({ end, scope: "all" }), "backlog_ops_bound_quiet_scope"],
+    // Another stop deploy, the stop not in force after its reads, or a failed run.
+    [quietReceipt({ end, over: { stop_deploy_run: "665" } }), "backlog_ops_bound_quiet_receipt"],
+    [quietReceipt({ end, over: { stop_deploy_run: undefined } }), "backlog_ops_bound_quiet_receipt"],
+    [quietReceipt({ end, refusal: "backlog_ops_stop_superseded" }), "backlog_ops_bound_quiet_receipt"],
+    [quietReceipt({ end, over: { stop_in_force: undefined } }), "backlog_ops_bound_quiet_receipt"],
+    [quietReceipt({ end, over: { exitCode: 1 } }), "backlog_ops_bound_quiet_receipt"],
+    [quietReceipt({ end, over: { gate: undefined } }), "backlog_ops_bound_quiet_receipt"],
+    [quietReceipt({ end, over: { mode: "marker-dry" } }), "backlog_ops_bound_quiet_receipt"],
+    [quietReceipt({ end, over: { sha: "b".repeat(40) } }), "backlog_ops_bound_quiet_receipt"],
+    [quietReceipt({ end, over: { run: "778" } }), "backlog_ops_bound_quiet_receipt"],
+    [quietReceipt({ end, over: { contract: "backlog-ops-receipt/v0" } }), "backlog_ops_bound_quiet_receipt"],
+    ["not json", "backlog_ops_bound_quiet_receipt"],
+    ["[]", "backlog_ops_bound_quiet_receipt"],
+    // Not a pass over exactly the scope.
+    // (A fail verdict exits 1 in a real receipt; with the exit forced to 0 the verdict alone still refuses.)
+    [quietReceipt({ end, summary: { verdict: "fail" } }), "backlog_ops_bound_quiet_receipt"],
+    [quietReceipt({ end, summary: { verdict: "fail" }, over: { exitCode: 0 } }), "backlog_ops_bound_quiet_verdict"],
+    [quietReceipt({ end, summary: { orgs: 2 } }), "backlog_ops_bound_quiet_verdict"],
+    [quietReceipt({ end, summary: { gate: undefined } }), "backlog_ops_bound_quiet_verdict"],
+    // stop_at is not the readback's createdOn.
+    [quietReceipt({ end, stopAt: STOP_AT + 1 }), "backlog_ops_bound_quiet_stop_at"],
+    [quietReceipt({ end, summary: { stop_at: undefined } }), "backlog_ops_bound_quiet_stop_at"],
+    // Stale, in the future past the skew allowance, before the stop, or missing.
+    [quietReceipt({ end: now - BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS - 1 }), "backlog_ops_bound_quiet_stale"],
+    [quietReceipt({ end: now + BACKLOG_OPS_MARKER_QUIET_SKEW_MS + 1 }), "backlog_ops_bound_quiet_stale"],
+    [quietReceipt({ end: STOP_AT }), "backlog_ops_bound_quiet_stale"],
+    [quietReceipt({ end, summary: { read3_end: undefined } }), "backlog_ops_bound_quiet_stale"],
+  ];
+  for (const [raw, want] of cases) expect(check(raw)).toBe(want);
+  // The boundaries are accepted.
+  expect(check(quietReceipt({ end: now - BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS }))).toBeNull();
+  expect(check(quietReceipt({ end: now + BACKLOG_OPS_MARKER_QUIET_SKEW_MS }))).toBeNull();
+  // A scope of two needs orgs 2.
+  expect(check(quietReceipt({ end, summary: { orgs: 2 } }), { ...expect_, scopeSize: 2 })).toBeNull();
+  // From the downloaded file: missing refuses; every other mode reads nothing.
+  const d = backlogOpsDispatch(dispatchEnv("marker-execute"), true);
+  const env = { RUNNER_TEMP: "/tmp/rt", BACKLOG_OPS_ORGS: ORG1 };
+  const stop = { stopAtMs: STOP_AT, ...LIVE };
+  expect(codeSync(() => backlogOpsMarkerQuiet(env, d, stop, () => { throw new Error("missing"); }, now))).toBe("backlog_ops_bound_quiet_missing");
+  expect(codeSync(() => backlogOpsMarkerQuiet(env, d, null, () => quietReceipt({ end }), now))).toBe("backlog_ops_bound_quiet_receipt");
+  expect(backlogOpsMarkerQuiet(env, d, stop, (p) => { expect(p).toBe("/tmp/rt/backlog-ops-bound/quiet/backlog-ops-receipt.json"); return quietReceipt({ end }); }, now)!.expect)
+    .toEqual(expect_);
+  for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "marker-execute"))
+    expect(backlogOpsMarkerQuiet(env, backlogOpsDispatch(dispatchEnv(mode), true), stop, () => { throw new Error("unexpected"); }, now)).toBeNull();
+});
+
+test("live stop, the fence mirror: the plain-text INGEST_S3_FENCE_MIRROR value or null; only exactly \"on\" passes; admission-quiet-dry's read never refuses on it", async () => {
+  const read = (extra: unknown[]) => readLiveStop(CF_TOKEN, cloudflare({ ...LIVE, stopped: ORG1, extra }).fetcher);
+  expect((await read(MIRROR_ON)).fenceMirror).toBe("on");
+  expect(codeSync(() => checkLiveMirror({ fenceMirror: "on" }))).toBeNull();
+  for (const [extra, want] of [[[], null], [[{ name: "INGEST_S3_FENCE_MIRROR", type: "plain_text", text: "off" }], "off"],
+    [[{ name: "INGEST_S3_FENCE_MIRROR", type: "secret_text" }], null], [[...MIRROR_ON, ...MIRROR_ON], null],
+    [[{ name: "INGEST_S3_FENCE_MIRROR", type: "plain_text", text: "ON" }], "ON"]] as Array<[unknown[], string | null]>) {
+    const live = await read(extra);
+    expect(live.fenceMirror).toBe(want);
+    expect(live.stoppedOrgs).toEqual([ORG1]);
+    expect(codeSync(() => checkLiveMirror(live))).toBe("backlog_ops_stop_mirror");
+  }
+});
+
+test("backlogOpsRun, marker-execute: the quiet receipt before any credential, the live stop and mirror and a fresh clock right before the write, and post-write drift bound into the receipt with reconcile_required", async () => {
+  const xml = "<AssumeRoleWithWebIdentityResponse><Credentials><AccessKeyId>ASIAAAAAAAAAAAAAAAAA</AccessKeyId><SecretAccessKey>secret</SecretAccessKey>" +
+    `<SessionToken>token</SessionToken><Expiration>${new Date(Date.now() + 6 * 3600_000).toISOString()}</Expiration></Credentials></AssumeRoleWithWebIdentityResponse>`;
+  let stsCalls = 0;
+  const fetcher = (async (url: string) => { stsCalls++; return url.startsWith("https://token.example/") ? new Response(JSON.stringify({ value: "a.b.c" })) : new Response(xml); }) as unknown as typeof fetch;
+  const base = Date.now(), created = base - 2 * 3600_000, stopOn = created + 240_000;
+  const url = `postgresql://${P.owner}.${P.project}:pw@${P.host}:${P.port}/${P.database}?sslmode=verify-full`;
+  const scoped = MARKER_SCOPE();
+  const put = (raw: string) => JSON.stringify({ ...JSON.parse(raw), scope: scoped });
+  const written = { mode: "execute", sql: "unchanged", orgs: 1, orgs_ready: 0, orgs_present: 0, orgs_written: 1, orgs_refused: 0, stop: "absent" };
+  const temps: string[] = [];
+  type State = { deploymentId: string; versionId: string; stopped: string; extra: unknown[]; laterDeploy: boolean; laterConclusion: string };
+  const run = async (o: { empty?: boolean; versionId?: string; stopped?: string; extra?: unknown[]; laterDeploy?: boolean; laterConclusion?: string; quiet?: string | null; token?: string;
+    clock?: () => number; during?: (st: State) => void } = {}) => {
+    const temp = mkdtempSync(join(tmpdir(), "backlog-ops-marker-")); temps.push(temp);
+    const write = (kind: string, file: string, raw: string) => {
+      mkdirSync(join(temp, "backlog-ops-bound", kind), { recursive: true });
+      writeFileSync(join(temp, "backlog-ops-bound", kind, file), raw);
+    };
+    write("stop", "private-ingest-readback.json", JSON.stringify({ status: BACKLOG_OPS_STOP_READBACK_STATUS, ...LIVE,
+      createdOn: new Date(stopOn).toISOString(), at: new Date(stopOn + 30_000).toISOString(), sourceCommit: STOP_SHA }));
+    const q = o.quiet === undefined ? quietReceipt({ end: base - 120_000, stopAt: stopOn }) : o.quiet;
+    if (q !== null) write("quiet", "backlog-ops-receipt.json", q);
+    if (o.empty) {
+      write("dry", "backlog-ops-receipt.json", put(receipt("marker-dry", DRY, { ...markerDryOk, sql: "empty" })));
+    } else {
+      write("dry", "backlog-ops-receipt.json", withPair(put(receipt("marker-dry", DRY, markerDryOk)), BACKFILL, FULL));
+      write("backfill", "backlog-ops-receipt.json", put(receipt("backfill-catchup-execute", BACKFILL, { ...catchupOk, revisions: { failed: 0, rows: 4, slot_rows: 4000, merged: 4000 } })));
+      write("full", "backlog-ops-receipt.json", put(receipt("backfill-execute", FULL, { ...fullOk, revisions: { failed: 0, rows: 0, slot_rows: 4000, merged: 4000 } })));
+    }
+    const state: State = { ...LIVE, versionId: o.versionId ?? LIVE.versionId, stopped: o.stopped ?? ORG1, extra: o.extra ?? MIRROR_ON, laterDeploy: o.laterDeploy ?? false, laterConclusion: o.laterConclusion ?? "success" };
+    const cf = cloudflare(state as never);
+    const github = async () => ({ total_count: 1, workflow_runs: state.laterDeploy
+      ? [{ id: 901, display_title: `private-ingest deploy ${STOP_SHA}`, status: "completed", conclusion: state.laterConclusion, created_at: new Date().toISOString() }]
+      : [{ id: Number(STOP), display_title: `private-ingest deploy ${STOP_SHA}`, status: "completed", conclusion: "success", created_at: new Date(created).toISOString() }] });
+    const emptyConf = `MARKER-EXECUTE ${sha} DRY ${DRY} EMPTY-LEDGER STOP ${STOP} QUIET ${QUIET} ATTEST ${scoped} ${ATTEST}`;
+    const env: Record<string, string> = { ...target, ...REARM_ENV,
+      ...dispatchEnv("marker-execute", o.empty ? { BACKLOG_OPS_BACKFILL_RUN: "", BACKLOG_OPS_FULL_BACKFILL_RUN: "", BACKLOG_OPS_CONFIRMATION: emptyConf } : {}),
+      ...(o.empty ? {} : { BACKLOG_OPS_REVISIONS_SINCE_MS: String(SINCE), BACKLOG_OPS_CATCHUP_CREATED_MS: String(CREATED) }),
+      BACKLOG_OPS_ORGS: ORG1, BACKLOG_OPS_STOP_RUN_CREATED_MS: String(created), BACKLOG_OPS_STOP_RUN_UPDATED_MS: String(created + 600_000), BACKLOG_OPS_STOP_RUN_SHA: STOP_SHA,
+      BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: o.token ?? CF_TOKEN, GITHUB_TOKEN: "ghs_fixture", SUPABASE_MIGRATION_OWNER_URL: url,
+      GITHUB_SHA: sha, GITHUB_RUN_ID: "77", RUNNER_TEMP: temp, PATH: "/usr/bin",
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example/x", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req" };
+    let spawned: ChildSpec | null = null;
+    stsCalls = 0;
+    const result = await backlogOpsRun(env, { fetcher, cloudflare: cf.fetcher, github, now: o.clock, runChild: async (c) => {
+      spawned = c;
+      o.during?.(state);
+      return { code: 0, stdout: JSON.stringify(written) + "\n" };
+    } }).then((c) => ({ c }), (e) => ({ refused: (e as { code?: string }).code }));
+    let saved: Record<string, any> | null = null;
+    try { saved = JSON.parse(readFileSync(join(temp, "backlog-ops-out", "backlog-ops-receipt.json"), "utf8")); } catch { /* none */ }
+    return { result, saved, spawned: spawned as ChildSpec | null, cfCalls: cf.calls.length, sts: stsCalls };
+  };
+  const savedLog = console.log;
+  console.log = () => {};
+  try {
+    // Both variants: green, the stop and mirror read twice (before and after the write), the quiet run recorded.
+    for (const empty of [false, true]) {
+      const ok = await run({ empty });
+      expect([ok.result, ok.saved!.exitCode, ok.saved!.stop_in_force, ok.saved!.stop_deploy_run, ok.saved!.quiet_run]).toEqual([{ c: 0 }, 0, true, STOP, QUIET]);
+      expect("reconcile_required" in ok.saved!).toBe(false);
+      expect(ok.saved!.summary).toEqual(written);
+      expect(ok.cfCalls).toBe(4);
+      expect(ok.spawned!.args[0]).toEndWith("scripts/fence-authority-marker.ts");
+      expect(ok.spawned!.args).toContain(empty ? "--empty-ledger" : "--catchup-created-ms");
+      // Neither token reaches the tool, and stop_at is no argv of the marker's.
+      expect(JSON.stringify(ok.spawned)).not.toContain(CF_TOKEN);
+      expect(JSON.stringify(ok.spawned)).not.toContain("ghs_fixture");
+      expect(ok.spawned!.args).not.toContain("--stop-at-ms");
+    }
+    // Refused before any credential (no STS call, no tool): the quiet receipt missing, stale, on another stop, or the token unset.
+    for (const [o, want] of [[{ quiet: null }, "backlog_ops_bound_quiet_missing"],
+      [{ quiet: quietReceipt({ end: base - BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS - 60_000, stopAt: stopOn }) }, "backlog_ops_bound_quiet_stale"],
+      [{ quiet: quietReceipt({ end: base - 120_000, stopAt: stopOn, over: { stop_deploy_run: "665" } }) }, "backlog_ops_bound_quiet_receipt"],
+      [{ quiet: quietReceipt({ end: base - 120_000, stopAt: stopOn, refusal: "backlog_ops_stop_later_deploy" }) }, "backlog_ops_bound_quiet_receipt"],
+      [{ quiet: quietReceipt({ end: base - 120_000, stopAt: stopOn - 1 }) }, "backlog_ops_bound_quiet_stop_at"],
+      [{ quiet: quietReceipt({ end: base - 120_000, stopAt: stopOn, scope: backlogOpsScope({ BACKLOG_OPS_ORGS: ORG2 }).id }) }, "backlog_ops_bound_quiet_scope"],
+      [{ token: "" }, "backlog_ops_stop_live_token"]] as Array<[Parameters<typeof run>[0], string]>) {
+      const r = await run(o);
+      expect([r.result, r.spawned, r.saved, r.sts]).toEqual([{ refused: want }, null, null, 0]);
+    }
+    // Refused right before the write (after the role session): the live stop or the mirror is not what was attested.
+    for (const [o, want] of [[{ stopped: ORG2 }, "backlog_ops_stop_scope"], [{ extra: [] }, "backlog_ops_stop_mirror"],
+      [{ extra: [{ name: "INGEST_S3_FENCE_MIRROR", type: "plain_text", text: "off" }] }, "backlog_ops_stop_mirror"],
+      [{ laterDeploy: true }, "backlog_ops_stop_later_deploy"],
+      // The live Worker still reads as the readback's, but a later deploy attempt exists that ended failed or
+      // cancelled: it may have changed the Worker in between, so marker-execute refuses before the write.
+      [{ laterDeploy: true, laterConclusion: "failure" }, "backlog_ops_stop_later_deploy"],
+      [{ laterDeploy: true, laterConclusion: "cancelled" }, "backlog_ops_stop_later_deploy"]] as Array<[Parameters<typeof run>[0], string]>) {
+      for (const empty of [false, true]) {
+        const r = await run({ ...o, empty });
+        expect([r.result, r.spawned, r.saved]).toEqual([{ refused: want }, null, null]);
+      }
+    }
+    // A superseded deployment (the live version is no longer the readback's) before the write.
+    const superseded = await run({ versionId: "00000000-0000-4000-8000-00000000d0ff" });
+    expect([superseded.result, superseded.spawned, superseded.saved]).toEqual([{ refused: "backlog_ops_stop_superseded" }, null, null]);
+    // Fresh at entry, stale by the spawn: the clock advances past the limit between the entry check and the spawn.
+    let reads = 0;
+    const advancing = () => (reads++ === 0 ? base : base - 120_000 + BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS + 1);
+    const late = await run({ clock: advancing });
+    expect([late.result, late.spawned, late.saved, reads]).toEqual([{ refused: "backlog_ops_bound_quiet_stale" }, null, null, 2]);
+    // After the write: drift is bound into the receipt; the tool's counts are kept and reconciliation required.
+    for (const [during, want] of [[(st: State) => { st.versionId = "00000000-0000-4000-8000-00000000d0ff"; }, "backlog_ops_stop_superseded"],
+      [(st: State) => { st.extra = []; }, "backlog_ops_stop_mirror"], [(st: State) => { st.stopped = ORG2; }, "backlog_ops_stop_scope"],
+      [(st: State) => { st.laterDeploy = true; }, "backlog_ops_stop_later_deploy"]] as Array<[(st: State) => void, string]>) {
+      const r = await run({ during });
+      expect(r.spawned).not.toBeNull();
+      expect([r.result, r.saved!.exitCode, r.saved!.stop_in_force, r.saved!.stop_refused, r.saved!.reconcile_required]).toEqual([{ c: 1 }, 1, false, want, true]);
+      expect(r.saved!.summary).toEqual(written);
+    }
+  } finally {
+    console.log = savedLog;
+    for (const t of temps) rmSync(t, { recursive: true, force: true });
+  }
+});
+
+test("receipts: marker-execute records its stop deploy and quiet run; reconcile_required only on a marker-execute post-write refusal; other modes unchanged", () => {
+  const x = backlogOpsDispatch(dispatchEnv("marker-execute"), true);
+  const r = backlogOpsReceipt(x, "9", 0, JSON.stringify({ mode: "execute", orgs_written: 1 }));
+  expect([r.stop_deploy_run, r.quiet_run, "gate" in r]).toEqual([STOP, QUIET, false]);
+  expect(backlogOpsWithStopInForce(r, null)).toEqual({ ...r, stop_in_force: true });
+  expect(backlogOpsWithStopInForce(r, "backlog_ops_stop_mirror")).toEqual({ ...r, stop_in_force: false, stop_refused: "backlog_ops_stop_mirror", reconcile_required: true, exitCode: 1 });
+  // admission-quiet-dry: as before, never reconcile_required.
+  const q = backlogOpsReceipt(backlogOpsDispatch(dispatchEnv("admission-quiet-dry"), true), "9", 0, JSON.stringify(quietSummary("pass")));
+  expect("reconcile_required" in backlogOpsWithStopInForce(q, "backlog_ops_stop_superseded")).toBe(false);
+  expect("quiet_run" in q).toBe(false);
+  for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "marker-execute" && m !== "admission-quiet-dry")) {
+    const other = backlogOpsReceipt(backlogOpsDispatch(dispatchEnv(mode), true), "9", 0, "{}");
+    expect("stop_deploy_run" in other || "quiet_run" in other).toBe(false);
+    expect(codeSync(() => backlogOpsWithStopInForce(other, null))).toBe("backlog_ops_stop_unexpected");
+  }
+});
+
+test("workflow: marker-execute's quiet_run input, the readback and quiet receipt downloads, and the stop-check tokens for that mode", () => {
+  const yml = readFileSync(fileURLToPath(new URL("../../../" + BACKLOG_OPS_WORKFLOW, import.meta.url)), "utf8");
+  expect(yml).toMatch(/\n      quiet_run:\n        description: [^\n]+\n        type: string\n        default: ""\n/u);
+  expect(yml.match(/BACKLOG_OPS_QUIET_RUN: \$\{\{ inputs\.quiet_run \}\}/gu)?.length).toBe(1);
+  const dl = yml.indexOf("      - name: Download the bound quiet observation's receipt (marker-execute)");
+  expect(dl).toBeGreaterThan(yml.indexOf("id: recheck"));
+  expect(dl).toBeLessThan(yml.indexOf("run: bun scripts/backlog-ops.ts"));
+  expect(yml.slice(dl, dl + 500)).toContain([
+    "        if: inputs.mode == 'marker-execute'",
+    "        uses: actions/download-artifact@v4",
+    "        with:",
+    `          name: ${BACKLOG_OPS_RECEIPT_ARTIFACT}`,
+    "          path: ${{ runner.temp }}/backlog-ops-bound/quiet",
+    "          repository: ${{ github.repository }}",
+    "          run-id: ${{ inputs.quiet_run }}",
+  ].join("\n"));
+  // The confirmation's documented form names STOP and QUIET before ATTEST.
+  expect(yml).toContain("STOP <stop_deploy_run> QUIET <quiet_run> ATTEST <scope id from the marker-dry receipt>");
 });
