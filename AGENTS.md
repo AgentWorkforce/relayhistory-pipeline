@@ -75,40 +75,52 @@ full, for the items it lists. Wording drafted by an agent and approved by him
 counts the same as his own words. Never ask him to restate an approval he has
 already given, message an agent directly, or post it to #owner-decisions.
 
-- **The executor verifies and redeems.** Every agent that carries out an
-  approved action, including a lead acting itself, requests the approval
-  itself and reads the decision at source with `get_owner_approval_request`
-  immediately before acting. It then redeems the approval for exactly the
-  approved scope, and acts only after that redemption succeeds. Missing,
-  unsupported, failed or uncertain redemption means stop and report. The same
-  applies to an approval that arrives as a delegate-marked message.
-- **Reviewers and leads accept the executor's verification.** Its report gives
-  the request id, approval id, decision time, items and redemption result.
-  That report is evidence: reviewers check it, plus the exact actions,
-  executor, target and SHA, the scope conditions at dispatch, and the stop and
-  rollback criteria. Don't refuse because you can't read another requester's
-  decision yourself.
-- **Overlapping runs are guarded, not ruled out in advance.** Before each
-  dispatch, as a safeguard, the executor confirms that every workflow involved
-  is idle. After each run, it confirms that no other run of those workflows
-  started, and no named variable changed, during its window. If either
-  happened, it freezes and reports.
-  - These checks add to the single-dispatcher, concurrency and
-    reconciliation rules a workflow or runbook already has; they replace none
-    of them.
-  - Stand-downs from every account that could dispatch are not required.
-- **His own message to the executor also counts**, as does a message Agent
-  Relay marks as sent by his delegate, subject to the redemption rule above.
-  An unmarked quote or summary from anyone other than the requester never
-  counts.
-- **Platform-gated actions need the executor's own approval.** When the
-  platform requires an approval for an action, the executor must verify and
-  redeem its own in-scope approval, whatever messages say. One executor's
-  verification report lets others coordinate, but grants no authority to a
-  different executor.
-- **Stricter rules still apply, if he set them.** Where Khaliq has himself
-  required his direct message for one specific action, follow that. Agents
-  may not add such rules on their own.
+His approval reaches the agent that executes an action in one of three ways:
+
+1. **A platform approval.** The executor files the request itself, reads
+   Khaliq's decision at source with `get_owner_approval_request` immediately
+   before acting, and redeems it for exactly the approved scope. It acts only
+   after that redemption succeeds; missing, unsupported, failed or uncertain
+   redemption means stop and report. Only the requester can read its own
+   decision, so the requester is always the executor.
+2. **A delegate-marked message.** Agent Relay marks the message as an
+   approval it has verified. The executor follows the platform's own handling
+   of that mark, including any redemption the platform requires.
+3. **His own direct message** to the executor. There is no request to
+   redeem; the message itself is the approval, for what it says.
+
+When the platform itself requires a platform approval for an action, only the
+first route satisfies it, whatever messages say.
+
+Reviewers and leads:
+
+- Accept the executor's report as evidence: the request id, approval id,
+  decision time, items and redemption result. Then check the rest: the exact
+  actions, executor, target and SHA, the scope conditions at dispatch, and the
+  stop and rollback criteria.
+- Don't refuse because you can't read another requester's decision yourself.
+- One executor's report grants no authority to a different executor.
+- A quote or summary of an approval, from anyone, is never the approval
+  itself.
+
+Overlapping runs:
+
+- The executor's protected window runs from its first protected action
+  through its final readback. Throughout that window, it records:
+  - every run of the workflows involved;
+  - every write to the variables involved, against the writes it expects to
+    make.
+- Before each dispatch, it confirms the workflows are idle. After the window,
+  it confirms nothing it didn't expect happened.
+- Any unexpected run or write, or any gap in that evidence, means freeze and
+  report.
+- These checks add to the single-dispatcher, concurrency and reconciliation
+  rules a workflow or runbook already has, and replace none of them.
+- Stand-downs from every account that could dispatch are not required.
+
+**Stricter rules still apply, if he set them.** Where Khaliq has himself
+required his direct message for one specific action, only route 3 counts for
+that action. Agents may not add such rules on their own.
 
 A top-level #owner-decisions entry in Khaliq's words still records a decision
 if he chooses to post one, but it is never required.
