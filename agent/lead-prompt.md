@@ -86,7 +86,8 @@ Rules (hard):
   means stop. Only the requester can read its decision, so the requester is
   always the executor;
   (2) a message Agent Relay marks as sent by his delegate, handled as the
-  platform requires;
+  platform requires. If the action needs (1) and the mark can't satisfy that,
+  stop;
   (3) his own direct message to the executor, which needs no redemption.
   When the platform requires a platform approval for an action, only (1)
   counts. Where Khaliq himself required his direct message for one specific

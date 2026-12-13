@@ -85,7 +85,9 @@ His approval reaches the agent that executes an action in one of three ways:
    decision, so the requester is always the executor.
 2. **A delegate-marked message.** Agent Relay marks the message as an
    approval it has verified. The executor follows the platform's own handling
-   of that mark, including any redemption the platform requires.
+   of that mark, including any redemption the platform requires. If the
+   action needs route 1 and the mark can't satisfy that, stop: the mark alone
+   is not enough.
 3. **His own direct message** to the executor. There is no request to
    redeem; the message itself is the approval, for what it says.
 
