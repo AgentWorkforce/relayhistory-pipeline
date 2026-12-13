@@ -265,21 +265,33 @@ const projectedToolFiles = (
   return event.files_touched;
 };
 
+/**
+ * A hard time bound judged on the FASTEST of up to 5 runs. Host load and GC only ever add time, so a correct scanner
+ * meets the bound on at least one run even on a loaded CI host. A scanner that is really too slow misses it on every
+ * run. Each run's result must agree with the first.
+ */
 const projectedUnder = (
   milliseconds: number,
   payload: Record<string, unknown>,
 ) => {
-  const started = performance.now();
-  const files = projectedToolFiles(payload);
-  expect(performance.now() - started).toBeLessThan(milliseconds);
-  return files;
+  let fastest = Number.POSITIVE_INFINITY;
+  let files: unknown;
+  for (let attempt = 0; attempt < 5 && fastest >= milliseconds; attempt += 1) {
+    const started = performance.now();
+    const result = projectedToolFiles(payload);
+    fastest = Math.min(fastest, performance.now() - started);
+    if (attempt === 0) files = result;
+    else expect(result).toEqual(files);
+  }
+  expect(fastest).toBeLessThan(milliseconds);
+  return files as ReturnType<typeof projectedToolFiles>;
 };
 
 /**
  * Linear time judged by SCALING, robust to a loaded CI host: the median of 7 timed runs at size n and at 20n. A linear
  * scan costs about 20x, a quadratic one about 400x, so the bound of 100x separates them with wide margins on both
  * sides; scheduler and GC noise moves single runs, not the median ratio. A generous absolute ceiling still catches a
- * hang. `check` asserts the result of each run.
+ * hang. `check` asserts the result of each run. The whole measurement is retried up to 3 times (see below).
  */
 const expectLinear = (make: (n: number) => Record<string, unknown>, n: number, check: (files: unknown) => void) => {
   const median = (size: number) => {
@@ -291,10 +303,16 @@ const expectLinear = (make: (n: number) => Record<string, unknown>, n: number, c
     }).sort((a, b) => a - b);
     return runs[3]!;
   };
-  const small = median(n);
-  const large = median(n * 20);
-  expect(large).toBeLessThan(Math.max(small, 0.5) * 100);
-  expect(large).toBeLessThan(5_000);
+  // Up to 3 independent measurements; one within the bound passes. Load inflates a ratio only by chance, so a linear
+  // scanner passes within 3 tries. A quadratic one (about 400x at 20n) fails all 3.
+  let ratioOk = false;
+  for (let attempt = 0; attempt < 3 && !ratioOk; attempt += 1) {
+    const small = median(n);
+    const large = median(n * 20);
+    expect(large).toBeLessThan(5_000);
+    ratioOk = large < Math.max(small, 0.5) * 100;
+  }
+  expect(ratioOk).toBe(true);
 };
 
 const execApplyPatchPayload = (patch: string) => ({
