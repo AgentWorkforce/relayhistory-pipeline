@@ -896,6 +896,22 @@ export function bufferLockBusyDeletionAllowed(
     proposedEnv?.INGEST_BUFFER_LOCK_BUSY === undefined &&
     live === "on";
 }
+/**
+ * The only plan that may unbind INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER (rollback of the marker-driven HTTP
+ * stop to off): the candidate profile omits httpAdmissionStoppedByMarker, no value is proposed, and the live
+ * value is exactly "true" (strict, no trim or case folding, as worker.ts and the release guard read it). The
+ * static per-org list INGEST_HTTP_ADMISSION_STOPPED_ORGS has no unbind and stays refused.
+ */
+export function httpAdmissionStoppedByMarkerDeletionAllowed(
+  sessionIngest: CloudflareStageInputs["sessionIngest"],
+  currentEnv: Record<string, unknown> | undefined,
+  proposedEnv: Record<string, unknown> | undefined,
+): boolean {
+  const live = currentEnv?.INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER;
+  return sessionIngest.httpAdmissionStoppedByMarker === undefined &&
+    proposedEnv?.INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER === undefined &&
+    live === "true";
+}
 export function assertOperatorSnapshot(
   snapshot: any,
   input: CloudflareStageInputs,
@@ -1061,6 +1077,11 @@ export function assertOperatorSnapshot(
             if (!bufferLockBusyDeletionAllowed(input.sessionIngest, currentEnv, proposedEnv))
               refuse("native_binding_target");
             deletedValue = currentEnv.INGEST_BUFFER_LOCK_BUSY;
+          } else if (b.sid === "INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER") {
+            // Rolling the marker-driven HTTP stop back to off: only a strict live "true".
+            if (!httpAdmissionStoppedByMarkerDeletionAllowed(input.sessionIngest, currentEnv, proposedEnv))
+              refuse("native_binding_target");
+            deletedValue = currentEnv.INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER;
           } else {
             refuse("native_binding_target");
           }

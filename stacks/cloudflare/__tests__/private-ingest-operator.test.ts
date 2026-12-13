@@ -10,6 +10,7 @@ import {
   advertisedMaxRecordsDeletionAllowed,
   inflightLeaseDeletionAllowed,
   bufferLockBusyDeletionAllowed,
+  httpAdmissionStoppedByMarkerDeletionAllowed,
   retainedOperatorPlan,
   requireStateAuthority,
   operatorStateUrl,
@@ -75,7 +76,7 @@ const tools = {
     nativeBindingsSha256: "f".repeat(64),
   };
 const digest = (v: string) => createHash("sha256").update(v).digest("hex");
-async function actualPlanProof(declared: "canonical" | "buffered" | "admission" | "admission-default" | "admission-drain" | "custody" | "custody-shadow" | "custody-shadow-drain" | "frozen-receipt" | "neon-exit" | "advertised" | "inflight" | "buffer-busy") {
+async function actualPlanProof(declared: "canonical" | "buffered" | "admission" | "admission-default" | "admission-drain" | "custody" | "custody-shadow" | "custody-shadow-drain" | "frozen-receipt" | "neon-exit" | "advertised" | "inflight" | "buffer-busy" | "marker-stop") {
   // "admission": buffered + asyncAdmission "on" (the three admission resources and two more bindings).
   // "admission-default": buffered with asyncAdmission OMITTED, which resolves to "on" (same as "admission").
   // "admission-drain": buffered + asyncAdmission "drain" (same resources, the var says drain).
@@ -86,6 +87,7 @@ async function actualPlanProof(declared: "canonical" | "buffered" | "admission" 
   // "advertised": buffered + explicit asyncAdmission "off" + advertisedMaxRecords 120 (one more plain-text binding).
   // "inflight": buffered + explicit asyncAdmission "off" + inflightLease "on" (one more plain-text binding).
   // "buffer-busy": buffered + explicit asyncAdmission "off" + bufferLockBusy "on" (one more plain-text binding).
+  // "marker-stop": buffered + explicit asyncAdmission "off" + httpAdmissionStoppedByMarker (one more plain-text binding).
   const mode = declared === "canonical" ? "canonical" : "buffered";
   const neonExit = declared === "neon-exit";
   const shadowDrain = declared === "custody-shadow-drain", shadow = declared === "custody-shadow" || shadowDrain;
@@ -94,21 +96,23 @@ async function actualPlanProof(declared: "canonical" | "buffered" | "admission" 
   const advertised = declared === "advertised";
   const inflight = declared === "inflight";
   const bufferBusy = declared === "buffer-busy";
+  const markerStop = declared === "marker-stop";
   const frozenReceipt = declared === "frozen-receipt", custody = declared === "custody" || shadow || frozenReceipt || neonExit;
-  const bindingCount = (admission ? 17 : mode === "buffered" ? 15 : 13) + (custody ? 1 : 0) + (frozenReceipt ? 1 : 0) + (neonExit ? 1 : 0) + (advertised ? 1 : 0) + (inflight ? 1 : 0) + (bufferBusy ? 1 : 0);
+  const bindingCount = (admission ? 17 : mode === "buffered" ? 15 : 13) + (custody ? 1 : 0) + (frozenReceipt ? 1 : 0) + (neonExit ? 1 : 0) + (advertised ? 1 : 0) + (inflight ? 1 : 0) + (bufferBusy ? 1 : 0) + (markerStop ? 1 : 0);
   const input = {
     ...baseInput,
     sessionIngest: {
       ...baseInput.sessionIngest,
       ...(declared === "admission" ? { asyncAdmission: "on" as const } : {}),
       ...(declared === "admission-drain" ? { asyncAdmission: "drain" as const } : {}),
-      ...(declared === "buffered" || advertised || inflight || bufferBusy || custody ? { asyncAdmission: shadowDrain ? "drain" as const : "off" as const } : {}),
+      ...(declared === "buffered" || advertised || inflight || bufferBusy || markerStop || custody ? { asyncAdmission: shadowDrain ? "drain" as const : "off" as const } : {}),
       ...(custody ? { custodySource: shadow ? "shadow" as const : "frozen-supabase" as const } : {}),
       ...(frozenReceipt ? { syncAdmissionFrozenReceipt: "on" as const } : {}),
       ...(neonExit ? { neonExit: "on" as const } : {}),
       ...(advertised ? { advertisedMaxRecords: 120 } : {}),
       ...(inflight ? { inflightLease: "on" as const } : {}),
       ...(bufferBusy ? { bufferLockBusy: "on" as const } : {}),
+      ...(markerStop ? { httpAdmissionStoppedByMarker: true as const } : {}),
       ...(mode === "buffered"
         ? {
             acceptanceMode: "buffered" as const,
@@ -804,6 +808,92 @@ async function actualPlanProof(declared: "canonical" | "buffered" | "admission" 
         expect(() => assertOperatorSnapshot(at(swapped), omitted)).toThrow("native_binding_target");
       }
     }
+    if (markerStop) {
+      const SID = "INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER";
+      const rowsOf = native.native.resources, worker = rowsOf["session-ingest"];
+      const markerBinding = worker.bindings.find((b: any) => b.sid === SID);
+      expect(markerBinding.data.bindings[0]).toEqual({ type: "plain_text", name: SID, text: "true" });
+      expect(worker.props.env[SID]).toBe("true");
+      const { [SID]: _marker, ...unbindEnv } = worker.props.env;
+      const { httpAdmissionStoppedByMarker: _flag, ...withoutMarker } = input.sessionIngest as any;
+      const omitted = { ...input, sessionIngest: withoutMarker };
+      // Rollback to off: live (state) has "true", the candidate omits it, so the plan deletes the binding.
+      const unbindWorker = {
+        ...worker,
+        action: "update",
+        props: { ...worker.props, env: unbindEnv },
+        state: { status: "updated", props: worker.props },
+        bindings: worker.bindings.map((b: any) => b === markerBinding ? { ...b, action: "delete" } : b),
+      };
+      const at = (w: any) => ({ ...native, native: { ...native.native, resources: { ...rowsOf, "session-ingest": w } } });
+      const withLive = (w: any, live: unknown) => ({ ...w, state: { ...w.state, props: {
+        ...w.state.props, env: { ...w.state.props.env, [SID]: live } } } });
+      const withDeleted = (w: any, value: unknown) => ({ ...w, bindings: w.bindings.map((b: any) =>
+        b.sid !== SID ? b : { ...b, data: { bindings: [value] } }) });
+      // Admitted: one delete beyond the candidate's expected inventory, pinned to the live text "true".
+      const admitted = assertOperatorSnapshot(at(unbindWorker), omitted);
+      expect(admitted).toHaveLength(bindingCount);
+      expect(admitted.find((e) => e.sid === SID)).toEqual({
+        sid: SID, action: "delete", target: { type: "plain_text", name: SID, text: "true" },
+      });
+      expect(admitted.filter((e) => e.action === "delete")).toHaveLength(1);
+      // The candidate profile still sets the marker stop: the inventory no longer matches, or (with a
+      // retained row for it as well) the delete names an expected binding.
+      const keeps = { ...input, sessionIngest: { ...withoutMarker, httpAdmissionStoppedByMarker: true } };
+      expect(() => assertOperatorSnapshot(at(unbindWorker), keeps)).toThrow("native_binding_inventory");
+      expect(() => assertOperatorSnapshot(at({ ...unbindWorker, bindings: [...unbindWorker.bindings, {
+        sid: SID, action: "update", data: { bindings: [{ type: "plain_text", name: SID, text: "true" }] },
+      }] }), keeps)).toThrow("native_binding_target");
+      // The proposed env still carries the variable (any value).
+      expect(() => assertOperatorSnapshot(at({ ...unbindWorker, props: worker.props }), omitted)).toThrow("native_binding_target");
+      for (const proposed of ["false", ""])
+        expect(() => assertOperatorSnapshot(at({ ...unbindWorker, props: { ...worker.props,
+          env: { ...unbindEnv, [SID]: proposed } } }), omitted)).toThrow("native_binding_target");
+      // Live text other than exactly "true"; the deleted binding is forged to match so only the live-value
+      // check can refuse.
+      for (const live of ["TRUE", "True", " true", "true ", "on", "1", "false", "", 1, true, null, undefined]) {
+        expect(() => assertOperatorSnapshot(at(withDeleted(withLive(unbindWorker, live), {
+          type: "plain_text", name: SID, text: live })), omitted)).toThrow("native_binding_target");
+      }
+      // The native binding differs from the live "true".
+      for (const value of [
+        { type: "secret_text", name: SID, text: "true" },
+        { type: "plain_text", name: "FOREIGN", text: "true" },
+        { type: "plain_text", name: "INGEST_HTTP_ADMISSION_STOPPED_ORGS", text: "true" },
+        { type: "plain_text", name: SID, text: "false" },
+        { type: "plain_text", name: SID, text: "TRUE" },
+        { type: "plain_text", name: SID, text: true },
+        { type: "plain_text", name: SID, text: "true", extra: "x" },
+      ])
+        expect(() => assertOperatorSnapshot(at(withDeleted(unbindWorker, value)), omitted)).toThrow("native_binding_target");
+      // An extra data key on the delete row.
+      expect(() => assertOperatorSnapshot(at({ ...unbindWorker, bindings: unbindWorker.bindings.map((b: any) =>
+        b.sid !== SID ? b : { ...b, data: { ...b.data, shim: "x" } }) }), omitted)).toThrow("native_binding_target");
+      // The Worker resource row must be an update.
+      for (const action of ["create", "noop"])
+        expect(() => assertOperatorSnapshot(at({ ...unbindWorker, action }), omitted)).toThrow("native_binding_target");
+      // A second deletion in the same plan, each one admissible on its own, refuses on the single-delete limit.
+      for (const [sid, text] of [["INGEST_BUFFER_LOCK_BUSY", "on"], ["INGEST_INFLIGHT_LEASE", "on"]] as const) {
+        const second = {
+          ...unbindWorker,
+          state: { ...unbindWorker.state, props: { ...unbindWorker.state.props, env: {
+            ...unbindWorker.state.props.env, [sid]: text } } },
+          bindings: [...unbindWorker.bindings, { sid, action: "delete",
+            data: { bindings: [{ type: "plain_text", name: sid, text }] } }],
+        };
+        expect(() => assertOperatorSnapshot(at(second), omitted)).toThrow("native_binding_inventory");
+      }
+      // The static stop list keeps no unbind: a delete of INGEST_HTTP_ADMISSION_STOPPED_ORGS still refuses by name.
+      const orgs = "INGEST_HTTP_ADMISSION_STOPPED_ORGS";
+      const foreign = {
+        ...worker,
+        action: "update",
+        state: { status: "updated", props: { ...worker.props, env: { ...worker.props.env, [orgs]: "true" } } },
+        bindings: [...worker.bindings, { sid: orgs, action: "delete",
+          data: { bindings: [{ type: "plain_text", name: orgs, text: "true" }] } }],
+      };
+      expect(() => assertOperatorSnapshot(at(foreign), input)).toThrow("native_binding_target");
+    }
     if (custody && !frozenReceipt && !neonExit) {
       const rowsOf = native.native.resources, worker = rowsOf["session-ingest"];
       const custodyBinding = worker.bindings.find((b: any) => b.sid === "INGEST_CUSTODY_SOURCE");
@@ -1009,7 +1099,7 @@ async function actualPlanProof(declared: "canonical" | "buffered" | "admission" 
     await rm(dir, { recursive: true, force: true });
   }
 }
-test.each(["canonical", "buffered", "admission", "admission-default", "admission-drain", "custody", "custody-shadow", "custody-shadow-drain", "frozen-receipt", "neon-exit", "advertised", "inflight", "buffer-busy"] as const)(
+test.each(["canonical", "buffered", "admission", "admission-default", "admission-drain", "custody", "custody-shadow", "custody-shadow-drain", "frozen-receipt", "neon-exit", "advertised", "inflight", "buffer-busy", "marker-stop"] as const)(
   "actual original four-resource declaration %s uses authenticated HTTP state and retained plan",
   actualPlanProof,
 );
@@ -1497,6 +1587,26 @@ test("the retained plan unbinds INGEST_INFLIGHT_LEASE only for an omitted candid
   for (const value of ["On", "ON", "Observe", "OBSERVE", " on", "on ", "observe\t", "off", "true", "1", "", 0, 1, null, undefined])
     expect(inflightLeaseDeletionAllowed(profile(), live(value), {})).toBe(false);
   expect(inflightLeaseDeletionAllowed(profile(), undefined, {})).toBe(false);
+});
+test("the retained plan unbinds INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER only for an omitted candidate value, nothing proposed and a live exactly true", () => {
+  const profile = (extra: Record<string, unknown> = {}) =>
+    ({ ...baseInput.sessionIngest, ...extra }) as any;
+  const live = (value: unknown) => ({ INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER: value });
+  expect(httpAdmissionStoppedByMarkerDeletionAllowed(profile(), live("true"), {})).toBe(true);
+  expect(httpAdmissionStoppedByMarkerDeletionAllowed(profile(), live("true"), undefined)).toBe(true);
+  // The candidate profile still carries the marker stop (any value).
+  for (const mode of [true, "true", false])
+    expect(httpAdmissionStoppedByMarkerDeletionAllowed(profile({ httpAdmissionStoppedByMarker: mode }), live("true"), {})).toBe(false);
+  // The binding is present in the proposed environment (any value).
+  for (const proposed of ["true", "false", ""])
+    expect(httpAdmissionStoppedByMarkerDeletionAllowed(profile(), live("true"), live(proposed))).toBe(false);
+  // Live text other than exactly "true": no trim, no case folding, no other value; absent or non-string.
+  for (const value of ["TRUE", "True", " true", "true ", "true\n", "false", "on", "1", "", 1, true, null, undefined])
+    expect(httpAdmissionStoppedByMarkerDeletionAllowed(profile(), live(value), {})).toBe(false);
+  expect(httpAdmissionStoppedByMarkerDeletionAllowed(profile(), undefined, {})).toBe(false);
+  expect(httpAdmissionStoppedByMarkerDeletionAllowed(profile(), {}, {})).toBe(false);
+  // Only its own variable counts: a live INGEST_HTTP_ADMISSION_STOPPED_ORGS is not it.
+  expect(httpAdmissionStoppedByMarkerDeletionAllowed(profile(), { INGEST_HTTP_ADMISSION_STOPPED_ORGS: "true" }, {})).toBe(false);
 });
 test("the retained plan unbinds INGEST_BUFFER_LOCK_BUSY only for an omitted candidate value, nothing proposed and a live exactly on", () => {
   const profile = (extra: Record<string, unknown> = {}) =>
