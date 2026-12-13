@@ -225,6 +225,17 @@ unbind refuses `native_binding_target`.
   independent of `INGEST_BUFFER_LOCK_BUSY`: removing the BUSY var leaves a rendered RETRY var as it is, and a
   second failure then answers 503 again.
 
+- `INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER` rollback (the marker-driven HTTP stop back to off): unset (or
+  empty) `PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER`, then plan and deploy, no code change. The plan
+  shows one `unbind` of `INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER`, which the operator
+  (`httpAdmissionStoppedByMarkerDeletionAllowed`) admits only when the candidate profile omits
+  `httpAdmissionStoppedByMarker`, the proposed Worker environment has no such var, the live value is exactly
+  `true` (no trim, no case folding), the deleted native binding is the `plain_text` binding of that name with
+  that exact text, the plan updates the Worker, and every other Worker binding in the plan is `noop`: a
+  create or update riding along, even one matching the candidate, refuses `native_binding_target`. The
+  readback then requires the binding absent (a stale `true` refuses `private_ingest_live_unknown_flag`). The static per-org list
+  `INGEST_HTTP_ADMISSION_STOPPED_ORGS` has no unbind and stays as it is.
+
 The operator admits at most one unbind per plan (`native_binding_inventory`). Each supported unbind is its
 own plan, deploy and readback of the live Worker; a following unbind is planned only from the live state
 that deploy produced, never two in one plan.

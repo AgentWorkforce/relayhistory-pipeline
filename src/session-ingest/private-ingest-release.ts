@@ -289,8 +289,10 @@ function overlapShape(profile: Record<string, unknown>): string | undefined {
  *                             (turns batches are tracked, never refused).
  * Removing a rendered cutover var is a binding deletion in the plan, which the operator admits only through its
  * reviewed delete allowlist (scripts/private-ingest-operator.ts). Of these controls that covers bufferLockBusy,
- * advertisedMaxRecords and inflightLease, each under its own conditions; every other one (bufferLockRetry,
- * claimTimeoutBusy, claimLockWaitMs and lockRetryBudgetMs included) refuses native_binding_target when removed.
+ * advertisedMaxRecords, inflightLease and httpAdmissionStoppedByMarker, each under its own conditions (the
+ * marker-stop unbind only as the sole binding change: every other Worker binding noop); every other one
+ * (httpAdmissionStoppedOrgs, bufferLockRetry, claimTimeoutBusy, claimLockWaitMs and lockRetryBudgetMs included)
+ * refuses native_binding_target when removed.
  * These controls are never tracked in config/cloudflare/private-ingest-production.json (public repository): CI supplies them
  * from the protected environment's variables (privateIngestCutoverFromEnv), as it supplies kmsKeyArn.
  */
