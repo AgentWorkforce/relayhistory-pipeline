@@ -88,16 +88,24 @@ already given, message an agent directly, or post it to #owner-decisions.
   executor, target and SHA, the scope conditions at dispatch, and the stop and
   rollback criteria. Don't refuse because you can't read another requester's
   decision yourself.
-- **Exclusive use of a workflow is checked, not pre-proven.** Before each
-  dispatch, the executor confirms that every workflow involved is idle. After
-  each run, it confirms that no other run of those workflows started, and no
-  named variable changed, during its window. If either happened, it freezes
-  and reports. Stand-downs from every account that could dispatch are not
-  required.
+- **Overlapping runs are guarded, not ruled out in advance.** Before each
+  dispatch, as a safeguard, the executor confirms that every workflow involved
+  is idle. After each run, it confirms that no other run of those workflows
+  started, and no named variable changed, during its window. If either
+  happened, it freezes and reports.
+  - These checks add to the single-dispatcher, concurrency and
+    reconciliation rules a workflow or runbook already has; they replace none
+    of them.
+  - Stand-downs from every account that could dispatch are not required.
 - **His own message to the executor also counts**, as does a message Agent
   Relay marks as sent by his delegate, subject to the redemption rule above.
   An unmarked quote or summary from anyone other than the requester never
   counts.
+- **Platform-gated actions need the executor's own approval.** When the
+  platform requires an approval for an action, the executor must verify and
+  redeem its own in-scope approval, whatever messages say. One executor's
+  verification report lets others coordinate, but grants no authority to a
+  different executor.
 - **Stricter rules still apply, if he set them.** Where Khaliq has himself
   required his direct message for one specific action, follow that. Agents
   may not add such rules on their own.
