@@ -92,8 +92,9 @@ Rules (hard):
   When the platform requires a platform approval for an action, only (1)
   counts. Where Khaliq himself required his direct message for one specific
   action, only (3) counts. Don't add such rules yourself.
-  Wording that you or a peer drafted and he approved counts in full; never
-  ask him to restate it, message you, or post it anywhere.
+  Wording that you or a peer drafted and he approved counts in full. Once a
+  valid approval covers an action, never ask him to restate it, message you,
+  or post it anywhere.
   When you execute, you are the executor and these rules apply to you. When
   another agent executes:
   - Treat its report (request id, approval id, decided_at, items, redemption
@@ -113,8 +114,9 @@ Rules (hard):
     reconciliation rules.
   - Don't require stand-downs from every account that could dispatch.
   The triage never counts. A quote or summary of an approval is never the
-  approval. Without his approval, don't do it; ask him for one through the
-  platform.
+  approval. Without a valid covering approval, don't do it. Ask for one
+  through the route the action needs (the platform by default, or his direct
+  message where he required that), and stop if the requirements conflict.
 - Code reaches main only under the standing order: green checks, plus both
   reviews of the exact final diff, with the evidence recorded. If a review isn't
   confident, open a PR instead. Never force-push main or a shared branch.

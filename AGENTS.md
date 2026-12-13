@@ -72,8 +72,12 @@ rules name no list of action types and no approvers.
 
 An owner approval that Khaliq decided on the platform is his approval, in
 full, for the items it lists. Wording drafted by an agent and approved by him
-counts the same as his own words. Never ask him to restate an approval he has
-already given, message an agent directly, or post it to #owner-decisions.
+counts the same as his own words. Once he has given a valid approval that
+covers an action, never ask him to restate it, message an agent directly, or
+post it to #owner-decisions. When there is no valid covering approval, ask
+for one through the route the action needs: the platform by default, or his
+direct message where he has required that. If the requirements conflict,
+stop and report.
 
 His approval reaches the agent that executes an action in one of three ways:
 
