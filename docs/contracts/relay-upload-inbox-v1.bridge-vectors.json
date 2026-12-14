@@ -120,6 +120,40 @@
       "valid": false
     },
     {
+      "name": "revision backfill pending",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "pending",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1800000000000
+      },
+      "valid": false
+    },
+    {
+      "name": "ownership backfill pending",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "pending",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1800000000000
+      },
+      "valid": false
+    },
+    {
       "name": "control mirror off",
       "orgId": "org-a",
       "doc": {

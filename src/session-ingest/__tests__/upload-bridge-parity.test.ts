@@ -8,7 +8,9 @@
  * "What it does", steps 2, 4 and 5):
  *   - its body is the old desktop's own zstd frame byte for byte, or the request re-framed as zstd, and with no
  *     zstd encoder in the runtime that frame is RAW blocks (inbox-bridge.ts rawZstdFrame, identical to raw-chunks.ts);
- *   - it carries no Content-Encoding (a deliberate deviation from contract section 2);
+ *   - it carries no Content-Encoding (a deliberate deviation from contract section 2). The store abstraction used
+ *     here keeps no Content-Encoding field at all, so this file proves only that promotion never depends on one
+ *     (the consumer reads with response-content-encoding=identity); the header itself is pinned in relayhistory-cloud;
  *   - its witness `exp` is 14 days by default and may be up to 30 (not relay-control's short lifetime);
  *   - its witness seq is the privacy-journal seq read before the body, never cached.
  * Each case below runs the hosted promote path (the upload-admission Lambda over the S3 ledger, no SQL) once with
@@ -101,9 +103,10 @@ async function put(store: ObjectStore, shape: Shape, batchId: string, records: H
   const exp = o.exp ?? Math.floor(T0 / 1000) + (shape === "desktop" ? 3600 : 14 * DAY_S);
   const key = uploadObjectKey(uploadKeyPrefix({ keyRoot: ROOT, ...TENANT }), { originId: "origin-1", batchId, objectSha256Hex: uploadObjectSha256Hex(bytes), witnessSeq: seq });
   const witness = encodeUploadWitness(KEY, { v: 1, org: TENANT.orgId, ws: TENANT.workspaceId, user: o.witnessUser ?? TENANT.userId, seq, exp });
-  // The desktop's PUT carries Content-Encoding: zstd (contract section 2). The store keeps no such field, and the
-  // consumer must not read one: the bridge's object, which has none, must decode the same way.
-  await store.put(objectKey(key), bytes, { metadata: { "relay-witness": witness }, contentType: "application/zstd" });
+  // Both PUT Content-Type: application/json (contract section 2; inbox-bridge.ts putCreateOnly). The desktop adds
+  // Content-Encoding: zstd and the bridge does not; this store abstraction keeps no Content-Encoding, so the two
+  // objects differ here only in their bytes and witness, which is what promotion reads.
+  await store.put(objectKey(key), bytes, { metadata: { "relay-witness": witness }, contentType: "application/json" });
   return key;
 }
 
@@ -189,7 +192,7 @@ async function decisions(c: Consumer, key: string, batchIds: string[], recordIds
   const revisions: Record<string, unknown> = {};
   for (const id of recordIds) {
     const k = keys.revisions("origin-1", id);
-    revisions[id] = (await exists(c.store, k)) ? ((await readJson(c.store, k)).records[id] ?? null)?.slice(0, 3) ?? null : null;
+    revisions[id] = (await exists(c.store, k)) ? (await readJson(c.store, k)).records[id] ?? null : null;
   }
   // The canonical layout: every key and every object's content (what the read API and indexer serve), normalized.
   const canonical: [string, string][] = [];
@@ -318,6 +321,10 @@ describe("bridge parity: a bridged upload is promoted exactly as a direct deskto
       return { res, ...(await decisions(c, key, ["batch-1"], ["r1", "r2"])) };
     });
     expect(desktop.res).toEqual({ batchItemFailures: [] });
+    expect(desktop).toMatchObject({ inboxKept: false, status: { state: "admitted" }, outcome: { state: "admitted" }, batches: { "batch-1": { state: "committed" } } });
+    // The enabled session's record is stored and indexed; the disabled one's leaves no revision to forget later.
+    expect((desktop.revisions.r1 as unknown[])[0]).toBe(1);
+    expect(desktop.revisions.r2).toBeNull();
     expect(desktop.canonical.filter(([k]) => k.endsWith("/manifest.json"))).toHaveLength(1);
     expect(desktop.canonical.some(([k]) => k.includes("sess-2"))).toBe(false);
     expect(bridge).toEqual(desktop);
@@ -333,8 +340,14 @@ describe("bridge parity: a bridged upload is promoted exactly as a direct deskto
       const res = await c.deliver(second);
       return { res, before, after: await decisions(c, second, ["batch-1", "batch-2"], ["r1"]) };
     });
+    // batch-2 reaches a terminal admitted decision (a stale record is acknowledged, not retried or refused),
+    // and the full revision tuple (revision, revisionId, digest, sessionKey, epoch, resets) is the higher one's.
+    expect(desktop.res).toEqual({ batchItemFailures: [] });
+    expect(desktop.after).toMatchObject({ inboxKept: false, status: { state: "admitted" }, outcome: { state: "admitted", code: "replay_fast" },
+      batches: { "batch-2": { state: "committed" } } });
     expect(desktop.after.revisions.r1).toEqual(desktop.before.revisions.r1);
     expect((desktop.after.revisions.r1 as unknown[])[0]).toBe(2);
+    expect(desktop.after.revisions.r1 as unknown[]).toHaveLength(6);
     expect(desktop.after.canonical).toEqual(desktop.before.canonical);
     expect(bridge).toEqual(desktop);
   });
@@ -385,6 +398,17 @@ describe("bridge parity: a bridged upload is promoted exactly as a direct deskto
     });
     expect(expired.desktop).toMatchObject({ stored: { state: "refused", code: "upload_witness_expired" }, canonical: [] });
     expect(expired.bridge).toEqual(expired.desktop);
+
+    // Control: valid at the PUT, expired by the time the consumer reads it. Judged at the PUT, so it admits.
+    const late = await parity(async (c, shape) => {
+      await writeAuthority(c.store);
+      c.setLastModified(T0 - 2 * 3600_000);
+      const key = await put(c.store, shape, "batch-1", TWO(), { exp: Math.floor((T0 - 3600_000) / 1000) });
+      const res = await c.deliver(key);
+      return { res, ...(await decisions(c, key, ["batch-1"], ["r1", "r2"])) };
+    });
+    expect(late.desktop).toMatchObject({ res: { batchItemFailures: [] }, status: { state: "admitted" }, batches: { "batch-1": { state: "committed" } } });
+    expect(late.bridge).toEqual(late.desktop);
   });
 
   test("an object past the 14-day read deadline is acknowledged expired and left for the inbox lifecycle, on both", async () => {

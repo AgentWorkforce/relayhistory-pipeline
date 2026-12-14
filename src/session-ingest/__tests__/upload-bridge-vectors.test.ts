@@ -31,9 +31,23 @@ describe("bridge vectors: markers", () => {
       expect(validOrgFenceAuthority(m.doc) && (m.doc as { orgId?: unknown }).orgId === m.orgId).toBe(m.valid);
     });
   }
-  test("the set covers a valid marker and at least one refusal per required field", () => {
-    expect(BV.markers.filter((m) => m.valid)).toHaveLength(1);
-    expect(BV.markers.length).toBeGreaterThanOrEqual(12);
+  test("coverage by field: for every marker field, a vector differing from the valid one in that field alone is refused", () => {
+    const valids = BV.markers.filter((m) => m.valid);
+    expect(valids).toHaveLength(1);
+    const valid = valids[0]!.doc as Record<string, unknown>;
+    const fields = Object.keys(valid);
+    // The marker's whole shape: the org it is stored under plus every fence-authority field (ledger-s3.ts AUTHORITY_FIELDS).
+    expect(fields.sort()).toEqual(["controlMirror", "fenceBackfill", "orgId", "ownershipBackfill", "rearmSweeper", "revisionBackfill", "revisionLayout", "v", "workerHttpAdmission", "writtenAtMs"]);
+    for (const field of fields) {
+      const single = BV.markers.filter((m) => {
+        const doc = m.doc as Record<string, unknown> | null;
+        if (!doc || typeof doc !== "object" || Array.isArray(doc)) return false;
+        const keys = Object.keys(doc);
+        return keys.length === fields.length && fields.every((k) => k in doc) && fields.every((k) => (k === field) !== (JSON.stringify(doc[k]) === JSON.stringify(valid[k])));
+      });
+      expect(single.length, `no single-field vector for ${field}`).toBeGreaterThan(0);
+      expect(single.every((m) => !m.valid)).toBe(true);
+    }
   });
 });
 
