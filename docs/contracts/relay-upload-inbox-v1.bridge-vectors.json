@@ -446,6 +446,88 @@
         "ordered": "e1:5"
       },
       "seq": null
+    },
+    {
+      "name": "ordered maxVersion with leading zeros",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": [],
+        "ordered": {
+          "epoch": "e1",
+          "maxVersion": "05"
+        }
+      },
+      "seq": 4
+    },
+    {
+      "name": "ordered maxVersion 19 digits",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": [],
+        "ordered": {
+          "epoch": "e1",
+          "maxVersion": "9999999999999999999"
+        }
+      },
+      "seq": 4
+    },
+    {
+      "name": "ordered maxVersion 20 digits",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": [],
+        "ordered": {
+          "epoch": "e1",
+          "maxVersion": "11111111111111111111"
+        }
+      },
+      "seq": null
+    },
+    {
+      "name": "ordered epoch not a string",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": [],
+        "ordered": {
+          "epoch": 1,
+          "maxVersion": "5"
+        }
+      },
+      "seq": null
+    },
+    {
+      "name": "pending startMs fractional",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [
+          {
+            "id": "o:e1:5",
+            "startMs": 1.5
+          }
+        ],
+        "ambiguous": []
+      },
+      "seq": null
+    },
+    {
+      "name": "extra top-level key",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": [],
+        "note": "kept"
+      },
+      "seq": 4
     }
   ],
   "rawZstdFrames": [
