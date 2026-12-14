@@ -1,0 +1,69 @@
+/**
+ * The relayhistory-cloud inbox bridge re-implements three pipeline checks (inbox-bridge.ts validOrgMarker,
+ * journalSeq, rawZstdFrame). docs/contracts/relay-upload-inbox-v1.bridge-vectors.json records what the PIPELINE
+ * decides for each case; this file proves the fixture against the pipeline's own code, and relayhistory-cloud pins
+ * its copies to a verbatim copy of the fixture. A change to any of these checks here must update the fixture,
+ * which then fails the bridge's test until the bridge follows.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { zstdDecompressSync } from "node:zlib";
+import { rawZstdFrame } from "@rhc/lib/pipeline/raw-chunks.ts";
+import { objectKey } from "../../shared/vendor.ts";
+import { journalKey, witnessPrivacyJournal } from "../async-admission.ts";
+import { validOrgFenceAuthority } from "../ledger-s3.ts";
+import { TENANT, scratchStore } from "./support.ts";
+
+const BV = JSON.parse(readFileSync(join(import.meta.dir, "../../../docs/contracts/relay-upload-inbox-v1.bridge-vectors.json"), "utf8")) as {
+  markers: { name: string; orgId: string; doc: unknown; valid: boolean }[];
+  journals: { name: string; doc: unknown; seq: number | null }[];
+  rawZstdFrames: { name: string; char: string; length: number; frameBytes: number; frameSha256: string; frameHex?: string }[];
+};
+const ROOT = "96bulls";
+const cleanups: (() => void)[] = [];
+afterEach(() => cleanups.splice(0).forEach((f) => f()));
+
+describe("bridge vectors: markers", () => {
+  for (const m of BV.markers) {
+    test(`${m.name}: ${m.valid ? "selects" : "does not select"} the org`, () => {
+      expect(validOrgFenceAuthority(m.doc) && (m.doc as { orgId?: unknown }).orgId === m.orgId).toBe(m.valid);
+    });
+  }
+  test("the set covers a valid marker and at least one refusal per required field", () => {
+    expect(BV.markers.filter((m) => m.valid)).toHaveLength(1);
+    expect(BV.markers.length).toBeGreaterThanOrEqual(12);
+  });
+});
+
+describe("bridge vectors: privacy journals (the witness seq)", () => {
+  for (const j of BV.journals) {
+    test(`${j.name}: ${j.seq === null ? "refused (privacy_journal_invalid)" : `seq ${j.seq}`}`, async () => {
+      const s = scratchStore();
+      cleanups.push(s.done);
+      await s.store.put(objectKey(journalKey(ROOT, TENANT)), new TextEncoder().encode(JSON.stringify(j.doc)), { contentType: "application/json" });
+      const read = witnessPrivacyJournal(s.store, ROOT, TENANT);
+      if (j.seq === null) await expect(read).rejects.toThrow("privacy_journal_invalid");
+      else expect(await read).toBe(j.seq);
+    });
+  }
+  test("an absent journal is seq 0 (the bridge counts absence as 0 too)", async () => {
+    const s = scratchStore();
+    cleanups.push(s.done);
+    expect(await witnessPrivacyJournal(s.store, ROOT, TENANT)).toBe(0);
+  });
+});
+
+describe("bridge vectors: raw zstd frames", () => {
+  for (const f of BV.rawZstdFrames) {
+    test(`${f.name}: the pipeline's rawZstdFrame builds the same bytes, and the consumer's decoder reads them back`, () => {
+      const input = new TextEncoder().encode(f.char.repeat(f.length));
+      const frame = rawZstdFrame(input);
+      expect(frame.byteLength).toBe(f.frameBytes);
+      expect(createHash("sha256").update(frame).digest("hex")).toBe(f.frameSha256);
+      if (f.frameHex !== undefined) expect(Buffer.from(frame).toString("hex")).toBe(f.frameHex);
+      expect(Buffer.from(zstdDecompressSync(frame)).equals(Buffer.from(input))).toBe(true);
+    });
+  }
+});

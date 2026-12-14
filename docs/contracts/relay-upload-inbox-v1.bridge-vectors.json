@@ -1,0 +1,490 @@
+{
+  "contract": "relay-upload-inbox-v1 bridge vectors",
+  "note": "Pipeline-owned truth for the relayhistory-cloud old-desktop inbox bridge, which re-implements these checks (packages/relayhistory/src/lib/inbox-bridge.ts validOrgMarker, journalSeq, rawZstdFrame). Pinned here by src/session-ingest/__tests__/upload-bridge-vectors.test.ts against ledger-s3.ts validOrgFenceAuthority, async-admission.ts witnessPrivacyJournal and raw-chunks.ts rawZstdFrame; relayhistory-cloud copies this file verbatim into its test fixtures and pins its copies to it. markers: valid = the marker selects the org (shape valid and orgId equal to the org). journals: seq = the witness seq the consumer reads; null = the consumer refuses the journal (privacy_journal_invalid, a retry), so the bridge must refuse it too (503) and never mint a witness from it. rawZstdFrames: the input is `char` repeated `length` times (UTF-8); the frame must hash to frameSha256 and decode to the input.",
+  "markers": [
+    {
+      "name": "valid",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1800000000000
+      },
+      "valid": true
+    },
+    {
+      "name": "other org",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-b",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1800000000000
+      },
+      "valid": false
+    },
+    {
+      "name": "no orgId (the deployment-wide shape)",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1800000000000
+      },
+      "valid": false
+    },
+    {
+      "name": "64-shard revision layout",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "64",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1800000000000
+      },
+      "valid": false
+    },
+    {
+      "name": "revisionLayout missing",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1800000000000
+      },
+      "valid": false
+    },
+    {
+      "name": "worker HTTP admission on",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "on",
+        "writtenAtMs": 1800000000000
+      },
+      "valid": false
+    },
+    {
+      "name": "fence backfill pending",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "pending",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1800000000000
+      },
+      "valid": false
+    },
+    {
+      "name": "control mirror off",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "off",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1800000000000
+      },
+      "valid": false
+    },
+    {
+      "name": "rearm sweeper not live",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "dark",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1800000000000
+      },
+      "valid": false
+    },
+    {
+      "name": "extra key",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1800000000000,
+        "extra": true
+      },
+      "valid": false
+    },
+    {
+      "name": "v 2",
+      "orgId": "org-a",
+      "doc": {
+        "v": 2,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1800000000000
+      },
+      "valid": false
+    },
+    {
+      "name": "writtenAtMs 0",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 0
+      },
+      "valid": false
+    },
+    {
+      "name": "writtenAtMs fractional",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": 1.5
+      },
+      "valid": false
+    },
+    {
+      "name": "writtenAtMs string",
+      "orgId": "org-a",
+      "doc": {
+        "v": 1,
+        "orgId": "org-a",
+        "fenceBackfill": "complete",
+        "revisionBackfill": "complete",
+        "ownershipBackfill": "complete",
+        "controlMirror": "on",
+        "rearmSweeper": "live",
+        "revisionLayout": "4096",
+        "workerHttpAdmission": "off",
+        "writtenAtMs": "1800000000000"
+      },
+      "valid": false
+    },
+    {
+      "name": "array",
+      "orgId": "org-a",
+      "doc": [
+        {
+          "v": 1,
+          "orgId": "org-a",
+          "fenceBackfill": "complete",
+          "revisionBackfill": "complete",
+          "ownershipBackfill": "complete",
+          "controlMirror": "on",
+          "rearmSweeper": "live",
+          "revisionLayout": "4096",
+          "workerHttpAdmission": "off",
+          "writtenAtMs": 1800000000000
+        }
+      ],
+      "valid": false
+    },
+    {
+      "name": "null",
+      "orgId": "org-a",
+      "doc": null,
+      "valid": false
+    }
+  ],
+  "journals": [
+    {
+      "name": "empty v3",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": []
+      },
+      "seq": 4
+    },
+    {
+      "name": "seq 0",
+      "doc": {
+        "v": 3,
+        "seq": 0,
+        "pending": [],
+        "ambiguous": []
+      },
+      "seq": 0
+    },
+    {
+      "name": "pending control",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [
+          {
+            "id": "o:e1:5",
+            "startMs": 1800000000000
+          }
+        ],
+        "ambiguous": []
+      },
+      "seq": 4
+    },
+    {
+      "name": "ambiguous id",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": [
+          "o:e1:4"
+        ]
+      },
+      "seq": 4
+    },
+    {
+      "name": "ordered epoch",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": [],
+        "ordered": {
+          "epoch": "e1",
+          "maxVersion": "5"
+        }
+      },
+      "seq": 4
+    },
+    {
+      "name": "v 2",
+      "doc": {
+        "v": 2,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": []
+      },
+      "seq": null
+    },
+    {
+      "name": "negative seq",
+      "doc": {
+        "v": 3,
+        "seq": -1,
+        "pending": [],
+        "ambiguous": []
+      },
+      "seq": null
+    },
+    {
+      "name": "fractional seq",
+      "doc": {
+        "v": 3,
+        "seq": 1.5,
+        "pending": [],
+        "ambiguous": []
+      },
+      "seq": null
+    },
+    {
+      "name": "pending not an array",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": {},
+        "ambiguous": []
+      },
+      "seq": null
+    },
+    {
+      "name": "pending entry without startMs",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [
+          {
+            "id": "o:e1:5"
+          }
+        ],
+        "ambiguous": []
+      },
+      "seq": null
+    },
+    {
+      "name": "pending entry id not a string",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [
+          {
+            "id": 5,
+            "startMs": 1
+          }
+        ],
+        "ambiguous": []
+      },
+      "seq": null
+    },
+    {
+      "name": "ambiguous entry not a string",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": [
+          4
+        ]
+      },
+      "seq": null
+    },
+    {
+      "name": "ordered maxVersion not decimal",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": [],
+        "ordered": {
+          "epoch": "e1",
+          "maxVersion": "x"
+        }
+      },
+      "seq": null
+    },
+    {
+      "name": "ordered maxVersion a number",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": [],
+        "ordered": {
+          "epoch": "e1",
+          "maxVersion": 5
+        }
+      },
+      "seq": null
+    },
+    {
+      "name": "ordered not an object",
+      "doc": {
+        "v": 3,
+        "seq": 4,
+        "pending": [],
+        "ambiguous": [],
+        "ordered": "e1:5"
+      },
+      "seq": null
+    }
+  ],
+  "rawZstdFrames": [
+    {
+      "name": "empty",
+      "char": "",
+      "length": 0,
+      "frameBytes": 12,
+      "frameSha256": "aae1cbcc6b556fece00326a1dcfacab532967ed31b498b1e5754eb3c48b43d7a",
+      "frameHex": "28b52ffda000000000010000"
+    },
+    {
+      "name": "one byte",
+      "char": "x",
+      "length": 1,
+      "frameBytes": 13,
+      "frameSha256": "75baff479e06665337ecb9b58c6275a22217d262103fd5404ed8b492b96689d9",
+      "frameHex": "28b52ffda00100000009000078"
+    },
+    {
+      "name": "one full block",
+      "char": "a",
+      "length": 131072,
+      "frameBytes": 131084,
+      "frameSha256": "f1a01758c4b3de9c148e369ea2b342bf057986c147ff0fc48de56e5daff1a34b"
+    },
+    {
+      "name": "one block plus one byte",
+      "char": "b",
+      "length": 131073,
+      "frameBytes": 131088,
+      "frameSha256": "74db72a6f12ed6fe19114cbd49c20204b61d19dfd99fefcee436cb58c9f27836"
+    },
+    {
+      "name": "three blocks",
+      "char": "c",
+      "length": 262151,
+      "frameBytes": 262169,
+      "frameSha256": "a1b1e46459eccd20bf85dd17b5f779a815ee82e13e442bda63091ad31a48a554"
+    }
+  ]
+}

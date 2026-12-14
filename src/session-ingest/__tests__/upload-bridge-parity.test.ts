@@ -7,7 +7,7 @@
  * The bridge's object differs from a desktop's in four ways (relayhistory-cloud docs/delivery-inbox-bridge.md,
  * "What it does", steps 2, 4 and 5):
  *   - its body is the old desktop's own zstd frame byte for byte, or the request re-framed as zstd, and with no
- *     zstd encoder in the runtime that frame is RAW blocks (inbox-bridge.ts rawZstdFrame, replicated below);
+ *     zstd encoder in the runtime that frame is RAW blocks (inbox-bridge.ts rawZstdFrame, identical to raw-chunks.ts);
  *   - it carries no Content-Encoding (a deliberate deviation from contract section 2);
  *   - its witness `exp` is 14 days by default and may be up to 30 (not relay-control's short lifetime);
  *   - its witness seq is the privacy-journal seq read before the body, never cached.
@@ -24,6 +24,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bu
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
+import { rawZstdFrame } from "@rhc/lib/pipeline/raw-chunks.ts";
 import { objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
 import type { HistoryExportRecord } from "../vendor/delivery/delivery-contracts.ts";
 import { TENANT, batch, record, scratchStore } from "./support.ts";
@@ -72,31 +73,9 @@ afterAll(() => { for (const k of Object.keys(ENV)) { if (saved[k] === undefined)
 const cleanups: (() => void)[] = [];
 afterEach(() => { cleanups.splice(0).forEach((f) => f()); sqlCalls.length = 0; });
 
-// ---- the bridge's framing, replicated from relayhistory-cloud inbox-bridge.ts (rawZstdFrame) ----
-
-const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd];
+// The bridge's no-encoder framing is the pipeline's own rawZstdFrame byte for byte: relay-upload-inbox-v1.bridge-vectors.json
+// pins both (upload-bridge-vectors.test.ts here, the vectors test in relayhistory-cloud there).
 const MAX_RAW_BLOCK = 128 * 1024;
-/** One zstd frame of raw blocks: what the bridge stores when its runtime has no zstd encoder. */
-function rawZstdFrame(input: Uint8Array): Uint8Array {
-  const blocks = Math.max(1, Math.ceil(input.byteLength / MAX_RAW_BLOCK));
-  const out = new Uint8Array(4 + 1 + 4 + blocks * 3 + input.byteLength);
-  out.set(ZSTD_MAGIC, 0);
-  out[4] = 0xa0; // Frame_Header_Descriptor: FCS 4 bytes, Single_Segment.
-  new DataView(out.buffer).setUint32(5, input.byteLength, true);
-  let o = 9;
-  for (let b = 0; b < blocks; b++) {
-    const start = b * MAX_RAW_BLOCK;
-    const size = Math.min(MAX_RAW_BLOCK, input.byteLength - start);
-    const header = (b === blocks - 1 ? 1 : 0) | (size << 3);
-    out[o] = header & 0xff;
-    out[o + 1] = (header >>> 8) & 0xff;
-    out[o + 2] = (header >>> 16) & 0xff;
-    o += 3;
-    out.set(input.subarray(start, start + size), o);
-    o += size;
-  }
-  return out;
-}
 
 // ---- the two writers ----
 
