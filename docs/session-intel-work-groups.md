@@ -7,7 +7,10 @@ The existing [workspace view](session-intel-workspace-api.md) retains its own co
 
 The self-host service, hosted Lambda and read Worker register the route behind
 `READ_API_WORK_GROUPS_ENABLED=true` (exact string). Off returns the standard 501 envelope with reason
-`work_groups_disabled`. On still returns 404 `work_groups_not_configured` until both the storage reader and a
+`work_groups_disabled`. A second, route-specific allowlist, `READ_API_WORK_GROUPS_WORKSPACES`, is also required:
+unset or blank admits no workspace, `*` admits every workspace, and otherwise it is a comma-separated workspace
+list. This is independent of the shared `READ_API_DIRECTORY_WORKSPACES` canary and is rechecked before every first
+or continuation SQL read; a denied workspace gets 501 `work_groups_workspace_not_enabled`. On still returns 404 `work_groups_not_configured` until both the storage reader and a
 cursor signing key are present. The key is secret material: `work_groups_cursor_key` in the read API secret or the
 Worker secret binding `READ_API_WORK_GROUPS_CURSOR_KEY`, at least 32 UTF-8 bytes; it is never a stack input or a
 committed value. Invalid or authorization-stale cursors return 409; expired cursors return 410.

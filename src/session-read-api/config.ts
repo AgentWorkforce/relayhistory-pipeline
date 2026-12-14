@@ -45,6 +45,8 @@ export const READ_API_ADVISORY_INSTANCE_ENABLED = "READ_API_ADVISORY_INSTANCE_EN
 export const READ_API_SESSION_INTEL_ENABLED = "READ_API_SESSION_INTEL_ENABLED";
 /** Exactly "true": GET /v1/session-intel/work-groups; anything else = 501 `work_groups_disabled`. */
 export const READ_API_WORK_GROUPS_ENABLED = "READ_API_WORK_GROUPS_ENABLED";
+/** Work-groups-only workspace allowlist. Unset/blank = none; "*" = every workspace; else comma-separated ids. */
+export const READ_API_WORK_GROUPS_WORKSPACES = "READ_API_WORK_GROUPS_WORKSPACES";
 
 /**
  * READ_API_OUTPUT_BACKEND / READ_API_DIGEST_BACKEND: unset or "" = "clickhouse" (the default,
