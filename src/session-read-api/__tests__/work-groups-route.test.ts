@@ -95,6 +95,8 @@ describe("GET /v1/session-intel/work-groups", () => {
     workspaces.clear();
     const denied = await get(app, `${PATH}&cursor=${encodeURIComponent(first.body.nextCursor)}`);
     expect([denied.response.status, denied.body.error.reason]).toEqual([501, "work_groups_workspace_not_enabled"]);
+    const malformed = await get(app, `${PATH}&cursor=invalid`);
+    expect([malformed.response.status, malformed.body.error.reason]).toEqual([501, "work_groups_workspace_not_enabled"]);
     expect(memory.calls).toHaveLength(1);
   });
 

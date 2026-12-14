@@ -9,11 +9,18 @@ The self-host service, hosted Lambda and read Worker register the route behind
 `READ_API_WORK_GROUPS_ENABLED=true` (exact string). Off returns the standard 501 envelope with reason
 `work_groups_disabled`. A second, route-specific allowlist, `READ_API_WORK_GROUPS_WORKSPACES`, is also required:
 unset or blank admits no workspace, `*` admits every workspace, and otherwise it is a comma-separated workspace
-list. This is independent of the shared `READ_API_DIRECTORY_WORKSPACES` canary and is rechecked before every first
-or continuation SQL read; a denied workspace gets 501 `work_groups_workspace_not_enabled`. On still returns 404 `work_groups_not_configured` until both the storage reader and a
-cursor signing key are present. The key is secret material: `work_groups_cursor_key` in the read API secret or the
+list. Both the route-specific list and the shared `READ_API_DIRECTORY_WORKSPACES` canary must admit the workspace.
+The route checks both on every page before decoding the cursor or querying SQL. The work-groups list denies
+with 501 `work_groups_workspace_not_enabled`. An admitted request returns 404 `work_groups_not_configured`
+until both the storage reader and a cursor signing key are present.
+The key is secret material: `work_groups_cursor_key` in the read API secret or the
 Worker secret binding `READ_API_WORK_GROUPS_CURSOR_KEY`, at least 32 UTF-8 bytes; it is never a stack input or a
 committed value. Invalid or authorization-stale cursors return 409; expired cursors return 410.
+
+Set the list with `transcriptStore.sessionReadApi.workGroupsWorkspaces` on AWS or
+`work_groups_workspaces` in the hosted Worker deploy workflow. An omitted Worker input preserves
+the live list on normal redeploys, and `off` clears it. To carry the list through the workflow's
+no-live-read analysis recovery, supply it explicitly.
 
 The producer is `SERVICE=work-groups-producer`, independently off unless
 `WORK_GROUPS_PRODUCER_ENABLED=true`. Even then, it requires the effective M3-1 `work_groups` control for each

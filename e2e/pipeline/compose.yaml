@@ -29,6 +29,7 @@ services:
     environment:
       READ_API_COORDINATION_ADVISORIES_ENABLED: "true"
       READ_API_WORK_GROUPS_ENABLED: "true"
+      READ_API_WORK_GROUPS_WORKSPACES: ws_a
       RELAYHISTORY_READ_API_SECRET: '{"supabase_url":"postgresql://bulls96_read_api:${E2E_READ_PASSWORD:?}@db:5432/postgres","work_groups_cursor_key":"e2e-work-groups-cursor-key-32-bytes-only"}'
   work-groups-producer:
     <<: *services-image

@@ -48,6 +48,11 @@ export const READ_API_WORK_GROUPS_ENABLED = "READ_API_WORK_GROUPS_ENABLED";
 /** Work-groups-only workspace allowlist. Unset/blank = none; "*" = every workspace; else comma-separated ids. */
 export const READ_API_WORK_GROUPS_WORKSPACES = "READ_API_WORK_GROUPS_WORKSPACES";
 
+/** Valid nonempty deploy input: a single wildcard or comma-separated workspace IDs. */
+export function isWorkGroupsWorkspaceList(raw: string): boolean {
+  return raw.trim() === "*" || raw.split(",").every((id) => /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id.trim()));
+}
+
 /**
  * READ_API_OUTPUT_BACKEND / READ_API_DIGEST_BACKEND: unset or "" = "clickhouse" (the default,
  * today's behaviour); exactly "clickhouse" or "postgres"; anything else refuses to start.

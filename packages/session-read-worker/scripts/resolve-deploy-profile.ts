@@ -10,6 +10,7 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { isWorkGroupsWorkspaceList, READ_API_WORK_GROUPS_WORKSPACES } from "../../../src/session-read-api/config.ts";
 import { TENANT_KEY_BASE } from "../../../stacks/aws/tenants.ts";
 import { ANALYSIS_ADMIT_BINDING, CONTROL_HEAD_BINDING, parseCanaryWorkspaces, RAW_STORE_OTHER_READS_VAR, RAW_STORE_VARS, renderDeployConfig, RenderError, type RenderInputs } from "./render-deploy-config.ts";
 
@@ -258,6 +259,24 @@ function liveDirectory(version: Version): string {
   return directoryValue(matches[0].text);
 }
 
+/** Empty input preserves the live list. "off" explicitly removes the binding. */
+function resolveWorkGroupsWorkspaces(env: Environment, version?: Version): Record<string, string> {
+  const input = env.WORK_GROUPS_WORKSPACES_INPUT ?? "";
+  const requested = input.trim();
+  const bindings = version?.resources?.bindings;
+  if (version) need(Array.isArray(bindings), "Live version has no binding inventory; cannot resolve work_groups_workspaces");
+  const matches = bindings?.filter((b) => b.name === READ_API_WORK_GROUPS_WORKSPACES) ?? [];
+  const live = matches[0];
+  need(matches.length <= 1 && (!live || (live.type === "plain_text" && typeof live.text === "string")),
+    `Live ${READ_API_WORK_GROUPS_WORKSPACES} is ambiguous or not plain text`);
+  const liveText = typeof live?.text === "string" ? live.text : undefined;
+  const value = requested ? (requested === "off" ? "" : input) : liveText;
+  if (value === undefined) return {};
+  need(!/[\u0000-\u001f\u007f]/.test(value) && (!value.trim() || isWorkGroupsWorkspaceList(value)),
+    'work_groups_workspaces must be off, "*" or comma-separated workspace IDs');
+  return { WORK_GROUPS_WORKSPACES: value };
+}
+
 /** Refuse collateral changes instead of guessing how to preserve an unrelated binding. */
 export function unchangedOtherSettings(version: Version, template: string, env: Environment): void {
   const rendered = ts.parseConfigFileTextToJson("rendered.jsonc", renderDeployConfig(template, profileInputs(env)));
@@ -271,6 +290,8 @@ export function unchangedOtherSettings(version: Version, template: string, env: 
     if (env[key] === "on") vars[name] = "true";
   }
   const managed = new Set<string>([...Object.values(VARIABLES), ...Object.values(FLAGS).map(([name]) => name)]);
+  // The allowlist is validated and either kept or explicitly replaced by resolveWorkGroupsWorkspaces.
+  managed.add(READ_API_WORK_GROUPS_WORKSPACES);
   // analysis=disable is the explicit removal of the flag and the binding (unchangedAnalysisSettings).
   if (env.ANALYSIS === "disable") for (const name of [SUMMARY_FLAGS.ANALYSIS, ANALYSIS_ADMIT_BINDING]) managed.add(name);
   // The raw-store vars render while summary_fallback or analysis is on and are compared like any
@@ -369,7 +390,7 @@ export async function resolveProfile(input: Environment, template: string, get: 
     need(!explicit.OWNER_BUFFERED_WORKSPACES, `${mode} cannot change the workspace allowlist`);
     const { id, version } = await readLive(get);
     const live = preservedProfile(version);
-    resolved = { ...live, ...(mode === "profile" ? committedOverLive(live, profile!) : {}), ...otherReadsKey(rawStoreOtherReads(version, env)), PRESERVED_READER_VERSION: id };
+    resolved = { ...live, ...(mode === "profile" ? committedOverLive(live, profile!) : {}), ...otherReadsKey(rawStoreOtherReads(version, env)), ...resolveWorkGroupsWorkspaces(env, version), PRESERVED_READER_VERSION: id };
     const directory = requestedDirectory(env);
     need(directory === undefined || directory === resolved.DIRECTORY_WORKSPACES, "Directory input/environment differs from live; choose explicit owner_buffered=on/off to change the directory list");
     unchangedOtherSettings(version, template, { ...env, ...resolved });
@@ -386,18 +407,19 @@ export async function resolveProfile(input: Environment, template: string, get: 
       // Nor can it tell whether summary_fallback=on would introduce the raw store (and with it
       // timing, turns and metadata reads), so that combination is refused.
       need(!rendersRawStore(env), "summary_fallback=on needs the live raw-store check, which break-glass (explicit owner_buffered with a directory and analysis=disable) skips; dispatch without the directory input");
-      resolved = { OWNER_BUFFERED: mode, ...children, DIRECTORY_WORKSPACES: directory };
+      resolved = { OWNER_BUFFERED: mode, ...children, DIRECTORY_WORKSPACES: directory, ...resolveWorkGroupsWorkspaces(env) };
     } else {
       // Otherwise explicit mode renders its inputs without the profile/preserve comparison, but
       // still reads live for the analysis guard, so an owner_buffered=on/off dispatch never
-      // silently drops a live analysis flag or ANALYSIS_ADMIT binding. With a directory given,
-      // the version read here is not pinned (no PRESERVED_READER_VERSION).
+      // silently drops a live analysis flag or ANALYSIS_ADMIT binding.
       const { id, version } = await readLive(get);
       unchangedAnalysisSettings(version, env);
       const otherReads = otherReadsKey(rawStoreOtherReads(version, env));
-      if (directory === undefined) {
-        resolved = { OWNER_BUFFERED: mode, ...children, DIRECTORY_WORKSPACES: liveDirectory(version), ...otherReads, PRESERVED_READER_VERSION: id };
-      } else resolved = { OWNER_BUFFERED: mode, ...children, DIRECTORY_WORKSPACES: directory, ...otherReads };
+      const allowlist = resolveWorkGroupsWorkspaces(env, version);
+      resolved = { OWNER_BUFFERED: mode, ...children, DIRECTORY_WORKSPACES: directory ?? liveDirectory(version), ...otherReads, ...allowlist };
+      if (directory === undefined || (allowlist.WORK_GROUPS_WORKSPACES !== undefined && !env.WORK_GROUPS_WORKSPACES_INPUT?.trim())) {
+        resolved.PRESERVED_READER_VERSION = id;
+      }
     }
   }
   // Use the same validation as the real render: no weaker second interpretation of privacy flags.
@@ -412,7 +434,7 @@ export async function checkPreservedVersion(env: Environment, get: (path: string
 }
 
 export function workflowEnvironment(resolved: Record<string, string>): string {
-  const allowed = new Set([...Object.keys(VARIABLES), ...Object.keys(FLAGS), "RAW_STORE_OTHER_READS", "PRESERVED_READER_VERSION"]);
+  const allowed = new Set([...Object.keys(VARIABLES), ...Object.keys(FLAGS), "WORK_GROUPS_WORKSPACES", "RAW_STORE_OTHER_READS", "PRESERVED_READER_VERSION"]);
   return Object.entries(resolved).map(([key, value]) => {
     need(allowed.has(key) && !/[\r\n\u0000]/.test(value), "Unsafe workflow environment value");
     return `${key}=${value}\n`;
