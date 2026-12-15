@@ -24,7 +24,7 @@
 # Single authoritative executor: GitHub variables and secrets have no compare-and-set, so exclusivity cannot be
 # enforced there. The runner therefore runs on ONE designated host only (DIRECT_S3_EXECUTOR_HOST must equal this host's
 # short name; the runbook names it) and everything that mutates the shared settings is serialized by host-level state
-# under a FIXED path ($HOME/.agent-tmp/direct-s3-executor, independent of DIRECT_S3_STATE): an atomic lock for every
+# under a FIXED path (/var/tmp/relayhistory-direct-s3-executor, independent of DIRECT_S3_STATE): an atomic lock for every
 # invocation, and the one OPEN cohort (scope/sha) that alone may mutate until its cleanup closes it. The pre-write
 # updated_at re-check and the read-back remain as detectors of any outside edit; outside edits are not allowed.
 # Before any side effect a phase records its intent; a replay refuses until `record` reconciles it.
@@ -104,13 +104,17 @@ ME_CHAIN="$SCOPE/$SHA $STATE/chain"
 
 log() { echo "$(date -u +%FT%TZ) $SCOPE ${SHA:0:12} $PHASE $*" >> "$STATE/journal.txt"; echo "$*"; }
 get() { { grep -m1 "^$1=" "$CHAIN" || true; } | cut -d= -f2-; }
-put() { [ -z "$(get "$1")" ] || die "chain already records $1=$(get "$1") for this scope and sha"; echo "$1=$2" >> "$CHAIN"; }
+put() { [ -z "$(get "$1")" ] || die "chain already records $1=$(get "$1") for this scope and sha"; drop "$1_not_sent"; echo "$1=$2" >> "$CHAIN"; }
 # begin <key>: before any side effect. Refuses a replay (result already recorded) and an unreconciled earlier attempt
 # (intent recorded, no result: it may have acted, e.g. a dispatch that created a run but reported failure).
 begin() {
   [ -z "$(get "$1")" ] || die "chain already records $1=$(get "$1"): $PHASE already done for this scope and sha"
   [ -z "$(get "$1_intent")" ] || die "an earlier $PHASE attempt may have acted ($1_intent recorded, no result): inspect it, then 'record $1 <run id>' or 'record $1 none'"
   echo "$1_intent=$(date -u +%FT%TZ)" >> "$CHAIN"
+  # Until dispatch() is about to send its request, this attempt provably dispatched nothing: every pre-send failure
+  # (a stop-list write or read-back, a moved main, a queued run, a confirmation read) leaves '<key>_not_sent', which
+  # 'record <key> none' accepts without a 4xx. Only dispatch() removes it, immediately before the request.
+  echo "$1_not_sent=1" >> "$CHAIN"
   CUR_KEY=$1
 }
 CUR_KEY=""
@@ -177,9 +181,7 @@ run_title() { case "$1" in "$BACKLOG") echo "backlog ops $2 $SHA" ;; "$INGEST") 
 DISPATCHED=""
 dispatch() {
   local wf=$1 mode=$2; shift 2
-  # Until the request is actually sent, this attempt provably dispatched nothing: a pre-dispatch refusal (main moved,
-  # a queued run) leaves '<key>_not_sent', which 'record <key> none' accepts without a 4xx.
-  [ -n "$CUR_KEY" ] && echo "${CUR_KEY}_not_sent=1" >> "$CHAIN"
+  # begin() recorded '<key>_not_sent'; it stays through these last pre-dispatch checks (main moved, a queued run).
   need_main
   need_idle_all   # again, immediately before this dispatch: a run queued since the phase's first check (e.g. during the
                   # stop-list write) must not be replaced by it
@@ -342,6 +344,10 @@ set_stop_list() { # $1 = add|remove; writes the variable, re-reads it, keeps the
   else next=$(printf '%s\n' "$cur" | grep -v '^$' | grep -vxF -f <(printf '%s\n' "$ORGS") || true); fi
   want=$(printf '%s\n' "$next" | grep -v '^$' | paste -sd, - || true)
   [ "${#want}" -le "$STOP_LIST_MAX_BYTES" ] || die "stop list would be ${#want} bytes (cap $STOP_LIST_MAX_BYTES): unstop earlier cohorts first"
+  # Never write an empty list (backstop; unstop-plan refuses this before its intent): the operator admits no unbind of
+  # INGEST_HTTP_ADMISSION_STOPPED_ORGS, so the plan would refuse AFTER the variable was emptied, leaving config that
+  # no longer matches the live Worker and every later ingest plan refusing.
+  [ -n "$want" ] || die "$1 would empty $STOP_VAR: the operator admits no unbind of the Worker's stop list; the cohort stays stopped (its markers carry the stop)"
   printf '%s' "$raw" > "$STATE/stop-list-before-$1"
   # No compare-and-set exists for GitHub variables. On the single executor no other runner writes; this re-check, right
   # before the write, catches any other edit since the read (to API latency); the read-back catches one after it.
@@ -360,6 +366,11 @@ stopped_count() {
 }
 need_all_stopped() { local c; c=$(stopped_count) || die "cannot read $STOP_VAR"; [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" = "$N" ] || die "$1 ($c of $N cohort orgs on $STOP_VAR)"; }
 need_none_stopped() { local c; c=$(stopped_count) || die "cannot read $STOP_VAR"; [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" = 0 ] || die "$1 ($c of $N cohort orgs still on $STOP_VAR)"; }
+# How many distinct live stop-list entries are NOT in this cohort (what an unstop would leave). A failed read stops.
+others_stopped_count() {
+  local raw; raw=$(env_var "$STOP_VAR") || exit 1
+  LC_ALL=C comm -23 <(printf '%s' "$raw" | tr ',' '\n' | grep -v '^$' | LC_ALL=C sort -u) <(printf '%s\n' "$ORGS") | grep -c . || true
+}
 
 # The stop deploy must still be what serves. The ingest workflow can change the Worker before it fails, so ANY later
 # deploy run (in progress, failed or cancelled included) disqualifies it. The live check itself is the latest quiet
@@ -451,11 +462,15 @@ marker-execute)
     -f confirmation="MARKER-EXECUTE $SHA DRY $ARG EMPTY-LEDGER STOP $(get stop_deploy) QUIET $q ATTEST $SCOPE $ATTEST_CLAUSE"
   await "$DISPATCHED" marker-execute
   verify_marker execute "$DISPATCHED"; put marker_execute "$DISPATCHED"
-  log "markers written=$(rf "$STATE/marker-execute-$DISPATCHED.json" orgs_written) present=$(rf "$STATE/marker-execute-$DISPATCHED.json" orgs_present); next: unstop-plan" ;;
+  log "markers written=$(rf "$STATE/marker-execute-$DISPATCHED.json" summary.orgs_written) present=$(rf "$STATE/marker-execute-$DISPATCHED.json" summary.orgs_present); next: unstop-plan" ;;
 unstop-plan)
   need marker_execute; verify_marker execute "$(get marker_execute)"
   need_dispatcher; need_main; need_idle "$INGEST"; own_open
   [ "$(env_var $BY_MARKER_VAR)" = true ] || die "$BY_MARKER_VAR is not true: removing the cohort would reopen SQL admission for marked orgs"
+  # Before the intent: an unstop that would empty the list cannot deploy (no operator unbind of the stop list), so it
+  # is refused with nothing recorded and nothing written. The cohort stays stopped; its markers carry the stop anyway.
+  o=$(others_stopped_count) || die "cannot read $STOP_VAR"
+  [[ "$o" =~ ^[0-9]+$ ]] && [ "$o" -gt 0 ] || die "unstop would empty $STOP_VAR ($o other orgs on it): the operator admits no unbind of the Worker's stop list; leave this cohort stopped and run cleanup"
   begin unstop_plan
   set_stop_list remove
   dispatch "$INGEST" plan; await "$DISPATCHED" unstop-plan; put unstop_plan "$DISPATCHED"
@@ -492,7 +507,7 @@ record)
   case "$key" in
     scope_set|cleanup)
       [ "$val" = none ] || die "record $key takes only 'none' (the phase is idempotent: rerun it)"
-      drop "${key}_intent"
+      drop "${key}_intent"; drop "${key}_not_sent"
       log "intent for $key cleared; rerun the phase"; exit 0 ;;
     stop_plan|unstop_plan) wf=$INGEST mode=plan tag=${key//_/-} ;;
     stop_deploy|unstop_deploy) wf=$INGEST mode=deploy tag=${key//_/-} ;;

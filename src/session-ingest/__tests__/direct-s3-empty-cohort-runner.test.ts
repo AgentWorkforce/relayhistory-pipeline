@@ -319,7 +319,7 @@ test("marker-execute: the receipt must bind the dispatched stop and quiet runs, 
     // Evidence kept: the run log (holding the receipt line) stays for inspection; an unbound receipt is never used.
     expect(existsSync(join(state, SCOPE, SHA, `marker-execute-${lastRun()}.log`))).toBe(true);
   }
-});
+}, 240_000);   // four full chains in one test
 
 test("idle: an old pending run in either workflow, or an unreadable count, blocks every dispatch into the shared group", () => {
   ok(run("scope"));
@@ -470,6 +470,49 @@ test("unstop: needs a verified marker receipt, STOPPED_BY_MARKER=true and a read
   expect(r.err).toContain("cannot read");
   expect(dispatches()).toBe(Number(plan) - 999);
   expect(read(`vars/${STOP}`)).toBe(OTHER);
+});
+
+test("m1: every pre-send stop-list failure after the intent is cleared by 'record <key> none' (no 4xx needed)", () => {
+  for (const sw of ["edit_before_write", "concurrent_writer", "fail_stop_read"]) {
+    ok(run("scope"));
+    put(sw, "");
+    expect(run("stop-plan").code).not.toBe(0);
+    expect(dispatches()).toBe(0);
+    expect(chain()).toMatch(/^stop_plan_intent=/m);
+    expect(chain()).toMatch(/^stop_plan_not_sent=1$/m);
+    rmSync(join(fake, sw)); rmSync(join(fake, "ubw"), { force: true });
+    put(`vars/${STOP}`, OTHER);                                            // undo the concurrent writer's overwrite
+    expect(run("stop-plan").err).toContain("may have acted");
+    ok(run("record", "stop_plan", "none"));
+    expect(chain()).not.toMatch(/^stop_plan_(intent|not_sent)=/m);
+    ok(run("stop-plan"));
+    expect(dispatches()).toBe(1);
+    expect(chain()).not.toMatch(/^stop_plan_not_sent=/m);                 // dispatch removed it before sending
+    ok(run("cleanup"));
+    rmSync(state, { recursive: true, force: true }); rmSync(join(fake, "dispatches"), { force: true });
+  }
+});
+
+test("m2: an unstop that would empty the stop list refuses before its intent; nothing is written or dispatched", () => {
+  rmSync(join(fake, `vars/${STOP}`));                                      // the cohort is the only stopped set
+  const { dry } = throughMarkerDry();
+  expect(read(`vars/${STOP}`).split(",").sort()).toEqual([...ORGS].sort());
+  ok(run("marker-execute", dry));
+  const before = dispatches();
+  const r = run("unstop-plan");
+  expect(r.err).toContain("unstop would empty");
+  expect(r.err).toContain("no unbind");
+  expect(read(`vars/${STOP}`).split(",").sort()).toEqual([...ORGS].sort()); // unchanged
+  expect(dispatches()).toBe(before);
+  expect(chain()).not.toMatch(/^unstop_plan/m);                            // no intent recorded: nothing to reconcile
+  const c = run("cleanup"); ok(c);
+  expect(c.out).toContain("ABORTED before unstop");
+});
+
+test("n1: the marker-execute log reports the receipt's summary counts", () => {
+  const { dry } = throughMarkerDry();
+  const r = run("marker-execute", dry); ok(r);
+  expect(r.out).toContain("markers written=3 present=0");
 });
 
 test("scope: a partial scope (second secret failed) recovers; an unfinished cohort can be aborted", () => {

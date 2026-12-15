@@ -23,6 +23,11 @@ checks between steps and stops on the first failure.
   it from the read-only inventory as orgs that are empty and unmarked. Org ids never go on Relay, into a log line or
   into this repository. The scope id (`orgs_<32 hex>`) is computed exactly as `backlogOpsScope` does.
 - **Freeze.** `main` must stay at the cohort's sha from `stop-plan` through `unstop-deploy`. Announce FREEZE ON/OFF.
+- **The stop list never empties.** The private-ingest operator admits no unbind of the Worker's
+  `INGEST_HTTP_ADMISSION_STOPPED_ORGS` binding, so a plan that empties the list is refused after the variable was
+  already written, leaving the variable out of step with the live Worker. `unstop-plan` therefore refuses before its
+  intent when the cohort is the only stopped set; leave that cohort stopped (its markers carry the stop) and run
+  `cleanup`. Emptying the list needs a reviewed operator unbind arm first.
 
 ## Phases (one invocation each)
 
@@ -35,7 +40,8 @@ $S stop-deploy    $C $SHA <plan run>     # after reviewing the plan: only the st
 $S quiet          $C $SHA <deploy run>   # admission-quiet-dry: a quiet OBSERVATION, not a fence
 $S marker-dry     $C $SHA                # refuses unless sql=empty and every org is ready/present
 $S marker-execute $C $SHA <dry run>      # EMPTY-LEDGER ATTEST <scope> worker_http_admission_off,control_mirror_on
-$S unstop-plan    $C $SHA                # WRITES the stop-list variable (cohort removed; the marker now carries the stop)
+$S unstop-plan    $C $SHA                # WRITES the stop-list variable (cohort removed; the marker now carries the stop);
+                                         # refuses, with nothing recorded, if no other org would stay on the list
 $S unstop-deploy  $C $SHA <plan run>
 $S cleanup        $C $SHA                # BACKLOG_OPS_ORGS removed
 ```
@@ -85,9 +91,10 @@ result is already recorded refuses before acting. A phase whose intent has no re
 `record <key> <run id|none>`:
 
 - if the attempt's run id is known, only that run can be recorded (verified, awaited, receipt-checked), never `none`;
-- if the attempt stopped before any request left the host (a pre-dispatch refusal: `main` moved, or a run queued in
-  the shared group, which can happen after a plan phase's idempotent stop-list write), the runner records
-  `<key>_not_sent` and `none` is accepted at once; rerun the phase;
+- if the attempt stopped before any request left the host (any failure between the intent and the dispatch request:
+  a stop-list read, pre-write re-check, write or read-back; `main` moved; a run queued in the shared group), the
+  intent carries `<key>_not_sent` (written with the intent and removed only immediately before the request) and
+  `none` is accepted at once; rerun the phase (the stop-list write is idempotent);
 - otherwise, if no run id is known, `none` is accepted only when GitHub refused the dispatch with a 4xx, at least 120 s have
   passed since the intent, and a complete run listing (paged back past the intent, minus 60 s for skew) shows no run
   with that phase's title. Otherwise the attempt stays **held**: a run is never adopted by inference (stop and
