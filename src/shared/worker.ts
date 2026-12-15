@@ -73,6 +73,8 @@ export interface WorkerOptions {
   attests?: ManifestReaderName[];
   /** Runs once per loop tick, for side loops such as reconcile. */
   tick?: (db: HoopDb, now: Date, bindings: Record<string, string | undefined>) => Promise<void>;
+  /** Run one gated side tick and exit. Only valid for a stage-free worker with a side tick. */
+  runOnce?: true;
   /** Runs once after the schema check, before the worker reports ready; a throw refuses startup. */
   startup?: (db: HoopDb) => Promise<void>;
   /** Bounded best-effort flushes (product analytics) run with the telemetry shutdown, before the exit. */
@@ -162,9 +164,12 @@ export async function runWorkerLoop(io: {
   signal: AbortSignal;
   idleMs: number;
   tick: () => Promise<number>;
+  runOnce?: boolean;
 }): Promise<void> {
+  if (io.runOnce && io.signal.aborted) throw new Error("worker_run_once_aborted");
   while (!io.signal.aborted) {
     const claimed = await io.tick();
+    if (io.runOnce) return;
     if (claimed === 0 && !io.signal.aborted) {
       try {
         await idleDelay(io.idleMs, undefined, { signal: io.signal });
@@ -418,7 +423,16 @@ export function workerAdapterEntry(
   return { runtime: ["workers"], ...(opts.searchBackends ? { search: opts.searchBackends } : {}) };
 }
 
+/** A one-shot worker is deliberately only the existing gated side-tick path, never a queue consumer. */
+export function assertWorkerRunMode(
+  opts: Pick<WorkerOptions, "runOnce" | "stages" | "tick">,
+): void {
+  if (opts.runOnce && (opts.stages.length !== 0 || !opts.tick))
+    throw new Error("worker_run_once_requires_stage_free_tick");
+}
+
 export async function runWorker(opts: WorkerOptions): Promise<never> {
+  assertWorkerRunMode(opts);
   // Fail closed on a mis-set adapter selection (docs/search-and-runtime-adapters.md).
   // Unset (every current install) resolves to postgres + workers: no change.
   validateAdapterEnv(process.env, workerAdapterEntry(opts));
@@ -520,6 +534,7 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
     await runWorkerLoop({
       signal: controller.signal,
       idleMs,
+      runOnce: opts.runOnce,
       tick: async () => {
         // One cheap probe per tick: a failing HoopDb (e.g. rotated password) marks the worker unhealthy.
         try {
@@ -585,6 +600,7 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
                     await opts.tick!(db, new Date(), bindings);
                   } catch (err) {
                     log.error("tick failed", errorFields(err));
+                    if (opts.runOnce) throw err;
                   } finally {
                     clearInterval(tickBeat);
                   }
@@ -592,6 +608,7 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
               }
             : {}),
         });
+        if (opts.runOnce && r.gated) throw new Error("worker_run_once_gated");
         return r.claimed;
       },
     });

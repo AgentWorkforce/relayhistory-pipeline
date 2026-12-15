@@ -25,6 +25,14 @@ reference is retained only as ephemeral input to the private catalog/event join 
 rows. The current canonical readers give the resolver catalog rows without projected tool calls, so the spawn tier
 remains fail-closed in this slice: it publishes task-title groups but no spawn tree.
 
+For a bounded first snapshot, set `WORK_GROUPS_PRODUCER_RUN_ONCE=true` together with
+`WORK_GROUPS_PRODUCER_ENABLED=true` and exactly one `READ_API_DIRECTORY_WORKSPACES` entry. This mode uses the same
+schema/readiness/live gate and workspace control as the continuous producer, refuses `*`, empty or multi-workspace
+allowlists, and exits successfully only after one non-empty, non-truncated snapshot is published. A missing workspace,
+closed control, empty evidence set, read/publish failure, gate closure or shutdown before the tick makes the process
+fail. Unset, empty or `false` keeps the existing continuous mode; any other value is a startup error so a typo cannot
+turn a bounded Job into a long-running producer.
+
 The workspace census is a bytewise `(org_id, workspace_id)` keyset page, bounded to 1,000 published workspaces per
 tick. The worker retains the last processed pair for the next tick and starts a new cycle after the final page, so
 `READ_API_DIRECTORY_WORKSPACES=*` reaches directories larger than 1,000 without making one tick unbounded.

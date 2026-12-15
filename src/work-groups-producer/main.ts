@@ -1,8 +1,14 @@
 /** SERVICE=work-groups-producer. Default off; when on, runWorker supplies the gated HoopDb side tick. */
 import { runWorker, type WorkerOptions } from "../shared/worker.ts";
 import { log } from "../shared/log.ts";
-import { workGroupsProducerConfig, workGroupsProducerEnabled, WORK_GROUPS_PRODUCER_ENABLED } from "./config.ts";
-import { sqlWorkGroupsProducerStore, workGroupsProducerTick } from "./producer.ts";
+import {
+  workGroupsProducerConfig,
+  workGroupsProducerEnabled,
+  workGroupsProducerRunOnce,
+  WORK_GROUPS_PRODUCER_ENABLED,
+  WORK_GROUPS_PRODUCER_RUN_ONCE,
+} from "./config.ts";
+import { sqlWorkGroupsProducerStore, workGroupsProducerOnceTick, workGroupsProducerTick } from "./producer.ts";
 
 export const WORK_GROUPS_PRODUCER_SERVICE = "work-groups-producer";
 export const WORK_GROUPS_PRODUCER_WORKER: Pick<WorkerOptions, "service" | "stages" | "ownLocker"> = {
@@ -17,7 +23,10 @@ export interface WorkGroupsProducerIo {
 }
 
 export async function workGroupsProducerMain(env: Record<string, string | undefined>, io: WorkGroupsProducerIo): Promise<"disabled" | "ran"> {
+  const runOnce = workGroupsProducerRunOnce(env);
   if (!workGroupsProducerEnabled(env)) {
+    if (runOnce)
+      throw new Error(`work groups producer: ${WORK_GROUPS_PRODUCER_RUN_ONCE} requires ${WORK_GROUPS_PRODUCER_ENABLED}=true`);
     log.info(`work groups producer disabled (${WORK_GROUPS_PRODUCER_ENABLED} is not "true"); no reads or writes`,
       { service: WORK_GROUPS_PRODUCER_SERVICE, state: "disabled" });
     await io.idle();
@@ -25,11 +34,15 @@ export async function workGroupsProducerMain(env: Record<string, string | undefi
   }
   const cfg = workGroupsProducerConfig(env);
   log.info(`work groups producer enabled; workspaces=${cfg.workspaces === "*" ? "all" : cfg.workspaces.size}`,
-    { service: WORK_GROUPS_PRODUCER_SERVICE, state: "enabled" });
+    { service: WORK_GROUPS_PRODUCER_SERVICE, state: "enabled", mode: cfg.runOnce ? "once" : "continuous" });
+  const workspaceId = cfg.runOnce && cfg.workspaces !== "*" ? [...cfg.workspaces][0]! : undefined;
   await io.runWorker({
     ...WORK_GROUPS_PRODUCER_WORKER,
     handlers: () => ({}),
-    tick: workGroupsProducerTick(sqlWorkGroupsProducerStore, cfg),
+    ...(cfg.runOnce ? { runOnce: true as const } : {}),
+    tick: cfg.runOnce
+      ? workGroupsProducerOnceTick(sqlWorkGroupsProducerStore, workspaceId!)
+      : workGroupsProducerTick(sqlWorkGroupsProducerStore, cfg),
   });
   return "ran";
 }
