@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { handlerBeat, healthVerdict, runWorkerLoop, workerTick } from "../worker.ts";
+import { assertWorkerRunMode, handlerBeat, healthVerdict, runWorkerLoop, workerTick } from "../worker.ts";
 import { createWorkerRuntime, type WorkSource } from "@rhc/runtime/workers.ts";
 
 describe("stage worker orchestration", () => {
@@ -81,6 +81,41 @@ describe("stage worker orchestration", () => {
       return result.claimed;
     } });
     expect(seen).toEqual(["a", "b", "side", "a", "b", "side"]);
+  });
+
+  test("one-shot mode runs exactly one cycle and never enters the idle wait", async () => {
+    const controller = new AbortController();
+    let ticks = 0;
+    await runWorkerLoop({
+      signal: controller.signal,
+      idleMs: 60_000,
+      runOnce: true,
+      tick: async () => { ticks++; return 0; },
+    });
+    expect(ticks).toBe(1);
+  }, 1_000);
+
+  test("one-shot mode cannot succeed when shutdown wins before its only cycle", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let ticks = 0;
+    await expect(runWorkerLoop({
+      signal: controller.signal,
+      idleMs: 60_000,
+      runOnce: true,
+      tick: async () => { ticks++; return 0; },
+    })).rejects.toThrow("worker_run_once_aborted");
+    expect(ticks).toBe(0);
+  });
+
+  test("one-shot mode admits only a stage-free worker with a side tick", () => {
+    const tick = async () => {};
+    expect(() => assertWorkerRunMode({ runOnce: true, stages: [], tick })).not.toThrow();
+    expect(() => assertWorkerRunMode({ stages: ["summary"], tick })).not.toThrow();
+    expect(() => assertWorkerRunMode({ runOnce: true, stages: ["summary"], tick }))
+      .toThrow("worker_run_once_requires_stage_free_tick");
+    expect(() => assertWorkerRunMode({ runOnce: true, stages: [] }))
+      .toThrow("worker_run_once_requires_stage_free_tick");
   });
 });
 

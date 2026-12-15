@@ -6,7 +6,9 @@ import {
   produceWorkGroupsOnce,
   sqlWorkGroupsProducerStore,
   spawnSnapshot,
+  WORK_GROUPS_MAX_SPAWN_ROWS,
   WORK_GROUPS_MAX_WORKSPACES,
+  workGroupsProducerOnceTick,
   workGroupsProducerTick,
   workGroupsSnapshot,
   type SpawnRow,
@@ -16,7 +18,9 @@ import {
 import {
   workGroupsProducerConfig,
   workGroupsProducerEnabled,
+  workGroupsProducerRunOnce,
   WORK_GROUPS_PRODUCER_DEFAULT_INTERVAL_SECONDS,
+  WORK_GROUPS_PRODUCER_RUN_ONCE,
 } from "../config.ts";
 import { workGroupsProducerMain } from "../main.ts";
 import { log } from "../../shared/log.ts";
@@ -381,10 +385,35 @@ describe("producer entry and configuration", () => {
     for (const value of [undefined, "", "1", "TRUE", " true", false])
       expect(workGroupsProducerEnabled({ WORK_GROUPS_PRODUCER_ENABLED: value })).toBe(false);
     expect(workGroupsProducerEnabled({ WORK_GROUPS_PRODUCER_ENABLED: "true" })).toBe(true);
-    expect(workGroupsProducerConfig({})).toEqual({ intervalMs: WORK_GROUPS_PRODUCER_DEFAULT_INTERVAL_SECONDS * 1_000, workspaces: new Set() });
+    expect(workGroupsProducerConfig({})).toEqual({
+      intervalMs: WORK_GROUPS_PRODUCER_DEFAULT_INTERVAL_SECONDS * 1_000,
+      runOnce: false,
+      workspaces: new Set(),
+    });
     expect(workGroupsProducerConfig({ WORK_GROUPS_PRODUCER_INTERVAL_SECONDS: "5", READ_API_DIRECTORY_WORKSPACES: "a,b" }))
-      .toEqual({ intervalMs: 5_000, workspaces: new Set(["a", "b"]) });
+      .toEqual({ intervalMs: 5_000, runOnce: false, workspaces: new Set(["a", "b"]) });
     expect(() => workGroupsProducerConfig({ WORK_GROUPS_PRODUCER_INTERVAL_SECONDS: "0" })).toThrow("integer >= 1");
+  });
+
+  test("one-shot configuration is explicit, strict and names exactly one workspace", () => {
+    for (const value of [undefined, "", "false"])
+      expect(workGroupsProducerRunOnce({ [WORK_GROUPS_PRODUCER_RUN_ONCE]: value })).toBe(false);
+    expect(workGroupsProducerRunOnce({ [WORK_GROUPS_PRODUCER_RUN_ONCE]: "true" })).toBe(true);
+    for (const value of ["TRUE", "1", " true", false])
+      expect(() => workGroupsProducerRunOnce({ [WORK_GROUPS_PRODUCER_RUN_ONCE]: value })).toThrow("must be unset");
+    expect(workGroupsProducerConfig({
+      [WORK_GROUPS_PRODUCER_RUN_ONCE]: "true",
+      READ_API_DIRECTORY_WORKSPACES: "workspace-a",
+    })).toEqual({
+      intervalMs: WORK_GROUPS_PRODUCER_DEFAULT_INTERVAL_SECONDS * 1_000,
+      runOnce: true,
+      workspaces: new Set(["workspace-a"]),
+    });
+    for (const workspaces of [undefined, "", "*", "workspace-a,workspace-b"])
+      expect(() => workGroupsProducerConfig({
+        [WORK_GROUPS_PRODUCER_RUN_ONCE]: "true",
+        READ_API_DIRECTORY_WORKSPACES: workspaces,
+      })).toThrow("requires exactly one READ_API_DIRECTORY_WORKSPACES entry");
   });
 
   test("disabled opens no worker; enabled supplies a stage-free gated side tick", async () => {
@@ -399,5 +428,88 @@ describe("producer entry and configuration", () => {
     expect(await workGroupsProducerMain({ WORK_GROUPS_PRODUCER_ENABLED: "true" }, io)).toBe("ran");
     expect(worker).toMatchObject({ service: "work-groups-producer", stages: [], ownLocker: true });
     expect(typeof worker?.tick).toBe("function");
+
+    await expect(workGroupsProducerMain({ [WORK_GROUPS_PRODUCER_RUN_ONCE]: "true" }, io))
+      .rejects.toThrow("requires WORK_GROUPS_PRODUCER_ENABLED=true");
+    expect(idled).toBe(1);
+
+    worker = undefined;
+    expect(await workGroupsProducerMain({
+      WORK_GROUPS_PRODUCER_ENABLED: "true",
+      [WORK_GROUPS_PRODUCER_RUN_ONCE]: "true",
+      READ_API_DIRECTORY_WORKSPACES: "workspace-a",
+    }, io)).toBe("ran");
+    expect(worker).toMatchObject({
+      service: "work-groups-producer",
+      stages: [],
+      ownLocker: true,
+      runOnce: true,
+    });
+    expect(typeof worker?.tick).toBe("function");
+  });
+});
+
+describe("one-shot producer tick", () => {
+  const oneShotStore = (over: Partial<WorkGroupsProducerStore> = {}) => {
+    const published: WorkGroupsPage[] = [];
+    const store: WorkGroupsProducerStore = {
+      controls: { read: async () => new Map([["work_groups", true]]) },
+      workspaces: async () => [{ orgId: "org-a", workspaceId: "workspace-a" }],
+      spawnRows: async () => [row("root", "child", { workspaceId: "workspace-a" })],
+      taskRows: async () => [],
+      publish: async (_org, _workspace, page) => { published.push(page); },
+      ...over,
+    };
+    return { store, published };
+  };
+
+  test("publishes one non-empty snapshot for the one explicit workspace and cannot repeat", async () => {
+    const info = spyOn(log, "info").mockImplementation(() => {});
+    const seen: Array<{ allowed: ReadonlySet<string> | "*"; limit: number }> = [];
+    const { store, published } = oneShotStore({
+      workspaces: async (allowed, _after, limit) => {
+        seen.push({ allowed, limit });
+        return [{ orgId: "org-a", workspaceId: "workspace-a" }];
+      },
+    });
+    const tick = workGroupsProducerOnceTick(() => store, "workspace-a");
+    await tick({} as never, new Date(at));
+    expect(published).toHaveLength(1);
+    expect(published[0]?.groups).toHaveLength(1);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.allowed).toEqual(new Set(["workspace-a"]));
+    expect(seen[0]?.limit).toBe(2);
+    expect(info.mock.calls.at(-1)?.[1]).toMatchObject({ count: 1, mode: "once" });
+    await expect(tick({} as never, new Date(at))).rejects.toThrow("work_groups_producer_once_repeated");
+    info.mockRestore();
+  });
+
+  test("refuses zero or multiple census rows before any publish", async () => {
+    for (const rows of [[], [
+      { orgId: "org-a", workspaceId: "workspace-a" },
+      { orgId: "org-a", workspaceId: "workspace-b" },
+    ]]) {
+      const { store, published } = oneShotStore({ workspaces: async () => rows });
+      await expect(workGroupsProducerOnceTick(() => store, "workspace-a")({} as never, new Date(at)))
+        .rejects.toThrow("work_groups_producer_once_workspace_count");
+      expect(published).toEqual([]);
+    }
+  });
+
+  test("control-off, empty, truncated and failed candidates never qualify or publish", async () => {
+    const warn = spyOn(log, "warn").mockImplementation(() => {});
+    const cases: Partial<WorkGroupsProducerStore>[] = [
+      { controls: { read: async () => new Map([["work_groups", false]]) } },
+      { spawnRows: async () => [], taskRows: async () => [] },
+      { spawnRows: async () => Array(WORK_GROUPS_MAX_SPAWN_ROWS + 1).fill(row("root", "child", { workspaceId: "workspace-a" })) },
+      { spawnRows: async () => { throw new Error("synthetic failure"); } },
+    ];
+    for (const over of cases) {
+      const { store, published } = oneShotStore(over);
+      await expect(workGroupsProducerOnceTick(() => store, "workspace-a")({} as never, new Date(at)))
+        .rejects.toThrow("work_groups_producer_once_unqualified");
+      expect(published).toEqual([]);
+    }
+    warn.mockRestore();
   });
 });

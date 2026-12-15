@@ -423,18 +423,29 @@ export interface ProducerStats { workspaces: number; controlledOff: number; publ
 
 export interface ProducerPage { stats: ProducerStats; next: ProducerWorkspace | null }
 
+export interface ProducerPageOptions {
+  /** Refuse before any publish unless the census returns exactly one workspace. */
+  exactlyOneWorkspace?: boolean;
+  /** Refuse an empty snapshot instead of replacing the served snapshot with no groups. */
+  requireGroups?: boolean;
+}
+
 /** Process at most one bounded keyset page. `next` advances the following tick and null starts the next full cycle. */
 export async function produceWorkGroupsPage(
   store: WorkGroupsProducerStore,
   allowed: ReadonlySet<string> | "*",
   now: Date,
   after: ProducerWorkspace | null,
+  opts: ProducerPageOptions = {},
 ): Promise<ProducerPage> {
   const stats: ProducerStats = { workspaces: 0, controlledOff: 0, published: 0, groups: 0, truncated: 0, failed: 0 };
-  const candidates = await store.workspaces(allowed, after, WORK_GROUPS_MAX_WORKSPACES + 1);
-  if (candidates.length > WORK_GROUPS_MAX_WORKSPACES + 1) throw new Error("work_groups_workspace_page_invalid");
-  const hasMore = candidates.length > WORK_GROUPS_MAX_WORKSPACES;
-  const workspaces = hasMore ? candidates.slice(0, WORK_GROUPS_MAX_WORKSPACES) : candidates;
+  const maxWorkspaces = opts.exactlyOneWorkspace ? 1 : WORK_GROUPS_MAX_WORKSPACES;
+  const candidates = await store.workspaces(allowed, after, maxWorkspaces + 1);
+  if (candidates.length > maxWorkspaces + 1) throw new Error("work_groups_workspace_page_invalid");
+  if (opts.exactlyOneWorkspace && candidates.length !== 1)
+    throw new Error("work_groups_producer_once_workspace_count");
+  const hasMore = candidates.length > maxWorkspaces;
+  const workspaces = hasMore ? candidates.slice(0, maxWorkspaces) : candidates;
   stats.workspaces = workspaces.length;
   for (const workspace of workspaces) {
     try {
@@ -445,6 +456,7 @@ export async function produceWorkGroupsPage(
       const taskRows = await store.taskRows(workspace.orgId, workspace.workspaceId, WORK_GROUPS_MAX_TASK_ROWS + 1);
       if (taskRows.length > WORK_GROUPS_MAX_TASK_ROWS) { stats.truncated++; continue; }
       const page = workGroupsSnapshot(workspace.workspaceId, rows, taskRows, now);
+      if (opts.requireGroups && page.groups.length === 0) throw new Error("work_groups_producer_once_empty");
       await store.publish(workspace.orgId, workspace.workspaceId, page);
       stats.published++; stats.groups += page.groups.length;
     } catch (error) {
@@ -473,6 +485,30 @@ export function workGroupsProducerTick(make: (db: SqlQuery) => WorkGroupsProduce
     log.info(`work groups producer: ${Object.entries(page.stats).map(([key, value]) => `${key}=${value}`).join(" ")}`, {
       count: page.stats.published,
       page_has_more: page.next !== null,
+    });
+  };
+}
+
+/** A runWorker one-shot side tick: one explicit workspace, one non-empty qualified publish, or a failed process. */
+export function workGroupsProducerOnceTick(
+  make: (db: SqlQuery) => WorkGroupsProducerStore,
+  workspaceId: string,
+) {
+  let called = false;
+  return async (db: SqlQuery, now: Date) => {
+    if (called) throw new Error("work_groups_producer_once_repeated");
+    called = true;
+    const page = await produceWorkGroupsPage(make(db), new Set([workspaceId]), now, null, {
+      exactlyOneWorkspace: true,
+      requireGroups: true,
+    });
+    const stats = page.stats;
+    if (page.next !== null || stats.workspaces !== 1 || stats.controlledOff !== 0 || stats.published !== 1 ||
+        stats.groups < 1 || stats.truncated !== 0 || stats.failed !== 0)
+      throw new Error("work_groups_producer_once_unqualified");
+    log.info(`work groups producer once: ${Object.entries(stats).map(([key, value]) => `${key}=${value}`).join(" ")}`, {
+      count: stats.published,
+      mode: "once",
     });
   };
 }
