@@ -493,7 +493,20 @@ cleanup)
   done
   put cleanup 1; rm -f "$OPEN"        # recorded first: an interrupted release leaves a closed chain, which frees the slot
   if [ -n "$(get unstop_deploy)" ]; then log "BACKLOG_OPS_ORGS removed; cohort complete"
-  else log "BACKLOG_OPS_ORGS removed; cohort ABORTED before unstop (its orgs stay on the stop list)"; fi ;;
+  else
+    log "BACKLOG_OPS_ORGS removed; cohort ABORTED before unstop (its orgs stay on the stop list)"
+    # What the abort leaves behind, counts only. Without markers, a stopped org's uploads 503 until it is unstopped.
+    s=$( (stopped_count) 2>/dev/null) || s=""
+    if ! [[ "$s" =~ ^[0-9]+$ ]]; then
+      log "WARN: could not read $STOP_VAR after the abort; check by hand which cohort orgs it still holds"
+    elif [ "$s" -gt 0 ] && [ -z "$(get marker_execute)" ]; then
+      if [ -z "$(get stop_deploy)" ]; then
+        log "WARN: $STOP_VAR holds $s of $N cohort orgs but no stop deploy ran: the variable is ahead of the live Worker, and the next ingest deploy will stop these UNMARKED orgs. Remove them from $STOP_VAR (pre-image: stop-list-before-add) before any ingest deploy"
+      else
+        log "WARN: $s of $N cohort orgs are stopped live with no marker: their uploads get 503 until they are unstopped by a reviewed stop-list removal and ingest deploy"
+      fi
+    fi
+  fi ;;
 record)
   # Reconcile an interrupted phase from POSITIVE evidence about that attempt only:
   #   - its dispatch reported a run id ("<key>_dispatched"): only that id can be recorded, never 'none';

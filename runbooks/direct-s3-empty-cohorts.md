@@ -27,7 +27,12 @@ checks between steps and stops on the first failure.
   `INGEST_HTTP_ADMISSION_STOPPED_ORGS` binding, so a plan that empties the list is refused after the variable was
   already written, leaving the variable out of step with the live Worker. `unstop-plan` therefore refuses before its
   intent when the cohort is the only stopped set; leave that cohort stopped (its markers carry the stop) and run
-  `cleanup`. Emptying the list needs a reviewed operator unbind arm first.
+  `cleanup`. Emptying the list needs a reviewed operator unbind arm first. Until that arm exists this is permanent:
+  each cohort left stopped this way keeps its entries on the list, and they count toward the ~5 KB cap.
+- **Aborts.** `cleanup` before `unstop-deploy` leaves the cohort on the stop list, and it warns (counts only) when
+  that is unsafe: the stop-plan wrote the variable but no stop deploy ran (the variable is ahead of the live Worker;
+  remove the cohort from it by hand from the `stop-list-before-add` pre-image before any ingest deploy), or orgs are
+  stopped live with no marker (their uploads 503 until a reviewed unstop).
 
 ## Phases (one invocation each)
 

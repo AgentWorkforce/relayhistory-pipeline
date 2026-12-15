@@ -515,6 +515,21 @@ test("n1: the marker-execute log reports the receipt's summary counts", () => {
   expect(r.out).toContain("markers written=3 present=0");
 });
 
+test("abort: cleanup warns when the stop list is ahead of live, or orgs are stopped live without markers", () => {
+  ok(run("scope"));
+  put("queue_during_write", "");                                            // stop-plan writes the list, then stops
+  expect(run("stop-plan").code).not.toBe(0);
+  rmSync(join(fake, "queue_during_write")); rmSync(join(fake, "busy_deploy-private-ingest-worker.yml_pending"));
+  let r = run("cleanup"); ok(r);
+  expect(r.out).toContain("ABORTED before unstop");
+  expect(r.out).toContain("3 of 3 cohort orgs but no stop deploy ran");
+  expect(r.out).not.toContain(ORGS[0]);
+  rmSync(state, { recursive: true, force: true }); put(`vars/${STOP}`, OTHER);
+  ok(run("scope")); ok(run("stop-plan")); ok(run("stop-deploy", lastRun()));
+  r = run("cleanup"); ok(r);
+  expect(r.out).toContain("stopped live with no marker");
+});
+
 test("scope: a partial scope (second secret failed) recovers; an unfinished cohort can be aborted", () => {
   put("secret_set_fail_session-backlog-execute", "");
   expect(run("scope").err).toContain("setting BACKLOG_OPS_ORGS on session-backlog-execute failed");
