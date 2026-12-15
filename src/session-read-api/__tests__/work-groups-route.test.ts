@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import pageOne from "../../shared/work-groups/fixtures/page-one.json";
 import pageTwo from "../../shared/work-groups/fixtures/page-two.json";
 import { AuthError, createReadApi, type VerifiedIdentity } from "../app.ts";
+import type { Directory } from "../directory.ts";
 import { sqlWorkGroups, type WorkGroupsSource } from "../work-groups.ts";
 import { memoryLiveness } from "./support.ts";
 
@@ -42,6 +43,7 @@ function api(opts: {
   now?: () => number;
   cursorTtlMs?: number;
   canary?: ReadonlySet<string> | "*";
+  workspaces?: ReadonlySet<string> | "*";
 } = {}) {
   const source = opts.source ?? memorySource().source;
   return createReadApi({
@@ -54,6 +56,7 @@ function api(opts: {
       workGroups: {
         enabled: opts.enabled,
         source,
+        workspaces: opts.workspaces ?? new Set([ID.workspaceId]),
         cursorKey: opts.cursorKey ?? KEY,
         ...(opts.now ? { now: opts.now } : {}),
         ...(opts.cursorTtlMs === undefined ? {} : { cursorTtlMs: opts.cursorTtlMs }),
@@ -78,6 +81,51 @@ describe("GET /v1/session-intel/work-groups", () => {
     expect((await get(api({ enabled: true, source: memory.source }), `${PATH}&workspace=workspace-alpha`)).response.status).toBe(400);
     expect((await get(api({ enabled: true, source: memory.source }), `${PATH}&q=x`)).body.error.reason).toBe("param_q");
     expect((await get(api({ enabled: true, source: memory.source, canary: new Set() }))).body.error.reason).toBe("coordination_workspace_not_enabled");
+    expect((await get(api({ enabled: true, source: memory.source, workspaces: new Set(["workspace-other"]) }))).body.error.reason).toBe("work_groups_workspace_not_enabled");
+    expect(memory.calls).toEqual([]);
+  });
+
+  test("the work-groups-only workspace gate is rechecked before SQL on a continuation", async () => {
+    const memory = memorySource();
+    const workspaces = new Set([ID.workspaceId]);
+    const app = api({ enabled: true, source: memory.source, workspaces });
+    const first = await get(app);
+    expect(first.response.status).toBe(200);
+    expect(memory.calls).toHaveLength(1);
+    workspaces.clear();
+    const denied = await get(app, `${PATH}&cursor=${encodeURIComponent(first.body.nextCursor)}`);
+    expect([denied.response.status, denied.body.error.reason]).toEqual([501, "work_groups_workspace_not_enabled"]);
+    const malformed = await get(app, `${PATH}&cursor=invalid`);
+    expect([malformed.response.status, malformed.body.error.reason]).toEqual([501, "work_groups_workspace_not_enabled"]);
+    expect(memory.calls).toHaveLength(1);
+  });
+
+  test("the work-groups-only gate does not narrow sibling routes admitted by the shared canary", async () => {
+    const memory = memorySource();
+    let directoryReads = 0;
+    const directory: Directory = {
+      list: async () => { directoryReads += 1; return []; },
+      activity: async () => [],
+      query: async () => [],
+      queryActivity: async () => [],
+    };
+    const app = createReadApi({
+      verify,
+      adapter: {} as never,
+      liveness: memoryLiveness().liveness,
+      completeSinceMs: 0,
+      directory,
+      directoryWorkspaces: "*",
+      workGroups: {
+        enabled: true,
+        source: memory.source,
+        workspaces: new Set(["workspace-other"]),
+        cursorKey: KEY,
+      },
+    });
+    const sibling = await app.request("/v1/sessions?workspace=workspace-alpha", { headers: auth });
+    expect(sibling.status).toBe(200);
+    expect(directoryReads).toBe(1);
     expect(memory.calls).toEqual([]);
   });
 

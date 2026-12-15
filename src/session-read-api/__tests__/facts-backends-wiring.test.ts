@@ -335,14 +335,16 @@ describe("work-groups wiring (READ_API_WORK_GROUPS_ENABLED)", () => {
         finally { await built.close(); }
       }
     }
-    const lambda = await buildLambda({ READ_API_WORK_GROUPS_ENABLED: "true" });
-    const service = await build({ ...ENV, READ_API_WORK_GROUPS_ENABLED: "true" });
+    const lambda = await buildLambda({ READ_API_WORK_GROUPS_ENABLED: "true", READ_API_WORK_GROUPS_WORKSPACES: "lambda-workspace" });
+    const service = await build({ ...ENV, READ_API_WORK_GROUPS_ENABLED: "true", READ_API_WORK_GROUPS_WORKSPACES: "service-workspace" });
     try {
       expect(lambda.deps.workGroups?.enabled).toBe(true);
       expect(lambda.deps.workGroups?.cursorKey).toBe(cursorKey);
+      expect(lambda.deps.workGroups?.workspaces).toEqual(new Set(["lambda-workspace"]));
       expect(typeof lambda.deps.workGroups?.source.page).toBe("function");
       expect(service.deps.workGroups?.enabled).toBe(true);
       expect(service.deps.workGroups?.cursorKey).toBeUndefined();
+      expect(service.deps.workGroups?.workspaces).toEqual(new Set(["service-workspace"]));
     } finally {
       await lambda.close();
       await service.close();

@@ -146,6 +146,38 @@ describe("preserve the deployed Reader profile", () => {
       await expect(resolveProfile({ ...env, OWNER_BUFFERED: mode, ...(mode === "on" ? { OWNER_BUFFERED_WORKSPACES: "*", OWNER_BUFFERED_S3_BUCKET: values.INGEST_S3_BUCKET, OWNER_BUFFERED_S3_REGION: values.INGEST_S3_REGION } : {}) }, template, all), `explicit ${mode}`).resolves.toHaveProperty("OWNER_BUFFERED", mode);
     }
   });
+  test("work-groups workspace input replaces, preserves or clears only its own allowlist", async () => {
+    const live = get(version({ ...values, READ_API_WORK_GROUPS_WORKSPACES: "ws-a, ws-b" }));
+    for (const base of [
+      env,
+      { ...env, OWNER_BUFFERED: "profile", DEPLOY_TARGET: "production" },
+      { ...env, OWNER_BUFFERED: "off", DIRECTORY_WORKSPACES_INPUT: "*" },
+    ]) {
+      const preserved = await resolveProfile(base, template, live);
+      expect(preserved).toMatchObject({ WORK_GROUPS_WORKSPACES: "ws-a, ws-b", DIRECTORY_WORKSPACES: "*", PRESERVED_READER_VERSION: id });
+      expect(workflowEnvironment(preserved)).toContain("WORK_GROUPS_WORKSPACES=ws-a, ws-b\n");
+      await expect(resolveProfile({ ...base, WORK_GROUPS_WORKSPACES_INPUT: "ws-c" }, template, live))
+        .resolves.toMatchObject({ WORK_GROUPS_WORKSPACES: "ws-c", DIRECTORY_WORKSPACES: "*" });
+      await expect(resolveProfile({ ...base, WORK_GROUPS_WORKSPACES_INPUT: "off" }, template, live))
+        .resolves.toMatchObject({ WORK_GROUPS_WORKSPACES: "", DIRECTORY_WORKSPACES: "*" });
+    }
+    await expect(resolveProfile(env, template, get())).resolves.not.toHaveProperty("WORK_GROUPS_WORKSPACES");
+    await expect(resolveProfile({ ...env, WORK_GROUPS_WORKSPACES_INPUT: "*" }, template, get()))
+      .resolves.toHaveProperty("WORK_GROUPS_WORKSPACES", "*");
+    for (const input of ["ws-a,*", "ws-a,,ws-b", "ws-a\nEVIL=1"])
+      await expect(resolveProfile({ ...env, WORK_GROUPS_WORKSPACES_INPUT: input }, template, live)).rejects.toThrow(/work_groups_workspaces/);
+    const secret = version();
+    secret.resources.bindings.push({ name: "READ_API_WORK_GROUPS_WORKSPACES", type: "secret_text", text: "" });
+    await expect(resolveProfile({ ...env, WORK_GROUPS_WORKSPACES_INPUT: "ws-a" }, template, get(secret)))
+      .rejects.toThrow(/READ_API_WORK_GROUPS_WORKSPACES.*not plain text/);
+  });
+
+  test("the no-live-read analysis recovery can carry an explicit work-groups allowlist", async () => {
+    await expect(resolveProfile({
+      ...env, OWNER_BUFFERED: "off", DIRECTORY_WORKSPACES_INPUT: "*", ANALYSIS: "disable", WORK_GROUPS_WORKSPACES_INPUT: "ws-a",
+    }, template, async () => { throw Error("must not call"); })).resolves.toHaveProperty("WORK_GROUPS_WORKSPACES", "ws-a");
+  });
+
   test("the ANALYSIS_ADMIT Hyperdrive binding: added with SESSION_READ_ANALYSIS_HYPERDRIVE_ID, kept when repeated, never silently dropped or changed", async () => {
     const AD = "fedcba9876543210fedcba9876543210";
     const withBinding = (extra: Record<string, string>) => { const v = version(); (v.resources.bindings as Array<Record<string, string>>).push(extra); return v; };
