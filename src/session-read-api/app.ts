@@ -348,9 +348,17 @@ export interface ReadApiDeps {
   /**
    * READ_API_WORK_GROUPS_ENABLED=true: GET /v1/session-intel/work-groups. The SQL source applies
    * current person-level visibility before forming counts; cursorKey authenticates the frozen traversal.
+   * `workspaces` is a route-specific allowlist, separate from the shared directory canary. Absent/empty denies all.
    * Absent or not enabled = 501 `work_groups_disabled`; missing source/key = 404 not configured.
    */
-  workGroups?: { enabled: boolean; source: WorkGroupsSource; cursorKey?: string; now?: () => number; cursorTtlMs?: number };
+  workGroups?: {
+    enabled: boolean;
+    source: WorkGroupsSource;
+    workspaces?: ReadonlySet<string> | "*";
+    cursorKey?: string;
+    now?: () => number;
+    cursorTtlMs?: number;
+  };
   /**
    * READ_API_ADVISORY_NOTIFY_ROWS, parsed (advisory-priority.ts parseAdvisoryNotifyRows): the (kind, urgency) rows
    * whose advisories carry `notifyEligible: true` on both advisory routes. Absent = empty: none.
@@ -2491,6 +2499,9 @@ export function createReadApi(deps: ReadApiDeps) {
       const identity = c.get("identity");
       attestWorkspace(c, identity);
       requireCanary(identity, "coordination");
+      const workspaces = groups.workspaces;
+      if (!workspaces || (workspaces !== "*" && !workspaces.has(identity.workspaceId)))
+        throw unsupported("work_groups_workspace_not_enabled");
       rejectUnsupported(c, ["cursor"]);
       for (const name of Object.keys(c.req.query())) if (name !== "workspace" && name !== "cursor") throw unsupported(`param_${name}`);
       const cursor = single(c, "cursor");

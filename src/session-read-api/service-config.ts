@@ -16,6 +16,8 @@
  *                                   including a name with no implementation in this build, fails startup
  *   SEARCH_INDEX_POSTGRES_BACKEND_ID  enabled + postgres or opensearch: the projection-state backend id the search writer
  *                                   records under (required; not a credential)
+ *   READ_API_WORK_GROUPS_WORKSPACES enabled work-groups route: unset/blank = no workspace; "*" = all; otherwise
+ *                                   comma-separated ids. Independent of the shared directory canary.
  *   SESSION_POSTGRES_TLS_PROFILE    enabled: required explicitly (supabase | custom-ca with
  *                                   SESSION_POSTGRES_CA_FILE / SESSION_POSTGRES_CA_SHA256); no implicit default
  *   ANALYTICS_SINK                  enabled: unset | "" | "noop" (default: no analytics) | "collector" (one

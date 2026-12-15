@@ -174,10 +174,8 @@ name: deploy session-read-worker
 # other summary inputs keep their profile/preserve-only guard. Break-glass: explicit
 # owner_buffered=on/off WITH a directory (input or SESSION_READ_DIRECTORY_WORKSPACES) AND
 # analysis=disable reads no live metadata at all, so it deploys even when the live Worker is split,
-# absent or unreadable (a set SESSION_READ_ANALYSIS_HYPERDRIVE_ID then renders unchecked). Any other
-# explicit dispatch reads live for the analysis guard; with a directory it does not pin that version
-# (no PRESERVED_READER_VERSION, so the pre-deploy live-version check is skipped). Dispatch is
-# Khaliq's call.
+# absent or unreadable. Supply work_groups_workspaces in this mode to retain an allowlist.
+# Other explicit dispatches pin the live version when they preserve a workspace list from it.
 #
 # The Worker's own secrets (CLICKHOUSE_URL, CLICKHOUSE_USER, CLICKHOUSE_PASSWORD)
 # are never handled here: they are set with `wrangler secret put` from 1Password
@@ -272,10 +270,14 @@ on:
         options: ["off", "on"]
         default: "off"
       work_groups:
-        description: GET /v1/session-intel/work-groups (READ_API_WORK_GROUPS_ENABLED=true; needs storage and READ_API_WORK_GROUPS_CURSOR_KEY secret); off = no var, 501 work_groups_disabled. Not preserved from live
+        description: GET /v1/session-intel/work-groups (needs work_groups_workspaces, storage, and READ_API_WORK_GROUPS_CURSOR_KEY). Repeat on later dispatches
         type: choice
         options: ["off", "on"]
         default: "off"
+      work_groups_workspaces:
+        description: 'Comma-separated work-groups workspace IDs or "*". Empty preserves the live allowlist, except in break-glass mode. "off" clears it.'
+        type: string
+        default: ""
       session_intel:
         description: GET /v1/session-intel/workspace (READ_API_SESSION_INTEL_ENABLED=true; needs the 20261105062170 read functions); off = no var, 501 session_intel_disabled. Not preserved from live; repeat it on later dispatches
         type: choice
@@ -349,6 +351,7 @@ jobs:
       RELAYFACTS: ${{ inputs.relayfacts }}
       SESSION_SOURCES: ${{ inputs.session_sources }}
       WORK_GROUPS: ${{ inputs.work_groups }}
+      WORK_GROUPS_WORKSPACES_INPUT: ${{ inputs.work_groups_workspaces }}
       SESSION_INTEL: ${{ inputs.session_intel }}
       COORDINATION_ADVISORIES: ${{ inputs.coordination_advisories }}
       # Session analysis (default off); on adds the exact "true" var on the deploy command only.
@@ -514,6 +517,7 @@ jobs:
             ${relayfacts:+--var "READ_API_RELAYFACTS_ENABLED:$relayfacts"} \
             ${session_sources:+--var "READ_API_SESSION_SOURCES_ENABLED:$session_sources"} \
             ${work_groups:+--var "READ_API_WORK_GROUPS_ENABLED:$work_groups"} \
+            ${WORK_GROUPS_WORKSPACES:+--var "READ_API_WORK_GROUPS_WORKSPACES:$WORK_GROUPS_WORKSPACES"} \
             ${session_intel:+--var "READ_API_SESSION_INTEL_ENABLED:$session_intel"} \
             ${coordination_advisories:+--var "READ_API_COORDINATION_ADVISORIES_ENABLED:$coordination_advisories"} \
             ${analysis:+--var "READ_API_ANALYSIS_ENABLED:$analysis"} \

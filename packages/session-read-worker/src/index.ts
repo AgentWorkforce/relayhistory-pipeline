@@ -206,6 +206,8 @@ export interface Env extends CanonicalEnv {
   READ_API_SESSION_INTEL_ENABLED?: string;
   /** Exactly "true": serve GET /v1/session-intel/work-groups. */
   READ_API_WORK_GROUPS_ENABLED?: string;
+  /** Work-groups-only allowlist: unset/blank = none, "*" = all, else comma-separated workspace ids. */
+  READ_API_WORK_GROUPS_WORKSPACES?: string;
   /** Secret binding: at least 32 UTF-8 bytes; never committed to Worker configuration. */
   READ_API_WORK_GROUPS_CURSOR_KEY?: string;
   /**
@@ -561,12 +563,13 @@ export function workerAdvisoryDeps(
 
 /** Work-groups route wiring. The cursor key is a Worker secret binding; absent/short fails closed at the route. */
 export function workerWorkGroupsDeps(
-  env: Pick<Env, "READ_API_WORK_GROUPS_ENABLED" | "READ_API_WORK_GROUPS_CURSOR_KEY">,
+  env: Pick<Env, "READ_API_WORK_GROUPS_ENABLED" | "READ_API_WORK_GROUPS_WORKSPACES" | "READ_API_WORK_GROUPS_CURSOR_KEY">,
   run: TenantRunner,
 ) {
   return exactTrueFlag(env.READ_API_WORK_GROUPS_ENABLED) ? { workGroups: {
     enabled: true as const,
     source: sqlWorkGroups(run),
+    workspaces: parseDirectoryWorkspaces(env.READ_API_WORK_GROUPS_WORKSPACES),
     cursorKey: env.READ_API_WORK_GROUPS_CURSOR_KEY,
   } } : {};
 }

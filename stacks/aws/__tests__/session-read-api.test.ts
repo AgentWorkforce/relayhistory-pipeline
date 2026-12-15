@@ -211,6 +211,13 @@ describe("session read api: inputs, grants and env", () => {
     expect(sessionReadApiEnv({ stage: STAGE, names, p: { completeSince: "epoch", workGroups: false } })).toEqual(base);
     const on = sessionReadApiEnv({ stage: STAGE, names, p: { completeSince: "epoch", workGroups: true } }) as Record<string, string>;
     expect(on).toEqual({ ...base, READ_API_WORK_GROUPS_ENABLED: "true" });
+    const p = { completeSince: "epoch", workGroups: true, workGroupsWorkspaces: "ws-a,ws-b" };
+    assertSessionReadApiInputs(p, refuse);
+    assertSessionReadApiInputs({ ...p, workGroupsWorkspaces: "*" }, refuse);
+    expect(sessionReadApiEnv({ stage: STAGE, names, p })).toEqual({ ...on, READ_API_WORK_GROUPS_WORKSPACES: "ws-a,ws-b" });
+    expect(sessionReadApiEnv({ stage: STAGE, names, p: { ...p, workGroupsWorkspaces: "" } })).toEqual(on);
+    for (const bad of ["ws-a,*", "ws-a,ws b", ["ws-a"], null])
+      expect(() => assertSessionReadApiInputs({ ...p, workGroupsWorkspaces: bad }, refuse)).toThrow(/workGroupsWorkspaces/);
     expect(Object.keys(on).some((key) => key.includes("CURSOR_KEY"))).toBe(false);
     assertSessionReadApiInputs({ completeSince: "epoch", workGroups: true }, refuse);
     assertSessionReadApiInputs({ completeSince: "epoch", workGroups: false }, refuse);
