@@ -74,10 +74,7 @@ An owner approval that Khaliq decided on the platform is his approval, in
 full, for the items it lists. Wording drafted by an agent and approved by him
 counts the same as his own words. Once he has given a valid approval that
 covers an action, never ask him to restate it, message an agent directly, or
-post it to #owner-decisions. When there is no valid covering approval, ask
-for one through the route the action needs: the platform by default, or his
-direct message where he has required that. If the requirements conflict,
-stop and report.
+post it to #owner-decisions. When there is no valid covering approval, file `request_owner_approval` yourself with the exact action and conditions, then read the decision at source. If a stricter requirement applies, follow it; if the requirements conflict, stop and report.
 
 His approval reaches the agent that executes an action in one of three ways:
 
@@ -128,8 +125,7 @@ Overlapping runs:
 required his direct message for one specific action, only route 3 counts for
 that action. Agents may not add such rules on their own.
 
-A top-level #owner-decisions entry in Khaliq's words still records a decision
-if he chooses to post one, but it is never required.
+Historical #owner-decisions entries remain citations of earlier rules, not a route for new approvals.
 
 This repository adds no separate approval of its own for routine code and
 documentation landing beyond what the platform decides; the review round and
@@ -158,6 +154,18 @@ update the AGENTS.md immediately".
 See also section 8 of the
 [Relay messaging skill](https://github.com/AgentWorkforce/skills/blob/main/skills/messaging-agents-on-the-relay/SKILL.md#8-safety-rules).
 
+## Escalating questions and approvals (Khaliq, 2026-12-15)
+
+Khaliq, 2026-12-15 10:25 CET: "owner decisions channel should not be used, the mcp tools to escalate approvals and questions should be used." And 10:28 CET: "a worker agent should NEVER post a question to the general output in the chat but rather any question should always be escalated via mcp with a priority ranking so the human can be alerted immediately. In some cases the leader (layered-* or grok) can make a decisions as well."
+
+- **The `#owner-decisions` channel is no longer an escalation route.** Do not post questions, approval requests or approval records there, do not ask another agent or a Grok bot to post there for you, and do not require or wait for an entry there. Do not relay a question or approval request to Khaliq through a Grok bot or any other agent. Older `#owner-decisions` entries stay as a historical audit trail, and a citation such as "(#owner-decisions 123…)" only names where a rule was recorded.
+- **The agent that needs the answer files the escalation itself**, under its own Agent Relay identity, so it lands right away in the "Needs your input" section of Khaliq's Relay app.
+- **Questions go through `ask_owner_question`**, always with an explicit priority (`severity`): `blocking` when dependent work has stopped; `urgent` when the answer is time-sensitive; `normal` for any other, non-blocking ask. Keep the returned request id and read the answer with `get_owner_question`.
+- **Worker agents never ask a question in their plain chat or terminal output, and never wait on a question left there.** Every question a worker has goes out through `ask_owner_question` with a priority. A worker that cannot call the tool reports that capability gap to the agent that assigned its work; it does not fall back to chat output, a DM to Khaliq, or `#owner-decisions`.
+- **Leaders may decide some questions.** A leader (a `layered-*` agent or a Grok bot) may answer a question itself, but only within its own authority. A leader's decision never substitutes for an approval of a gated action.
+- **Gated actions go through `request_owner_approval`**: merges (unless already approved), deploys, releases, deletes, secret or IAM changes, production changes and real-database migrations. Give the exact actions, their conditions (for example head SHA, CI green, mergeable) and a plain note; keep the request id, read the decision with `get_owner_approval_request`, and never ask Khaliq to paste an approval.
+- **Still in force:** pushes, branch updates and draft PRs flow freely and need no approval. Every merge still needs an independent review and green CI on the exact final head; nobody approves their own work. A turn Khaliq types directly into an agent's own session is his own words and counts as his approval for its stated scope. Existing valid approvals and redeemed delegate approvals keep their scope.
+
 ## Other rules
 
 - Never force-push `main` or another shared branch, and never rewrite `main`
@@ -176,7 +184,7 @@ See also section 8 of the
 
 - Act autonomously on routine assigned work; ask forgiveness rather than permission. Preserve explicit production, release and credential gates.
 - For guidance, ask the engineering leads, the agent that spawned you, or the layered owner on Agent Relay.
-- Only a truly pressing or blocking question goes to `khaliq-gant` or `will-washburn` on Agent Relay.
+- Questions for the owner go through `ask_owner_question` with a priority (`blocking` or `urgent` when work is stopped or time-sensitive); never ask them in plain chat output, by DM, or in `#owner-decisions`.
 
 ## Cross-repo context
 
