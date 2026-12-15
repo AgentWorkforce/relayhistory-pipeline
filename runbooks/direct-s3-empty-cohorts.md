@@ -30,7 +30,8 @@ checks between steps and stops on the first failure.
   `cleanup`. Emptying the list needs a reviewed operator unbind arm first. Until that arm exists this is permanent:
   each cohort left stopped this way keeps its entries on the list, and they count toward the ~5 KB cap.
 - **Aborts.** `cleanup` before `unstop-deploy` leaves the cohort on the stop list, and it warns (counts only) when
-  that is unsafe: the stop-plan wrote the variable but no stop deploy ran (the variable is ahead of the live Worker;
+  that is unsafe: the stop-plan wrote the variable but no stop deploy is recorded (the variable may be ahead of the live Worker; a failed
+  stop-deploy attempt may still have changed it;
   remove the cohort from it by hand from the `stop-list-before-add` pre-image before any ingest deploy), or orgs are
   stopped live with no marker (their uploads 503 until a reviewed unstop).
 

@@ -522,7 +522,7 @@ test("abort: cleanup warns when the stop list is ahead of live, or orgs are stop
   rmSync(join(fake, "queue_during_write")); rmSync(join(fake, "busy_deploy-private-ingest-worker.yml_pending"));
   let r = run("cleanup"); ok(r);
   expect(r.out).toContain("ABORTED before unstop");
-  expect(r.out).toContain("3 of 3 cohort orgs but no stop deploy ran");
+  expect(r.out).toContain("3 of 3 cohort orgs but no stop deploy is recorded");
   expect(r.out).not.toContain(ORGS[0]);
   rmSync(state, { recursive: true, force: true }); put(`vars/${STOP}`, OTHER);
   ok(run("scope")); ok(run("stop-plan")); ok(run("stop-deploy", lastRun()));

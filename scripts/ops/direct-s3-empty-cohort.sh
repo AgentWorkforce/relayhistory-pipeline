@@ -501,7 +501,7 @@ cleanup)
       log "WARN: could not read $STOP_VAR after the abort; check by hand which cohort orgs it still holds"
     elif [ "$s" -gt 0 ] && [ -z "$(get marker_execute)" ]; then
       if [ -z "$(get stop_deploy)" ]; then
-        log "WARN: $STOP_VAR holds $s of $N cohort orgs but no stop deploy ran: the variable is ahead of the live Worker, and the next ingest deploy will stop these UNMARKED orgs. Remove them from $STOP_VAR (pre-image: stop-list-before-add) before any ingest deploy"
+        log "WARN: $STOP_VAR holds $s of $N cohort orgs but no stop deploy is recorded (a failed stop-deploy attempt may still have changed the live Worker): the variable may be ahead of the live Worker, and the next ingest deploy will stop these UNMARKED orgs. Remove them from $STOP_VAR (pre-image: stop-list-before-add) before any ingest deploy"
       else
         log "WARN: $s of $N cohort orgs are stopped live with no marker: their uploads get 503 until they are unstopped by a reviewed stop-list removal and ingest deploy"
       fi
