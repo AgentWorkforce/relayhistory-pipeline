@@ -650,8 +650,11 @@ session if one differs. It runs before lines are folded, so a superseded line co
 **The decision point.** The refusals run before the read and again after it. Then the live pointers are read once
 more and must still name the proven generation, so that last check judged exactly the lines on the page. A
 change is a 409. The promise, per request: **no page is served if the withdrawal was recorded before that request's
-final check.** One recorded after it can miss that page, like a response already on its way, and stops the next
-request; several pods, or several readers, can each have one such request in flight. The last refusals and the pointer
+final check looked for it.** Recorded means committed in SQL, or written to the S3 ledger's fence; having been asked
+for, or having begun, is not enough. A page never waits for a withdrawal that is still open, so until it is recorded
+pages can still be served, possibly several: every request whose final check comes first, on any pod and for any
+reader. Once it is recorded, only a request already past that check can still answer with a page, and every later
+check refuses. The last refusals and the pointer
 read share one 3 s limit, then 503 (the read's slot stays taken until those lookups end; a connection that never answers is given up after the sum of all their limits, 30 s by default), so a page cannot leave long after the check that allowed it.
 
 With the S3 ledger a deselection or reset reaches
