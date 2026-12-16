@@ -565,7 +565,7 @@ token.
 | `eligible: true` | a live pointer for this id and source, nothing below, and every row naming the session under any id form is the caller's |
 | `not_owner` | recorded owners exist and the caller is none of them |
 | `multiple_owners` | the caller is one of several |
-| `not_found` | unknown, another workspace or org, another source, erased, tombstoned, fenced, deselected by the caller, or the caller reset or is being erased. One answer for all |
+| `not_found` | unknown, another workspace or org, another source, erased, tombstoned, fenced, holding text known to be unscrubbed (`scrub_quarantined`), deselected by the caller, or the caller reset or is being erased. One answer for all |
 | 503 `backend_unavailable` | not provable: an upload in progress or failed (below), a row without a user, an ambiguous or oversized alias closure, a database or fence error. Never treat as eligible |
 
 Refusals, in order: 401 (and 403 without `rth:read`); flag off 501 `share_check_not_configured`;
@@ -594,8 +594,8 @@ crashes leaves its obligation, and those sessions stay 503 **until an operator c
 "Failed writes and operator recovery"). No timeout bypasses it. With enforcement off there are no
 obligations, and this check does not see an upload in flight.
 
-**Not covered.** `scrub_quarantined` pointers are not a refusal here. A reset is compared with the time the
-pointer was last indexed, so a publication still in flight when the reset commits can look newer than it.
+**Not covered.** A reset is compared with the time the pointer was last indexed, so a publication still in
+flight when the reset commits can look newer than it.
 
 **Cost.** One transaction, no lock. On a local PostgreSQL 17 with one workspace of 20,000 sessions and 2
 million record rows: about 28 ms per check, growing with the workspace because the shared alias and

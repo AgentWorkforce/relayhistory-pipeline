@@ -167,6 +167,17 @@ describe("share-check over the real function", () => {
     expect(await check("leaving", { as: { userId: THIRD } })).toBe("not_found");
   });
 
+  test("text known to be unscrubbed is not_found under every id form, even when a second pointer is clean", async () => {
+    await pointer("clean");
+    await db.exec("UPDATE sessions.session_index SET scrubbed=true,chunk_count=3 WHERE session_id='clean'");
+    expect(await check("clean")).toBe("eligible");
+    await pointer("raw-p", { canonical: "raw-c" }); await pointer("raw-p2", { canonical: "raw-c", machine: "m-2" });
+    expect(await check("raw-c")).toBe("eligible");
+    await db.exec("UPDATE sessions.session_index SET chunk_count=1 WHERE session_id='raw-p2'");
+    expect((await db.query<{ q: boolean }>("SELECT scrub_quarantined q FROM sessions.session_index WHERE session_id='raw-p2'")).rows[0]!.q).toBe(true);
+    for (const id of ["raw-p", "raw-c", "raw-p2"]) expect([id, await check(id), await check(id, { as: { userId: OTHER } })]).toEqual([id, "not_found", "not_found"]);
+  });
+
   test("a running session: eligible between uploads, 503 during one, 503 for good after a failed one", async () => {
     await pointer("running");
     expect(await check("running")).toBe("eligible");

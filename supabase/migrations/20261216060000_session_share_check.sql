@@ -12,7 +12,8 @@
 --
 -- Verdicts (the caller sees nothing else):
 --   not_found        no live pointer row for this id and source; or ANY id form of it is receipted, fenced, scoped or
---                    owner-bound by an erase, or tombstoned (pointer or directory row); or the caller deselected it
+--                    owner-bound by an erase, tombstoned (pointer or directory row), or holds text known to be
+--                    unscrubbed (scrub_quarantined: a share goes to strangers); or the caller deselected it
 --                    (upload_deletions), reset all uploads after it was last indexed (upload_resets), or is being
 --                    erased (operator_user_erasures). One answer for all of them.
 --   eligible         a live pointer, none of the above, and the owner-erase proof (20261211001000
@@ -54,7 +55,7 @@ BEGIN
   OR EXISTS(SELECT 1 FROM sessions.session_erasure_owner_bindings AS b
     WHERE b.org_id=v_org AND b.workspace_id=v_ws AND b.source=p_source AND b.session_id=ANY(v_ids))
   OR EXISTS(SELECT 1 FROM sessions.session_index AS s
-    WHERE s.org_id=v_org AND s.workspace_id=v_ws AND s.harness=p_source AND s.deleted_at IS NOT NULL
+    WHERE s.org_id=v_org AND s.workspace_id=v_ws AND s.harness=p_source AND(s.deleted_at IS NOT NULL OR s.scrub_quarantined)
       AND(s.session_id=ANY(v_ids) OR s.canonical_session_id=ANY(v_ids)))
   OR EXISTS(SELECT 1 FROM sessions.session_directory AS d
     WHERE d.org_id=v_org AND d.workspace_id=v_ws AND d.harness=p_source AND d.deleted_at IS NOT NULL
