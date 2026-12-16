@@ -598,8 +598,13 @@ describe("hand-off into the unchanged admission consumer", () => {
     expect(lines.map((l) => l.origin_id)).toEqual([originId, originId, originId]);
     expect(manifest.session.machine_id).toBe(liveMachineId(TENANT.workspaceId, originId, TENANT.userId));
     const parts = [{ manifest, records: lines as never[] }];
-    expect(() => proveUploads(TENANT.workspaceId, TENANT.userId).parts(parts)).not.toThrow();
-    expect(() => proveUploads(TENANT.workspaceId, "user-2").parts(parts)).toThrow();
+    // The kind of refusal, so the wrong user is refused for the user and the wrong id for the id.
+    const refusedAs = (userId: string, sessionId: string) => {
+      try { proveUploads(TENANT.workspaceId, userId, sessionId).parts(parts); return undefined; } catch (error) { return (error as Error).constructor.name; }
+    };
+    expect(refusedAs(TENANT.userId, "sess-1")).toBeUndefined();
+    expect(refusedAs("user-2", "sess-1")).toBe("UnverifiableOrigin");
+    expect(refusedAs(TENANT.userId, "sess-2")).toBe("NoSuchSession");
   });
 
   test("a reset completed after the witness: the consumer refuses delivery_privacy_superseded and the status says so", async () => {
