@@ -48,6 +48,17 @@ export function sqlSessionShareCheck(run: TenantRunner, basis: ShareCheckBasis =
 }
 
 /**
+ * The check, and then the S3 ledger's fence where this service can read it: a deselection can be known to only one of the
+ * two. The fence is asked for the id as given; the SQL check covers every alias of it.
+ */
+export function fencedSessionShareCheck(check: SessionShareCheck, fenced: (key: Parameters<SessionShareCheck>[0]) => Promise<{ withdrawn: boolean }>): SessionShareCheck {
+  return async (key, oldest) => {
+    const verdict = await check(key, oldest);
+    return verdict === "eligible" && (await fenced(key)).withdrawn ? "not_found" : verdict;
+  };
+}
+
+/**
  * Whether the service may serve the route: the flag is exactly "true" AND this process is told, explicitly, that
  * ingest runs the SQL ledger (INGEST_LEDGER=sql, from the same deployment setting as ingest). With INGEST_LEDGER=s3
  * another user's accepted claim never reaches SQL, so the proof could name a sole owner who is not one; the owner

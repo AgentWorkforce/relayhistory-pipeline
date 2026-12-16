@@ -565,7 +565,7 @@ token.
 | `eligible: true` | a live pointer for this id and source, nothing below, and every row naming the session under any id form is the caller's |
 | `not_owner` | recorded owners exist and the caller is none of them |
 | `multiple_owners` | the caller is one of several |
-| `not_found` | unknown, another workspace or org, another source, erased, tombstoned, fenced, holding text known to be unscrubbed (`scrub_quarantined`), deselected by the caller, or the caller reset or is being erased. One answer for all |
+| `not_found` | unknown, another workspace or org, another source, erased, tombstoned, fenced, holding text known to be unscrubbed (`scrub_quarantined`), ever deselected by the caller (also when uploads were turned on again), or the caller reset or is being erased. One answer for all |
 | 503 `backend_unavailable` | not provable: an upload in progress or failed (below), a row without a user, an ambiguous or oversized alias closure, a database or fence error. Never treat as eligible |
 
 Refusals, in order: 401 (and 403 without `rth:read`); flag off 501 `share_check_not_configured`;
@@ -584,7 +584,9 @@ a partly tombstoned, deselected or reset session can still be erased, and cannot
 **Needs the SQL ledger.** With `INGEST_LEDGER=s3` another user's accepted upload never reaches SQL, so a
 sole owner could be named wrongly. The service serves the route only when its own `INGEST_LEDGER` is
 exactly `sql`; unset, `s3` or anything else logs `ledger_unproven` once and stays 501. It cannot see
-ingest's setting: the deployment must feed both from one value.
+ingest's setting: the deployment must feed both from one value. Where the service has `LOCKER_BUCKET` and
+`PIPELINE_KEY_PREFIX`, the route also reads the S3 ledger's fence for deselections, as share-transcript does below, and needs
+the same object access; an unreadable fence is a 503.
 
 **A session that is still uploading.** Eligible between uploads. With `SESSION_ERASE_FENCE_ENFORCED=1` on
 ingest, each upload registers a write obligation for every session in its batch and removes it when the
@@ -657,9 +659,19 @@ With the S3 ledger a deselection or reset reaches
 (whatever `INGEST_LEDGER` says here) for the caller, under `PIPELINE_KEY_PREFIX` (ingest's `INGEST_KEY_ROOT`). The read API's credentials must be able to
 read it, and to learn that it is missing (a missing fence means nothing was ever withdrawn). On a missing key, a store that answers 403 makes every share read a 503.
 
-**After "delete all my uploads".** A session uploaded to again after a reset still has its old lines in its objects, so
-one line received at or before the owner's last reset, in SQL or in the fence, makes the whole session `not_found`. An
-unreadable time counts as before it. Lines are never filtered out. share-check never reads the lines, so there the
+**A session that was ever deleted stays unshareable, for good.** Deleting one session's uploads (a deselection) leaves its
+lines in the objects, and including it again makes them readable again. So both routes refuse a session that the caller
+ever deselected, also after it was turned on again, with or without new uploads. The sign is the per-session epoch: a row in
+SQL's `ingest_fence_versions`, or `epochs` in the fence. Either is enough, because nothing copies SQL's into the fence. Only a
+deletion of that session raises it: a deselection, or a reset that found the session. An ordinary upload does not, and
+merely not selecting a session in the desktop app sends nothing. The cost, accepted: a session deselected before its first
+upload, or deleted and then uploaded whole again, cannot be shared either.
+
+**After "delete all my uploads".** A reset can miss a session that the ledger does not name, and that session still has its
+old lines in its objects. So one line received before the owner's last reset, or less than 5 minutes after it, in SQL or in the
+fence, makes the whole session `not_found`. The margin is for clocks: a line's time is the ingest host's, a reset's can be the
+database's. The cost, accepted: a session first uploaded within 5 minutes after a reset cannot be shared. An
+unreadable time counts as before the reset. Lines are never filtered out. share-check never reads the lines, so there the
 session's first activity stands in, which can refuse a session that was uploaded whole after the reset.
 
 **`uploadState` is always `unknown`.** A page never has a known gap: a missing or unreadable part is a 503. But this
@@ -683,7 +695,7 @@ a pod: one read of 9 MiB of raw lines about 0.15 s and 95 MiB of memory above id
 17 MiB: 370 MiB, about 540 MiB for the process. So each service instance runs two share reads at a time, at most one per
 session, with eight waiting (three per session), and fails the rest (503). Waiting counts against the read deadline
 and ends when the reader disconnects; a read past its deadline keeps its slot until its work has ended. The limit is
-per pod, not shared between pods, and the small SQL and fence checks around the read are outside it.
+per pod, not shared between pods. The first refusals run before a read has its slot; the ones after it, also after a failed read, keep it.
 
 Give the pod a memory limit of at least 1.5 GiB with the default `READ_API_CANONICAL_SCOPE_BYTES` (32 MiB), or at least
 1 GiB with 16 MiB. A 512 MiB pod must not serve this route. `/events`, timing and turns use the same bound and have no

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { TURN_ORIGIN_ID } from "../../session-ingest/turns.ts";
 import { newFence, s3Ledger, s3LedgerKeys } from "../../session-ingest/ledger-s3.ts";
+import { RESET_MARGIN_DEFAULT_MS } from "../../session-ingest/buffered-drain.ts";
 import { deliveryAccount, prepareDelivery } from "../../session-ingest/vendor/delivery/prepare.ts";
 import { liveMachineId, writeBatchObjects } from "../../session-ingest/writer.ts";
 import { batch, record, scratchStore, TENANT } from "../../session-ingest/__tests__/support.ts";
@@ -22,7 +23,7 @@ import { poolTenantRunner, READ_POOL_CONNECT_MS, READ_POOL_STATEMENT_MS } from "
 import { sqlCanonicalPointers } from "../session-timing-source.ts";
 import { sqlSessionShareCheck, type ShareCheckVerdict } from "../session-share-check.ts";
 import { shareFenced } from "../session-share-fence.ts";
-import { parseVerifiedWorkspaces, proveUploads, SHARE_CURSOR_PREFIX, sessionShareTranscript, shareFinalBackstopMs, shareReadSlots, type ShareTranscriptDeps } from "../session-share-transcript.ts";
+import { parseVerifiedWorkspaces, proveUploads, SHARE_CURSOR_PREFIX, SHARE_RESET_MARGIN_MS, sessionShareTranscript, shareFinalBackstopMs, shareReadSlots, type ShareTranscriptDeps } from "../session-share-transcript.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => cleanups.splice(0).forEach((f) => f()));
@@ -293,10 +294,15 @@ describe("the decision point", () => {
     await w.put({ texts: ["new"], batchId: "since" });
     expect(await w.read(KEY)).toEqual(refused("not_found"));
 
+    // Clocks may differ by up to the margin, as the drain allows: a line that looks up to 5 minutes newer still refuses.
+    expect(SHARE_RESET_MARGIN_MS).toBe(RESET_MARGIN_DEFAULT_MS);
     const fresh = world({ fenced: async () => ({ withdrawn: false, lastResetAtMs }) });
     await fresh.put({ texts: ["only new"] });
-    const r = await fresh.read(KEY);
-    expect(r.eligible && r.events.map((e) => e.content)).toEqual(["only new"]);
+    for (const [ago, shown] of [[-60_000, false], [0, false], [240_000, false], [360_000, true]] as const) {
+      lastResetAtMs = Date.now() - ago;
+      const r = await fresh.read(KEY);
+      expect([ago, r.eligible ? r.events.map((e) => e.content) : r]).toEqual([ago, shown ? ["only new"] : refused("not_found")]);
+    }
   });
 
   test("the boundary: a withdrawal after its own last check is not seen by this page, and stops the next one", async () => {
@@ -324,21 +330,21 @@ describe("the decision point", () => {
 
   test("a stalled final check on a dead connection keeps its slot until the backstop", async () => {
     let queries = 0;
-    const w = world({ finalCheckMs: 10, finalBackstopMs: 130, deadlineMs: 40, generation: () => { queries++; return new Promise<never>(() => {}); } });
+    const w = world({ finalCheckMs: 10, finalBackstopMs: 900, deadlineMs: 300, generation: () => { queries++; return new Promise<never>(() => {}); } });
     await w.put();
     const ask = () => w.read(KEY).then(() => "page", (e: Error) => e.message);
     expect(await ask()).toContain("did not finish in time");
     // The same link asking again waits for the slot and gives up: no second query joins the first.
     expect(await ask()).not.toContain("did not finish");
     expect(queries).toBe(1);
-    await Bun.sleep(130);
+    await Bun.sleep(900);
     expect(await ask()).toContain("did not finish in time");
     expect(queries).toBe(2);
   });
 
   test("a final check that is only slow frees its slot when it ends, not before and not at the backstop", async () => {
     let queries = 0, end = () => {};
-    const w = world({ finalCheckMs: 10, deadlineMs: 40, generation: () => { queries++; return new Promise<string>((done) => { end = () => done("late"); }); } });
+    const w = world({ finalCheckMs: 10, deadlineMs: 300, generation: () => { queries++; return new Promise<string>((done) => { end = () => done("late"); }); } });
     await w.put();
     const ask = () => w.read(KEY).then(() => "page", (e: Error) => e.message);
     expect(await ask()).toContain("did not finish in time");
@@ -348,6 +354,23 @@ describe("the decision point", () => {
     await Bun.sleep(1);
     expect(await ask()).toContain("did not finish in time");
     expect(queries).toBe(2);
+    end();
+  });
+
+  test("the refusals after a failed read keep its slot until they end", async () => {
+    let asked = 0, end = () => {};
+    // Every second check is the one after the failed read.
+    const w = world({ finalCheckMs: 10, deadlineMs: 300, source: async () => { throw new Error("store down"); },
+      check: () => (++asked % 2 ? Promise.resolve("eligible" as const) : new Promise((done) => { end = () => done("eligible"); })) });
+    const ask = () => w.read(KEY).then(() => "page", (e: Error) => e.message);
+    expect(await ask()).toContain("did not finish in time");
+    expect(await ask()).not.toContain("did not finish");
+    expect(asked).toBe(3); // Only its first check: it never had the slot, so nothing joined the slow one.
+    end();
+    await Bun.sleep(1);
+    asked = 0;
+    expect(await ask()).toContain("did not finish in time");
+    expect(asked).toBe(2);
     end();
   });
 
@@ -382,15 +405,20 @@ describe("the S3 ledger's fence, written by the ledger itself", () => {
   const select = (store: ObjectStore, enabled: boolean, sessions: [string, string][] = [["claude", "sess-1"]]) =>
     s3Ledger(store, "96bulls").setSessionUploads({ tenant: TENANT, originId: "origin-1", sessions, enabled });
 
-  test("absent: nothing withdrawn; a deselection refuses exactly that session for that user until it is lifted", async () => {
+  test("absent: nothing withdrawn; a deselection refuses exactly that session for that user, also after it is lifted", async () => {
     const { store } = world();
     expect((await shareFenced(store, "96bulls", who)).withdrawn).toBe(false);
     await select(store, false);
     expect((await shareFenced(store, "96bulls", who)).withdrawn).toBe(true);
     for (const other of [{ source: "codex" }, { sessionId: "sess-2" }, { userId: "user-2" }, { workspaceId: "ws-b" }, { orgId: "org-b" }])
       expect([other, (await shareFenced(store, "96bulls", { ...who, ...other })).withdrawn]).toEqual([other, false]);
+    // Turned on again: the old lines are still stored, so it stays withdrawn for exactly that session and user.
     await select(store, true);
-    expect((await shareFenced(store, "96bulls", who)).withdrawn).toBe(false);
+    expect((await shareFenced(store, "96bulls", who)).withdrawn).toBe(true);
+    expect((await shareFenced(store, "96bulls", { ...who, sessionId: "sess-2" })).withdrawn).toBe(false);
+    // Turning on what was never off marks nothing.
+    await select(store, true, [["claude", "sess-2"]]);
+    expect((await shareFenced(store, "96bulls", { ...who, sessionId: "sess-2" })).withdrawn).toBe(false);
   });
 
   test("a pending deselection refuses; a running reset, a pending one and an unreadable fence throw", async () => {

@@ -12,7 +12,7 @@ import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { createReadApi, type VerifiedIdentity } from "../app.ts";
 import { poolTenantRunner, sqlLiveness, sqlOperatorErased, type TenantRunner } from "../liveness.ts";
 import { serviceCanonicalDeps } from "../service-canonical.ts";
-import { sqlSessionShareCheck } from "../session-share-check.ts";
+import { fencedSessionShareCheck, sqlSessionShareCheck } from "../session-share-check.ts";
 import { parseVerifiedWorkspaces, sessionShareTranscript } from "../session-share-transcript.ts";
 import { batch, record } from "../../session-ingest/__tests__/support.ts";
 import { s3Ledger, s3LedgerKeys } from "../../session-ingest/ledger-s3.ts";
@@ -181,14 +181,54 @@ describe("share-check over the real function", () => {
     // Indexed again since, but the session began before the reset: the lines the reset deleted may still be in it.
     expect(await check("reset", asR)).toBe("not_found");
     const told = (oldest: string) => sqlSessionShareCheck(run, "objects")({ orgId: "org-a", workspaceId: "ws-a", userId: "user-r", source: "claude", sessionId: "reset" }, oldest);
-    expect([await told("infinity"), await told(new Date(Date.now() + 60_000).toISOString()), await told("2026-01-01T00:00:00Z"), await told("-infinity")]).toEqual(["eligible", "eligible", "not_found", "not_found"]);
-    await raw("UPDATE sessions.session_index SET created_at=now()+interval '1 second' WHERE session_id='reset'");
+    expect([await told("infinity"), await told(new Date(Date.now() + 360_000).toISOString()), await told(new Date(Date.now() + 240_000).toISOString()), await told("2026-01-01T00:00:00Z"), await told("-infinity")]).toEqual(["eligible", "eligible", "not_found", "not_found", "not_found"]);
+    // Within the clock margin after the reset, then past it.
+    await raw("UPDATE sessions.session_index SET created_at=now()+interval '4 minutes' WHERE session_id='reset'");
+    expect(await check("reset", asR)).toBe("not_found");
+    await raw("UPDATE sessions.session_index SET created_at=now()+interval '6 minutes' WHERE session_id='reset'");
     expect(await check("reset", asR)).toBe("eligible");
     await pointer("leaving", { user: THIRD });
     expect(await check("leaving", { as: { userId: THIRD } })).toBe("eligible");
     await raw("INSERT INTO sessions.operator_user_erasures(request_id,org_id,workspace_id,user_id,state,origins) VALUES('ue','org-a','ws-a',$1,'purging','{}')", [THIRD]);
     expect(await check("leaving", { as: { userId: THIRD } })).toBe("not_found");
     expect(await objects("leaving", THIRD)).toBe("not_found");
+  });
+
+  test("turned off and on again stays not_found for good, under either id form; a reset marks only what it deletes", async () => {
+    const select = (id: string, enabled: boolean, user = OWNER) =>
+      db.query("SELECT sessions.ingest_apply_selection('org-a','ws-a',$1,'o-1',jsonb_build_array(jsonb_build_array('claude',$2::text)),$3)", [user, id, enabled]);
+    for (const form of ["p", "c"]) {
+      const p = `again-p-${form}`, c = `again-c-${form}`, named = form === "p" ? p : c;
+      await pointer(p, { canonical: c });
+      // Turning on what was never off marks nothing; nor does a stranger's deselection.
+      await select(named, true); await select(named, false, OTHER);
+      for (const id of [p, c]) expect([id, await check(id), await objects(id)]).toEqual([id, "eligible", "eligible"]);
+      await select(named, false); await select(named, true);
+      expect((await db.query("SELECT 1 FROM sessions.upload_deletions WHERE user_id=$1 AND session_id=$2", [OWNER, named])).rows).toEqual([]);
+      for (const id of [p, c]) expect([id, await check(id), await objects(id)]).toEqual([id, "not_found", "not_found"]);
+    }
+    // A reset marks the session the ledger names, and not one that is uploaded later.
+    const who = { as: { userId: "user-m" } };
+    await pointer("marked", { user: "user-m" });
+    await raw("INSERT INTO sessions.ingest_session_ownership(org_id,workspace_id,user_id,origin_id,source,session_id) VALUES('org-a','ws-a','user-m','o-1','claude','marked')");
+    expect(await check("marked", who)).toBe("eligible");
+    await db.query("SELECT sessions.ingest_apply_reset('org-a','ws-a','user-m','r-m')");
+    await select("marked", true, "user-m");
+    await pointer("later", { user: "user-m" });
+    await raw("UPDATE sessions.session_index SET created_at=now()+interval '6 minutes',indexed_at=now()+interval '6 minutes' WHERE session_id IN('marked','later')");
+    expect([await check("marked", who), await objects("marked", "user-m"), await check("later", who), await objects("later", "user-m")]).toEqual(["not_found", "not_found", "eligible", "eligible"]);
+  });
+
+  test("share-check also refuses what only the fence knows, and an unreadable fence is an outage", async () => {
+    await pointer("fence-only");
+    const key = { orgId: "org-a", workspaceId: "ws-a", userId: OWNER, source: "claude", sessionId: "fence-only" };
+    const asked: unknown[] = [];
+    const route = (fenced: () => Promise<{ withdrawn: boolean }>) => fencedSessionShareCheck(sqlSessionShareCheck(run), (k) => { asked.push(k); return fenced(); });
+    expect(await route(async () => ({ withdrawn: false }))(key)).toBe("eligible");
+    expect(await route(async () => ({ withdrawn: true }))(key)).toBe("not_found");
+    expect(asked).toEqual([key, key]);
+    await expect(route(async () => { throw new Error("fence unreadable"); })(key)).rejects.toThrow("fence unreadable");
+    expect(await route(async () => ({ withdrawn: true }))({ ...key, userId: OTHER })).toBe("not_owner");
   });
 
   test("text known to be unscrubbed is not_found under every id form, even when a second pointer is clean", async () => {
@@ -372,6 +412,27 @@ describe("share-transcript end to end: the real writer, S3 ledger, pointer SQL a
       expect([ledger, await s.ask()]).toEqual([ledger, gone]);
     }
     await raw("DELETE FROM sessions.upload_resets WHERE request_id='after-reset'");
+  });
+
+  test("turned off, then on again: the old line is never shared, with or without a new upload, whichever of SQL and the fence knows", async () => {
+    for (const ledger of ["s3", "sql"]) for (const knows of ["fence", "sql"]) for (const again of [false, true]) {
+      const name = `${ledger}-${knows}-${again}`, id = `e2e-off-on-${name}`, s = await shared(id, { INGEST_LEDGER: ledger });
+      const select = (enabled: boolean) => knows === "fence"
+        ? s.ledger.setSessionUploads({ tenant: T, originId: "origin-1", sessions: [["claude", id]], enabled })
+        : db.query("SELECT sessions.ingest_apply_selection('org-a','ws-a',$1,'origin-1',jsonb_build_array(jsonb_build_array('claude',$2::text)),$3)", [OWNER, id, enabled]);
+      // Never off: a second upload changes nothing.
+      const before = await s.ask();
+      expect([name, before.eligible && before.events.map((e) => e.content)]).toEqual([name, ["line 1"]]);
+      await select(false);
+      expect([name, await s.ask()]).toEqual([name, gone]);
+      await select(true);
+      if (again) await s.upload(2);
+      expect([name, await s.ask()]).toEqual([name, gone]);
+    }
+    const never = await shared("e2e-never-off");
+    await never.upload(2);
+    const r = await never.ask();
+    expect(r.eligible && r.events.map((e) => e.content)).toEqual(["line 1", "line 2"]);
   });
 
   test("a re-upload that lands between the two checks is read again, whole", async () => {

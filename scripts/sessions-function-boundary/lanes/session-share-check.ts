@@ -9,7 +9,8 @@ async function rollback(ctx: LaneContext): Promise<Record<string, string>> {
   const checksum = createHash("sha256").update(ctx.sql).digest("hex");
   return { "supabase/rollbacks/20261216060000_session_share_check.down.sql": [
     "-- Generated share check rollback. Drops one read-only function; no data. Turn",
-    "-- READ_API_SESSION_SHARE_CHECK_ENABLED off first: with it on and the function gone the route answers 503.",
+    "-- READ_API_SESSION_SHARE_CHECK_ENABLED and READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED off first: with either on and the",
+    "-- function gone its route answers 503.",
     "BEGIN ISOLATION LEVEL READ COMMITTED;",
     "SET LOCAL lock_timeout = '5s';",
     "SELECT pg_advisory_xact_lock(961996,1);",

@@ -13,8 +13,8 @@
 -- Verdicts (the caller sees nothing else):
 --   not_found        no live pointer row for this id and source; or ANY id form of it is receipted, fenced, scoped or
 --                    owner-bound by an erase, tombstoned (pointer or directory row), or holds text known to be
---                    unscrubbed (scrub_quarantined: a share goes to strangers); or the caller deselected it
---                    (upload_deletions), reset all uploads after any of it was stored (upload_resets, p_oldest), or is being
+--                    unscrubbed (scrub_quarantined: a share goes to strangers); or the caller EVER deselected it
+--                    (upload_deletions, ingest_fence_versions), reset all uploads after any of it was stored (upload_resets, p_oldest), or is being
 --                    erased (operator_user_erasures). One answer for all of them.
 --   eligible         a live pointer, none of the above, and the owner-erase proof (20261211001000
 --                    ingest_owner_erase_proof, unchanged) says every row naming the session is the caller's
@@ -31,7 +31,8 @@
 --
 -- p_oldest is when the session's OLDEST stored line was received. "Delete all my uploads" leaves the lines of a session
 -- uploaded to again afterwards in its objects, so any line from before the reset refuses the whole session, however new
--- the pointer is. 'infinity': the caller has not read the lines yet and will ask again when it has. '-infinity': they
+-- the pointer is, and so does one from the 5 minutes after it: the line's time is the ingest host's clock, the reset's
+-- the database's (src/session-ingest/buffered-drain.ts allows the same). 'infinity': the caller has not read the lines yet and will ask again when it has. '-infinity': they
 -- have no readable time. NULL (share-check, which never reads them): the session's first activity stands in.
 --
 -- Stricter than the owner erase, deliberately: the erase may delete a partly tombstoned or deselected session, a
@@ -75,11 +76,15 @@ BEGIN
       AND d.session_id=ANY(v_ids))
   OR EXISTS(SELECT 1 FROM sessions.upload_deletions AS u
     WHERE u.org_id=v_org AND u.workspace_id=v_ws AND u.user_id=v_user AND u.source=p_source AND u.session_id=ANY(v_ids))
+  -- Turning uploads on again deletes the row above and leaves the old lines stored. The version row stays: only a
+  -- deletion of this session (a deselection, or a reset that found it) writes one, an ordinary upload never does.
+  OR EXISTS(SELECT 1 FROM sessions.ingest_fence_versions AS fv
+    WHERE fv.org_id=v_org AND fv.workspace_id=v_ws AND fv.user_id=v_user AND fv.source=p_source AND fv.session_id=ANY(v_ids))
   -- A reset fences only the sessions the ledger names; a pointer it did not name stays live. Not indexed since, or
   -- holding a line from before it = gone.
   OR EXISTS(SELECT 1 FROM sessions.upload_resets AS z JOIN sessions.session_index AS s
       ON s.org_id=v_org AND s.workspace_id=v_ws AND s.harness=p_source AND s.user_id=v_user
-     AND(s.indexed_at<=z.reset_at OR coalesce(p_oldest,s.created_at)<=z.reset_at)
+     AND(s.indexed_at<=z.reset_at OR coalesce(p_oldest,s.created_at)<z.reset_at+interval '5 minutes')
      AND(s.session_id=ANY(v_ids) OR s.canonical_session_id=ANY(v_ids))
     WHERE z.org_id=v_org AND z.workspace_id=v_ws AND z.user_id=v_user)
   OR EXISTS(SELECT 1 FROM sessions.operator_user_erasures AS e

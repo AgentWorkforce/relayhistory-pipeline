@@ -91,7 +91,7 @@ import { createClickHouseClient } from "../session-pipeline/vendor/search-index/
 import { createReadApi, parseDirectoryWorkspaces, type ReadApiDeps } from "./app.ts";
 import { sqlDirectory } from "./directory.ts";
 import { sqlSessionSources } from "./session-sources.ts";
-import { shareCheckWiring, sqlSessionShareCheck } from "./session-share-check.ts";
+import { fencedSessionShareCheck, shareCheckWiring, sqlSessionShareCheck } from "./session-share-check.ts";
 import { parseVerifiedWorkspaces, sessionShareTranscript } from "./session-share-transcript.ts";
 import { sqlBriefTitles } from "./brief-titles.ts";
 import {
@@ -819,7 +819,9 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     ...(summarySearch ? { summarySearch: true } : {}),
     ...(summarySearchPg ? { summarySearchBackend: "postgres" as const } : {}),
     ...(exactTrueFlag(env[READ_API_SESSION_SOURCES_ENABLED]) ? { sessionSources: sqlSessionSources(poolTenantRunner(pool as never)) } : {}),
-    ...(shareCheck === "on" ? { sessionShareCheck: sqlSessionShareCheck(poolTenantRunner(pool as never)) } : {}),
+    ...(shareCheck === "on" ? { sessionShareCheck: canonical?.shareFenced
+      ? fencedSessionShareCheck(sqlSessionShareCheck(poolTenantRunner(pool as never)), canonical.shareFenced)
+      : sqlSessionShareCheck(poolTenantRunner(pool as never)) } : {}),
     ...shareTranscriptDeps,
     ...(messageOrigin ? { messageOrigin: true } : {}),
     briefTitles: sqlBriefTitles(poolTenantRunner(pool as never)),

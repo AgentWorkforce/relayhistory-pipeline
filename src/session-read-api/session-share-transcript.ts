@@ -118,6 +118,8 @@ export interface ShareTranscriptDeps {
 /** The last refusals and the generation check together: a page must not leave long after the check that allowed it. */
 export const SHARE_FINAL_CHECK_MS = 3000;
 export const SHARE_FENCE_MS = 3000;
+/** A line's time is the ingest host's clock, a reset's may be the database's: the margin buffered-drain.ts allows between them. */
+export const SHARE_RESET_MARGIN_MS = 5 * 60_000;
 /**
  * A read keeps its slot until those lookups have really ended, also after it gave up on them. This timer, from their
  * start, is only for a dead connection, which never says so. It is above everything they can take on a live one:
@@ -184,14 +186,15 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
     const who = { orgId, workspaceId, userId, source, sessionId };
     // SQL first, the fence last: a withdrawal reaches the fence before SQL.
     // "Delete all my uploads" does not remove the old lines of a session that is uploaded to again: they are still in its
-    // objects. So once the lines are read, ONE received at or before the caller's last reset refuses the whole session.
+    // objects. So once the lines are read, ONE received before the caller's last reset, or within the clock margin after it,
+    // refuses the whole session.
     // NaN, an unreadable time, counts as older than any reset.
     let oldestMs: number | undefined;
     const refusal = async (): Promise<ShareRefusal | undefined> => {
       const verdict = await deps.check(who, oldestMs === undefined ? "infinity" : Number.isFinite(oldestMs) ? new Date(oldestMs).toISOString() : "-infinity");
       if (verdict !== "eligible") return verdict;
       const fence = await deps.fenced(who);
-      return fence.withdrawn || (oldestMs !== undefined && fence.lastResetAtMs > 0 && !(oldestMs > fence.lastResetAtMs)) ? "not_found" : undefined;
+      return fence.withdrawn || (oldestMs !== undefined && fence.lastResetAtMs > 0 && !(oldestMs >= fence.lastResetAtMs + SHARE_RESET_MARGIN_MS)) ? "not_found" : undefined;
     };
     const before = await refusal();
     if (before) return { eligible: false, reason: before };
@@ -210,7 +213,13 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
       },
     };
     const session = JSON.stringify([orgId, workspaceId, source, sessionId]);
-    const attempt = async () => {
+    const changed = (error: unknown) => error instanceof CanonicalReadError && error.reason === "source_generation_changed";
+    /** Ends when the lookups do, or at the backstop for a dead connection. */
+    const ended = (lookups: Promise<unknown>): Promise<void> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([settled(lookups), new Promise<void>((done) => { timer = setTimeout(done, finalBackstopMs); })]).finally(() => clearTimeout(timer));
+    };
+    const attempt = async (mayRetry: boolean) => {
       let generation = "", read: CanonicalIdentity | undefined, release: (() => void) | undefined, work: Promise<unknown> = Promise.resolve(), over = false;
       try {
         const page = await canonicalEventPage({
@@ -245,27 +254,29 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
           if ((await deps.generation(proven)) !== generation) throw new CanonicalReadError("source_generation_changed");
           return { eligible: true as const, generation };
         })();
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        work = Promise.race([settled(final), new Promise<void>((done) => { timer = setTimeout(done, finalBackstopMs); })]).finally(() => clearTimeout(timer));
+        work = ended(final);
         const decided = await within(finalCheckMs, final);
         return decided.eligible ? { ...decided, page } : decided;
+      } catch (error) {
+        // Without a slot nothing was read, and the first refusals stand. A changed first page is read again instead.
+        if (!release || error instanceof FinalCheckStalled || (mayRetry && changed(error))) throw error;
+        // A session erased or claimed meanwhile is that answer, whatever the read tripped over.
+        const again = refusal();
+        work = Promise.all([work, ended(again)]);
+        const reason = await within(finalCheckMs, again);
+        if (reason) return { eligible: false as const, reason };
+        throw error;
       } finally {
         over = true;
         // A read past its deadline still holds its memory, and a stalled check its query, until that work has ended.
         if (release) void work.then(release);
       }
     };
-    const changed = (error: unknown) => error instanceof CanonicalReadError && error.reason === "source_generation_changed";
-
     let result: Awaited<ReturnType<typeof attempt>>;
     try {
       // One retry: an upload landed while the first page was being read.
-      result = await attempt().catch((error) => { if (cursor === undefined && changed(error)) return attempt(); throw error; });
+      result = await attempt(cursor === undefined).catch((error) => { if (cursor === undefined && changed(error)) return attempt(false); throw error; });
     } catch (error) {
-      // A session erased or claimed meanwhile is that answer, whatever the read tripped over.
-      if (error instanceof FinalCheckStalled) throw error;
-      const during = await within(finalCheckMs, refusal());
-      if (during) return { eligible: false, reason: during };
       if (error instanceof NoSuchSession) return { eligible: false, reason: "not_found" };
       if (error instanceof UnverifiableOrigin) return { eligible: false, reason: "unverifiable_origin" };
       if (changed(error)) throw new ShareGenerationChanged();
