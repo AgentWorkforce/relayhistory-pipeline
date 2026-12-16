@@ -18,9 +18,11 @@ import { canonicalManifestIdentity } from "../../shared/manifest-identity.ts";
 import { objectKey, type ManifestV1, type ObjectStore } from "../../shared/vendor.ts";
 import { canonicalSnapshot, canonicalSourceGeneration, type CanonicalPointer } from "../canonical.ts";
 import { serviceCanonicalDeps } from "../service-canonical.ts";
-import type { ShareCheckVerdict } from "../session-share-check.ts";
+import { poolTenantRunner, READ_POOL_CONNECT_MS, READ_POOL_STATEMENT_MS } from "../liveness.ts";
+import { sqlCanonicalPointers } from "../session-timing-source.ts";
+import { sqlSessionShareCheck, type ShareCheckVerdict } from "../session-share-check.ts";
 import { shareFenced } from "../session-share-fence.ts";
-import { parseVerifiedWorkspaces, proveUploads, SHARE_CURSOR_PREFIX, sessionShareTranscript, shareReadSlots, type ShareTranscriptDeps } from "../session-share-transcript.ts";
+import { parseVerifiedWorkspaces, proveUploads, SHARE_CURSOR_PREFIX, sessionShareTranscript, shareFinalBackstopMs, shareReadSlots, type ShareTranscriptDeps } from "../session-share-transcript.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => cleanups.splice(0).forEach((f) => f()));
@@ -311,7 +313,7 @@ describe("the decision point", () => {
   test("a stalled final check is an outage, quickly, and gives the slot back", async () => {
     for (const stalled of ["check", "generation"] as const) {
       let n = 0;
-      const w = world({ finalCheckMs: 20, finalSettleMs: 10,
+      const w = world({ finalCheckMs: 20, finalBackstopMs: 30,
         ...(stalled === "check" ? { check: () => (++n % 2 === 0 ? new Promise<never>(() => {}) : Promise.resolve("eligible" as const)) } : { generation: () => new Promise<never>(() => {}) }) });
       await w.put();
       const from = performance.now();
@@ -320,9 +322,9 @@ describe("the decision point", () => {
     }
   });
 
-  test("a stalled final check keeps its slot until its query has ended or the server must have cancelled it", async () => {
+  test("a stalled final check on a dead connection keeps its slot until the backstop", async () => {
     let queries = 0;
-    const w = world({ finalCheckMs: 10, finalSettleMs: 120, deadlineMs: 40, generation: () => { queries++; return new Promise<never>(() => {}); } });
+    const w = world({ finalCheckMs: 10, finalBackstopMs: 130, deadlineMs: 40, generation: () => { queries++; return new Promise<never>(() => {}); } });
     await w.put();
     const ask = () => w.read(KEY).then(() => "page", (e: Error) => e.message);
     expect(await ask()).toContain("did not finish in time");
@@ -332,6 +334,39 @@ describe("the decision point", () => {
     await Bun.sleep(130);
     expect(await ask()).toContain("did not finish in time");
     expect(queries).toBe(2);
+  });
+
+  test("a final check that is only slow frees its slot when it ends, not before and not at the backstop", async () => {
+    let queries = 0, end = () => {};
+    const w = world({ finalCheckMs: 10, deadlineMs: 40, generation: () => { queries++; return new Promise<string>((done) => { end = () => done("late"); }); } });
+    await w.put();
+    const ask = () => w.read(KEY).then(() => "page", (e: Error) => e.message);
+    expect(await ask()).toContain("did not finish in time");
+    expect(await ask()).not.toContain("did not finish");
+    expect(queries).toBe(1);
+    end();
+    await Bun.sleep(1);
+    expect(await ask()).toContain("did not finish in time");
+    expect(queries).toBe(2);
+    end();
+  });
+
+  test("the backstop is above every limit of the real lookups added up", async () => {
+    // Each statement at its limit and COMMIT failing: the most statements a lookup can send.
+    let ms = 0;
+    const run = poolTenantRunner({ async connect() {
+      ms += READ_POOL_CONNECT_MS;
+      return { release() {}, async query(text: string) {
+        ms += READ_POOL_STATEMENT_MS;
+        if (text === "COMMIT") throw new Error("statement timeout");
+        return { rows: text.includes("session_share_check_for") ? [{ verdict: "eligible" }] : [] };
+      } };
+    } });
+    const { sessionId, source, orgId, workspaceId } = KEY;
+    await expect(sqlSessionShareCheck(run, "objects")(KEY, "infinity")).rejects.toThrow("statement timeout");
+    await expect(sqlCanonicalPointers(run).pointers({ sessionId, source, orgId, workspaceId })).rejects.toThrow("statement timeout");
+    expect(ms).toBe(26_000);
+    for (const fenceMs of [3000, 60_000]) expect(shareFinalBackstopMs(fenceMs)).toBe(ms + fenceMs + 1000);
   });
 
   test("an alias id no pointer carries is not_found, never an empty transcript", async () => {

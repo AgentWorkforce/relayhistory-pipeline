@@ -115,7 +115,7 @@ import {
 import { sqlSessionIntel } from "./session-intel-workspace.ts";
 import { sqlWorkGroups } from "./work-groups.ts";
 import { parseAdvisoryNotifyRows, READ_API_ADVISORY_NOTIFY_ROWS } from "./advisory-priority.ts";
-import { poolTenantRunner, sqlLiveness, sqlOperatorErased, type SqlQuery } from "./liveness.ts";
+import { poolTenantRunner, READ_POOL_CONNECT_MS, READ_POOL_STATEMENT_MS, sqlLiveness, sqlOperatorErased, type SqlQuery } from "./liveness.ts";
 import { ERASE_FENCE_FLAG, eraseRuntimeFlag } from "../session-erase/flags.ts";
 import { createS3Store } from "../shared/vendor.ts";
 import { createAzureBlobStore, type AzureBlobConfig } from "../../packages/object-store/src/azure.ts";
@@ -716,12 +716,12 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     application_name: "96bulls-session-read-api",
     ssl: tls,
     idleTimeoutMillis: 60_000,
-    connectionTimeoutMillis: 2_000,
+    connectionTimeoutMillis: READ_POOL_CONNECT_MS,
     // Covers index queries and tenant completeness/liveness/directory SQL on
     // this pool. Queued work may outlive the HTTP deadline: these are limits
     // on acquisition and each server statement, not AbortSignal cancellation.
-    statement_timeout: 2_000, // Matches the existing reader-role bootstrap bound.
-    options: "-c statement_timeout=2000", // Nonempty: pg otherwise uses PGOPTIONS.
+    statement_timeout: READ_POOL_STATEMENT_MS, // Matches the existing reader-role bootstrap bound.
+    options: `-c statement_timeout=${READ_POOL_STATEMENT_MS}`, // Nonempty: pg otherwise uses PGOPTIONS.
   });
   pool.on("error", (err) => log.error("read api pool error", { error_code: (err as { code?: string }).code ?? "pool_error" }));
   // The admission principal: its own pool, never the read role's.

@@ -650,7 +650,7 @@ more and must still name the proven generation, so that last check judged exactl
 change is a 409. The promise, per request: **no page is served if the withdrawal was recorded before that request's
 final check.** One recorded after it can miss that page, like a response already on its way, and stops the next
 request; several pods, or several readers, can each have one such request in flight. The last refusals and the pointer
-read share one 3 s limit, then 503 (the read's slot stays taken until those lookups end, at most 5 s more), so a page cannot leave long after the check that allowed it.
+read share one 3 s limit, then 503 (the read's slot stays taken until those lookups end; a connection that never answers is given up after the sum of all their limits, 30 s by default), so a page cannot leave long after the check that allowed it.
 
 With the S3 ledger a deselection or reset reaches
 `upload-fences.json` before SQL, or only there if the SQL step fails, so each round of refusals also reads that object

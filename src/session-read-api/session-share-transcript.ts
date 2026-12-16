@@ -29,6 +29,7 @@ import { LIVE_OWNER, liveMachineId } from "../session-ingest/writer.ts";
 import { manifestUserId } from "./canonical-projection.ts";
 import { CanonicalReadError, type CanonicalDeps, type CanonicalIdentity, type CanonicalPointer } from "./canonical.ts";
 import { CANONICAL_CURSOR_PREFIX, canonicalEventPage } from "./canonical-events.ts";
+import { tenantLookupLimitMs } from "./liveness.ts";
 import type { ShapedEvent } from "./page.ts";
 import type { SessionShareCheck, ShareCheckVerdict } from "./session-share-check.ts";
 import type { ShareFenceVerdict } from "./session-share-fence.ts";
@@ -108,17 +109,24 @@ export interface ShareTranscriptDeps {
   deadlineMs?: number;
   /** Default SHARE_FINAL_CHECK_MS. */
   finalCheckMs?: number;
-  /** Default SHARE_FINAL_SETTLE_MS. */
-  finalSettleMs?: number;
+  /** The limit on one `fenced` read. Default SHARE_FENCE_MS. */
+  fenceMs?: number;
+  /** Default shareFinalBackstopMs(fenceMs). */
+  finalBackstopMs?: number;
 }
 
 /** The last refusals and the generation check together: a page must not leave long after the check that allowed it. */
 export const SHARE_FINAL_CHECK_MS = 3000;
+export const SHARE_FENCE_MS = 3000;
 /**
- * After that limit the read keeps its slot until those lookups have ended, at most this long: by then the server has
- * cancelled its query (connection wait 2 s, statement_timeout 2 s), and only a dead connection has not said so.
+ * A read keeps its slot until those lookups have really ended, also after it gave up on them. This timer, from their
+ * start, is only for a dead connection, which never says so. It is above everything they can take on a live one:
+ *   the share check   2 s connection wait + 6 statements x 2 s (user setting and function, and the runner's 4)  14 s
+ *   the fence read    its own limit, `fenceMs`                                                                   3 s
+ *   the generation    2 s connection wait + 5 statements x 2 s (the pointer query, and the runner's 4)          12 s
+ *   and 1 s to spare: 30 s with the default fence limit.
  */
-export const SHARE_FINAL_SETTLE_MS = 5000;
+export const shareFinalBackstopMs = (fenceMs: number): number => tenantLookupLimitMs(2) + fenceMs + tenantLookupLimitMs(1) + 1000;
 const settled = (work: Promise<unknown>) => work.then(() => {}, () => {});
 class FinalCheckStalled extends Error {}
 async function within<T>(ms: number, work: Promise<T>): Promise<T> {
@@ -166,7 +174,7 @@ export function shareReadSlots(running = SHARE_READS_RUNNING, waiting = SHARE_RE
 const tooLarge = (e: CanonicalReadError) => e.reason === "pointer_bound" || e.details.some((d) => d.endsWith("_too_large"));
 
 export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareTranscript {
-  const slots = shareReadSlots(), finalCheckMs = deps.finalCheckMs ?? SHARE_FINAL_CHECK_MS, finalSettleMs = deps.finalSettleMs ?? SHARE_FINAL_SETTLE_MS;
+  const slots = shareReadSlots(), finalCheckMs = deps.finalCheckMs ?? SHARE_FINAL_CHECK_MS, finalBackstopMs = deps.finalBackstopMs ?? shareFinalBackstopMs(deps.fenceMs ?? SHARE_FENCE_MS);
   return async (key) => {
     const { orgId, workspaceId, userId, source, sessionId, limit } = key;
     if (!deps.verifiedWorkspaces.has(orgId, workspaceId)) return { eligible: false, reason: "workspace_not_verified" };
@@ -238,7 +246,7 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
           return { eligible: true as const, generation };
         })();
         let timer: ReturnType<typeof setTimeout> | undefined;
-        work = Promise.race([settled(final), new Promise<void>((done) => { timer = setTimeout(done, finalCheckMs + finalSettleMs); })]).finally(() => clearTimeout(timer));
+        work = Promise.race([settled(final), new Promise<void>((done) => { timer = setTimeout(done, finalBackstopMs); })]).finally(() => clearTimeout(timer));
         const decided = await within(finalCheckMs, final);
         return decided.eligible ? { ...decided, page } : decided;
       } finally {

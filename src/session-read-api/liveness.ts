@@ -47,6 +47,14 @@ export function tenantBeginSql(repeatableRead: boolean): string {
   return repeatableRead ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN READ ONLY";
 }
 
+/** The read pool's limits (lambda.ts): the wait for a connection, and the server's limit on EACH statement. */
+export const READ_POOL_CONNECT_MS = 2_000, READ_POOL_STATEMENT_MS = 2_000;
+/**
+ * The longest a poolTenantRunner lookup of `statements` queries can run on a live connection: the connection wait, then
+ * one statement limit each for BEGIN, the tenant settings, the queries, COMMIT, and the ROLLBACK after a failed COMMIT.
+ */
+export const tenantLookupLimitMs = (statements: number): number => READ_POOL_CONNECT_MS + (4 + statements) * READ_POOL_STATEMENT_MS;
+
 /** A TenantRunner over a pg-style pool (connect/release clients). */
 export function poolTenantRunner(pool: {
   connect(): Promise<{ query(text: string, params?: unknown[]): Promise<{ rows: unknown[] }>; release(): void }>;
