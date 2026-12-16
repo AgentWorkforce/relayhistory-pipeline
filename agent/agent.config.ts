@@ -64,6 +64,10 @@ export default defineLayeredAgent({
   // boundary read exactly this parameter; the boundary comes from this
   // agent's entry in layered-agents infra/agents.ts, which must match.
   // Pinned to what the host already uses (staging on dev); kit 0.1.58 refuses an implicit endpoint change.
+  // Dev is on the staging Relay only. Since kit 0.1.59 the profile also makes the
+  // lead register and reply on the staging Desktop's socket; before that it used
+  // production's, and staging refused its join_relay. Kit 0.1.66 turns off
+  // send_relay_message for a staging Codex lead, so replies go through that socket.
   relaySessions: {
     tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-sessions-pipeline`,
     ...(stage === "dev" ? { profile: "staging" as const } : {}),

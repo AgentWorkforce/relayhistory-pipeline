@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { AGENT_CARD_FILE, HOT_UPDATE_LANE_FILES, OPTIONAL_KIT_FILES, DEFAULT_LEAD_MODEL, DEFAULT_SESSION_ROTATION, DELEGATION_KIT_FILES, EC2_USER_DATA_ENCODED_LIMIT, ISSUE_WATCH_FILE, ISSUE_WATCH_KIT_FILES, RELAY_SESSIONS_KIT_FILES, STEWARDSHIP_FILE, STEWARDSHIP_KIT_FILES, WORKER_KIT_FILES, decide, fileReader, hostBoundaryPolicy, hostRolePolicy, hostRoleProps, hostTemplate, issueWatchConfig, leadHarness, networkParams, renderAgentCard, renderIssueWatch, renderStewardship, sessionRotationEnvLines, stewardship, userDataBase64 } from "@agentworkforce/layered-agent";
+import { AGENT_CARD_FILE, HOT_UPDATE_LANE_FILES, OPTIONAL_KIT_FILES, DEFAULT_LEAD_MODEL, DEFAULT_SESSION_ROTATION, DELEGATION_KIT_FILES, EC2_USER_DATA_ENCODED_LIMIT, ISSUE_WATCH_FILE, ISSUE_WATCH_KIT_FILES, RELAY_SESSIONS_KIT_FILES, STEWARDSHIP_FILE, STEWARDSHIP_KIT_FILES, WORKER_KIT_FILES, decide, fileReader, hostBoundaryPolicy, hostRolePolicy, hostRoleProps, hostTemplate, issueWatchConfig, leadHarness, networkParams, renderAgentCard, renderIssueWatch, renderStewardship, sessionRotationEnvLines, stewardship, userDataBase64, KIT_DIR, renderLeadStart } from "@agentworkforce/layered-agent";
 import agent from "../agent.config.ts";
 
 const AGENT_DIR = fileURLToPath(new URL("..", import.meta.url));
@@ -338,4 +338,13 @@ test("first deploy through the CLI: refused without --allow-restart (exit 2), al
   } finally {
     await fake.close();
   }
+});
+
+test("Relay socket: the dev lead registers and replies on the staging Desktop only", () => {
+  assert.equal(agent.input.relaySessions?.profile, "staging");
+  assert.equal(agent.input.relaySessions?.alsoProduction, undefined);
+  assert.match(agent.envFile, /^RELAY_PROFILE=staging$/m);
+  assert.doesNotMatch(agent.envFile, /^RELAY_(ALSO_PRODUCTION|PRODUCTION_MESSAGING)=/m);
+  const start = renderLeadStart(readFileSync(KIT_DIR + "lead-start.md", "utf8"), "1001", agent.input.relayName ?? "lead", "d", agent.input.relaySessions?.profile);
+  assert.deepEqual([...start.matchAll(/--unix-socket (\S+)/g)].map((m) => m[1]), Array(2).fill("/run/user/1001/agent-relay-alpha/relay.sock"));
 });
