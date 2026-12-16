@@ -127,6 +127,8 @@ Each is off by default in code; `compose.yaml` sets it for this install.
 - `READ_API_TURNS_ASSUME_NO_LEGACY=true` (read API): this install never had a Neon source, so `/turns` and `/metadata` serve canonical turns without a legacy coverage marker instead of 501 `turns_unknown`.
 - `READ_API_CANONICAL_PIN_LAGGING_POINTER=true` (read API): while the session pointer lags an async-admitted append, canonical reads serve the indexed generation instead of 501 `*_manifest_mismatch` (`docs/local-stack.md`).
 
+Still off here: `READ_API_SESSION_SHARE_CHECK_ENABLED` (set `RH_SESSION_SHARE_CHECK=true`; `docs/session-read-api-design.md`, "share-check"). `INGEST_LEDGER=sql` is written out once for ingest and the read API because that route needs both to agree.
+
 ## 5. The control token
 
 `selfhost-control` is the only identity authority (`docs/selfhost-composition.md`,

@@ -102,6 +102,7 @@ import { timingFromCanonical, type CanonicalRows } from "./session-timing-source
 import { TimingInputError } from "./timing.ts";
 import { EvidenceRequestError, readBabysitterEvidence, type EvidenceDeps } from "./babysitter-evidence.ts";
 import { SESSION_SOURCES_MAX, type SessionSources } from "./session-sources.ts";
+import type { SessionShareCheck } from "./session-share-check.ts";
 import { MAX_TURN_HARNESSES, TurnsInputError, mergeTurnRows, metadataResponse, turnRows, turnsResponse, type HarnessState } from "./session-turns-source.ts";
 import { clickhouseOutputBackend, type OutputBackend } from "./output-backend.ts";
 import { clickhouseDigestBackend, type DigestBackend } from "./digest-backend.ts";
@@ -301,6 +302,11 @@ export interface ReadApiDeps {
    * Absent = 501 `sources_not_configured`; nothing else changes.
    */
   sessionSources?: SessionSources;
+  /**
+   * READ_API_SESSION_SHARE_CHECK_ENABLED=true with INGEST_LEDGER=sql (self-host service only):
+   * GET /v1/sessions/:sessionId/share-check. Absent = 501 `share_check_not_configured`.
+   */
+  sessionShareCheck?: SessionShareCheck;
   /**
    * MESSAGE_ORIGIN_LABELS_ENABLED=true (exactly "true"): GET /v1/events serves `origin=`
    * (who wrote the event, message-origin.ts). Not true = 501 `param_origin`. A served
@@ -514,6 +520,9 @@ const MAX_AGENT_LENGTH = 200;
 const SUMMARY_SEARCH_PATH = "/v1/sessions/summaries/search";
 /** GET /v1/sessions/:sessionId/sources: fence-checks its own sources (both key forms) after its flag. */
 const SESSION_SOURCES_PATH = /^\/v1\/sessions\/[^/]+\/sources$/u;
+/** GET /v1/sessions/:sessionId/share-check: its SQL checks every fence under every id form, after its flag. */
+const SESSION_SHARE_CHECK_PATH = /^\/v1\/sessions\/[^/]+\/share-check$/u;
+const SHARE_CHECK_PARAMS: ReadonlySet<string> = new Set(["workspace", "source"]);
 const HARNESS_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 /** Session-list parameters the directory cannot answer: event or text questions. */
 /** The only parameters GET /v1/sessions/users reads; any other is not silently ignored (501). */
@@ -881,6 +890,8 @@ export function createReadApi(deps: ReadApiDeps) {
     // (This gate keys the fence on the requested id only: a fence written under another alias of
     // the same session is not seen here. Left as is; the per-session routes it guards take one.)
     if (SESSION_SOURCES_PATH.test(c.req.path)) return next();
+    // A fenced session must answer /share-check's own `not_found`, not this gate's 404.
+    if (SESSION_SHARE_CHECK_PATH.test(c.req.path)) return next();
     try {
       const identity = c.get("identity");
       attestWorkspace(c, identity);
@@ -2061,6 +2072,39 @@ export function createReadApi(deps: ReadApiDeps) {
       // Counts only, never the session id or a source name.
       log({ route: c.req.routePath, reason: "session_sources_served", count: sources.length, status: 200, correlation_id: c.get("correlationId") });
       return c.json({ sessionId, sources });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
+  /**
+   * GET /v1/sessions/:sessionId/share-check?workspace=&source= (deps.sessionShareCheck): may the
+   * token's user share exactly this session? Answers {"sessionId","source","eligible":true}, or
+   * `eligible:false` with `reason` not_owner | multiple_owners | not_found. Unknown, erased, fenced
+   * and deselected are one indistinguishable not_found. Order: the flag (501), the workspace (403),
+   * the directory canary (501), parameters and id (400), then one read. Identity comes only from the
+   * token; any parameter but the two is a 400. Ownership that cannot be proven is a 503.
+   */
+  app.get("/v1/sessions/:sessionId/share-check", async (c) => {
+    try {
+      const identity = c.get("identity");
+      const check = deps.sessionShareCheck;
+      if (!check) throw unsupported("share_check_not_configured");
+      if (!single(c, "workspace")) throw bad("workspace must be given exactly once");
+      attestWorkspace(c, identity);
+      requireCanary(identity, "directory");
+      if (Object.keys(c.req.query()).some((name) => !SHARE_CHECK_PARAMS.has(name))) throw bad("only workspace and source are accepted");
+      const source = single(c, "source");
+      if (!source || !HARNESS_NAME.test(source)) throw bad("source must be given exactly once and be a harness name");
+      const sessionId = c.req.param("sessionId");
+      // The bound and the alphabet of sessions.ingest_identifier: a refusal here is the caller's, not an outage.
+      // eslint-disable-next-line no-control-regex
+      if (!sessionId || new TextEncoder().encode(sessionId).length > 512 || /[\u0000-\u001f\u007f]/u.test(sessionId)) throw bad("sessionId is not valid");
+      if (!identity.userId) throw new HttpError(403, "forbidden", "token carries no user");
+      const verdict = await check({ orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId, source, sessionId });
+      // The verdict only: never a session, source or user id.
+      log({ route: c.req.routePath, reason: "share_check_served", verdict, status: 200, correlation_id: c.get("correlationId") });
+      return c.json(verdict === "eligible" ? { sessionId, source, eligible: true } : { sessionId, source, eligible: false, reason: verdict });
     } catch (error) {
       return fail(c, error);
     }

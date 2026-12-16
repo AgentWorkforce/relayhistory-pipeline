@@ -107,6 +107,11 @@ export function parseSummarySearchBackend(env: Record<string, unknown>): Summary
 /** GET /v1/sessions/:sessionId/sources: the live sources of one session id (session-sources.ts). Default off. */
 export const READ_API_SESSION_SOURCES_ENABLED = "READ_API_SESSION_SOURCES_ENABLED";
 /**
+ * Self-host SERVICE only, exactly "true": GET /v1/sessions/:sessionId/share-check (session-share-check.ts). Default
+ * off. Also needs INGEST_LEDGER=sql set explicitly in this process, and migration 20261216060000 applied.
+ */
+export const READ_API_SESSION_SHARE_CHECK_ENABLED = "READ_API_SESSION_SHARE_CHECK_ENABLED";
+/**
  * Self-host SERVICE only, default off (ReadApiDeps.sessionPartialRetryable): the first page of a session-scoped read
  * (GET /v1/sessions/:sessionId/events, GET /v1/events?session=) of a partial session answers 503
  * `backend_unavailable`, reason `session_partial`, `Retry-After: 60`, instead of 501 `session_partial`. The hosted

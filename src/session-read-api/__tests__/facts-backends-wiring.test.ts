@@ -73,6 +73,19 @@ describe("self-host service facts backends", () => {
     }
   });
 
+  test("share-check is wired by its flag with INGEST_LEDGER=sql only; a missing or S3 ledger leaves it off and the service up", async () => {
+    for (const [env, wired] of [
+      [{}, false],
+      [{ INGEST_LEDGER: "sql" }, false],
+      [{ READ_API_SESSION_SHARE_CHECK_ENABLED: "true" }, false],
+      [{ READ_API_SESSION_SHARE_CHECK_ENABLED: "true", INGEST_LEDGER: "s3" }, false],
+      [{ READ_API_SESSION_SHARE_CHECK_ENABLED: "true", INGEST_LEDGER: "sql" }, true],
+    ] as const) {
+      const built = await build({ ...ENV, ...env });
+      try { expect([env, built.deps.sessionShareCheck !== undefined]).toEqual([env, wired]); } finally { await built.close(); }
+    }
+  });
+
   test("each route is independent: one backend set, or ENABLED other than \"1\", wires only what is asked", async () => {
     const outputOnly = await build({ ...ENV, READ_API_OUTPUT_BACKEND: "postgres", READ_API_OUTPUT_ENABLED: "1", READ_API_DIGEST_ENABLED: "1" });
     expect([outputOnly.deps.output?.backend?.kind, outputOnly.deps.digest]).toEqual(["postgres", undefined]);

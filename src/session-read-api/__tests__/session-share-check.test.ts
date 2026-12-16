@@ -1,0 +1,83 @@
+/** The share-check route over a recording fake: refusal order, forged parameters, verdict shapes, flag and ledger wiring. */
+import { describe, expect, test } from "bun:test";
+import { AuthError, createReadApi, type ReadApiDeps, type VerifiedIdentity } from "../app.ts";
+import { READ_API_SESSION_SHARE_CHECK_ENABLED as FLAG } from "../config.ts";
+import { shareCheckWiring, sqlSessionShareCheck, type ShareCheckVerdict } from "../session-share-check.ts";
+import { memoryLiveness } from "./support.ts";
+
+const ID: VerifiedIdentity = { userId: "user-1", orgId: "org-a", workspaceId: "ws-a", scopes: ["rth:read"] };
+function api(verdict: ShareCheckVerdict | Error | null, over: Partial<ReadApiDeps> & { identity?: VerifiedIdentity } = {}) {
+  const calls: unknown[] = [], logs: Array<Record<string, unknown>> = [];
+  const { identity, ...deps } = over;
+  const app = createReadApi({
+    verify: async (t) => { if (t !== "good") throw new AuthError(401, "invalid_token", "token is not valid"); return identity ?? ID; },
+    ch: { database: "d", async command() { throw new Error("never"); }, async insert() { throw new Error("never"); }, async select() { throw new Error("never"); } },
+    liveness: memoryLiveness().liveness, completeSinceMs: 0, directoryWorkspaces: new Set(["ws-a"]), log: (f) => logs.push(f),
+    ...(verdict === null ? {} : { sessionShareCheck: async (key) => { calls.push(key); if (verdict instanceof Error) throw verdict; return verdict; } }),
+    ...deps,
+  });
+  const get = async (path: string, bearer = "good") => {
+    const r = await app.request(path, { headers: { authorization: `Bearer ${bearer}` } });
+    return { status: r.status, cache: r.headers.get("cache-control"), body: await r.json() as Record<string, any> };
+  };
+  return { get, calls, logs };
+}
+const PATH = "/v1/sessions/s-1/share-check";
+const OK = `${PATH}?workspace=ws-a&source=claude`;
+
+describe("GET /v1/sessions/:sessionId/share-check", () => {
+  test("the exact bodies; the key is the token's identity; no id in the log", async () => {
+    for (const v of ["eligible", "not_owner", "multiple_owners", "not_found"] as const) {
+      const a = api(v);
+      const r = await a.get(OK);
+      expect(r).toEqual({ status: 200, cache: "private, no-store", body: v === "eligible" ? { sessionId: "s-1", source: "claude", eligible: true } : { sessionId: "s-1", source: "claude", eligible: false, reason: v } });
+      expect(a.calls).toEqual([{ orgId: "org-a", workspaceId: "ws-a", userId: "user-1", source: "claude", sessionId: "s-1" }]);
+      expect(a.logs[0]).toMatchObject({ reason: "share_check_served", verdict: v });
+      expect(JSON.stringify(a.logs)).not.toMatch(/s-1|claude|user-1/u);
+    }
+  });
+
+  test("off is 501 whatever is asked, even with an erase fence bound, and reads nothing", async () => {
+    let fenceReads = 0;
+    const a = api(null, { operatorErased: async () => { fenceReads++; return true; } });
+    for (const p of [OK, PATH, `${PATH}?workspace=other&source=claude`]) expect(await a.get(p)).toMatchObject({ status: 501, body: { error: { code: "unsupported_by_backend", reason: "share_check_not_configured" } } });
+    expect(fenceReads).toBe(0);
+  });
+
+  test("refusals never reach the read: bearer, workspace, canary, forged and malformed parameters", async () => {
+    const a = api("eligible");
+    expect((await a.get(OK, "bad")).status).toBe(401);
+    expect((await a.get(`${PATH}?workspace=ws-b&source=claude`)).status).toBe(403);
+    for (const q of [
+      "source=claude", "workspace=&source=claude", "workspace=ws-a&workspace=ws-b&source=claude", "workspace=ws-a", "workspace=ws-a&source=",
+      "workspace=ws-a&source=claude&source=codex", "workspace=ws-a&source=Not%20A%20Harness",
+      ...["user=user-2", "userId=user-2", "org=org-b", "orgId=org-b", "owner=user-2", "sessionId=s-2", "eligible=true"].map((f) => `workspace=ws-a&source=claude&${f}`),
+    ]) expect([q, (await a.get(`${PATH}?${q}`)).status]).toEqual([q, 400]);
+    for (const id of ["x".repeat(513), "%C3%A9".repeat(257), "a%00b", "a%0Ab"]) expect((await a.get(`/v1/sessions/${id}/share-check?workspace=ws-a&source=claude`)).status).toBe(400);
+    expect(a.calls).toEqual([]);
+    const canary = api("eligible", { directoryWorkspaces: new Set(["ws-z"]) });
+    expect((await canary.get(OK)).status).toBe(501);
+    const anonymous = api("eligible", { identity: { ...ID, userId: "" } });
+    expect((await anonymous.get(OK)).status).toBe(403);
+    expect([...canary.calls, ...anonymous.calls]).toEqual([]);
+  });
+
+  test("a failed read is 503 and leaks nothing", async () => {
+    const r = await api(new Error("secret s-1 detail")).get(OK);
+    expect([r.status, r.body.error]).toEqual([503, { code: "backend_unavailable", message: "read backend unavailable" }]);
+  });
+});
+
+test("only the four known verdicts, exactly one row, are answers", async () => {
+  const key = { orgId: "o", workspaceId: "w", userId: "u", source: "claude", sessionId: "s" };
+  const reader = (rows: unknown[]) => sqlSessionShareCheck(async (_o, _w, work) => work({ query: async () => ({ rows: rows as never[] }) }));
+  expect(await reader([{ verdict: "eligible" }])(key)).toBe("eligible");
+  for (const rows of [[], [{ verdict: "unprovable" }], [{ verdict: null }], [{ verdict: true }], [{}], [{ verdict: "owner" }], [{ verdict: "eligible" }, { verdict: "eligible" }]])
+    await expect(reader(rows)(key)).rejects.toThrow("could not be proven");
+});
+
+test("wiring: the exact flag and an explicit SQL ledger, nothing less", () => {
+  for (const flag of [undefined, "", "1", "TRUE", "false"]) expect(shareCheckWiring({ [FLAG]: flag, INGEST_LEDGER: "sql" }, FLAG)).toBe("off");
+  expect(shareCheckWiring({ [FLAG]: "true", INGEST_LEDGER: "sql" }, FLAG)).toBe("on");
+  for (const ledger of [undefined, "", "s3", "SQL", " sql", "sql,s3"]) expect(shareCheckWiring({ [FLAG]: "true", INGEST_LEDGER: ledger }, FLAG)).toBe("ledger_unproven");
+});

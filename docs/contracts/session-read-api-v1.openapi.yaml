@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Session Read API
-  version: 1.3.0
+  version: 1.4.0
   license:
     name: FSL-1.1-ALv2
     url: https://fsl.software/FSL-1.1-ALv2.template.md
@@ -207,6 +207,44 @@ paths:
                   sessionId: {type: string}
                   turns: {type: array, items: {$ref: "#/components/schemas/Turn"}}
                   correlationId: {type: string}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/sessions/{sessionId}/share-check:
+    get:
+      tags: [read]
+      operationId: sessionShareCheck
+      summary: Whether the token's user may share exactly this session.
+      description: >-
+        Self-host service with `READ_API_SESSION_SHARE_CHECK_ENABLED=true` only
+        (default off, 501 `share_check_not_configured`). The user comes only from
+        the token. Unknown, erased, fenced and other-workspace sessions are one
+        identical `not_found`. Ownership that cannot be proven is a 503, which a
+        client must never treat as eligible. Any other query parameter is a 400.
+      parameters:
+        - $ref: "#/components/parameters/sessionId"
+        - $ref: "#/components/parameters/workspace"
+        - {name: source, in: query, required: true, description: The session's exact harness., schema: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,63}$"}}
+      responses:
+        "200":
+          description: The verdict.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [sessionId, source, eligible]
+                    properties:
+                      sessionId: {type: string}
+                      source: {type: string}
+                      eligible: {type: boolean, const: true}
+                  - type: object
+                    additionalProperties: false
+                    required: [sessionId, source, eligible, reason]
+                    properties:
+                      sessionId: {type: string}
+                      source: {type: string}
+                      eligible: {type: boolean, const: false}
+                      reason: {type: string, enum: [not_owner, multiple_owners, not_found]}
         default: {$ref: "#/components/responses/Error"}
   /v1/sessions/{sessionId}/metadata:
     get:

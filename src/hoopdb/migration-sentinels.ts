@@ -791,6 +791,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "table sessions.session_erasure_owner_bindings and the owner erase entries",
     sql: "SELECT to_regclass('sessions.session_erasure_owner_bindings') IS NOT NULL AND to_regprocedure('sessions.ingest_owner_erase_begin(text,text,text,text,text,text,text,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_owner_erase_begin_azure(text,text,text,text,text,text,text,text,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_owner_erase_receipt(text,text,text,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_owner_erase_capability(boolean)') IS NOT NULL AS applied",
   },
+  "upstream:20261216060000_session_share_check.sql": {
+    evidence: "function sessions.session_share_check_for",
+    sql: "SELECT to_regprocedure('sessions.session_share_check_for(text,text)') IS NOT NULL AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",

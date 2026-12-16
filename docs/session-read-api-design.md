@@ -547,6 +547,67 @@ then drops a live variable silently (true of every summary input).
 
 **Read transaction isolation (`READ_API_REPEATABLE_READ`, default off).** Every Worker read (timing, turns, babysitter evidence, owner-buffered, liveness, directory, brief titles and the buffered search gate) runs in a tenant-bound read-only transaction opened by `requestTenantRunner`. Unset, `0` or any value other than exactly `1` keeps `BEGIN READ ONLY` at READ COMMITTED, the behaviour before this flag. `1` opens `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`. Read-only REPEATABLE READ transactions never fail serialization. The flag exists because Hyperdrive's handling of it is not yet proven. With the flag off, the two chunks of up to 500 hits in one owner's gate call each see their own snapshot. Each chunk is still one statement judged against one consistent state and still fails closed on that state, so no hit passes a check it failed. But a commit between the chunks (a deletion, reset or fence bump, say) can leave hits of the same owner on one page judged against different states: an earlier chunk may admit a hit that a later chunk would have dropped. With the flag on, both chunks share the transaction's one snapshot, so the page is judged against a single state.
 
+### `GET /v1/sessions/:sessionId/share-check` contract (`READ_API_SESSION_SHARE_CHECK_ENABLED`, default off)
+
+For relaycontrol, when a person creates a link to a session and again on every read of it: is the
+verified caller the only recorded owner of exactly this session, and is it still live? Self-host
+service only (`src/session-read-api/session-share-check.ts`); the Worker and the Lambda never serve it.
+Query: `workspace` and `source`, each required exactly once. Org, workspace and user come only from the
+token.
+
+```json
+{"sessionId":"<the id>","source":"claude","eligible":true}
+{"sessionId":"<the id>","source":"claude","eligible":false,"reason":"not_owner"}
+```
+
+| Answer | When |
+| --- | --- |
+| `eligible: true` | a live pointer for this id and source, nothing below, and every row naming the session under any id form is the caller's |
+| `not_owner` | recorded owners exist and the caller is none of them |
+| `multiple_owners` | the caller is one of several |
+| `not_found` | unknown, another workspace or org, another source, erased, tombstoned, fenced, deselected by the caller, or the caller reset or is being erased. One answer for all |
+| 503 `backend_unavailable` | not provable: an upload in progress or failed (below), a row without a user, an ambiguous or oversized alias closure, a database or fence error. Never treat as eligible |
+
+Refusals, in order: 401 (and 403 without `rth:read`); flag off 501 `share_check_not_configured`;
+`workspace` missing or repeated 400, not the token's 403; off `READ_API_DIRECTORY_WORKSPACES` 501
+`directory_workspace_not_enabled`; any other parameter, a bad `source` or a bad id 400; a token
+without a user 403. The log line carries the verdict, never an id.
+
+**The decision is SQL's.** `sessions.session_share_check_for(source, session)` (migration
+20261216060000) is read only, has a fixed `search_path`, takes org, workspace and user from
+transaction-local settings bound from the token, returns the verdict only, and is executable by
+`bulls96_read_api` alone. A migration is needed because that role can read neither the ownership nor the
+erase tables, and `session_index.user_id` alone is a weaker rule. Ownership is the owner-only erase's own
+proof (`ingest_owner_erase_proof`, 20261211001000), unchanged. It is stricter than that erase in one way:
+a partly tombstoned, deselected or reset session can still be erased, and cannot be shared.
+
+**Needs the SQL ledger.** With `INGEST_LEDGER=s3` another user's accepted upload never reaches SQL, so a
+sole owner could be named wrongly. The service serves the route only when its own `INGEST_LEDGER` is
+exactly `sql`; unset, `s3` or anything else logs `ledger_unproven` once and stays 501. It cannot see
+ingest's setting: the deployment must feed both from one value.
+
+**A session that is still uploading.** Eligible between uploads. With `SESSION_ERASE_FENCE_ENFORCED=1` on
+ingest, each upload registers a write obligation for every session in its batch and removes it when the
+object writes and the ledger commit are done; the check is 503 for that time. An upload that fails or
+crashes leaves its obligation, and those sessions stay 503 **until an operator clears it** with
+`supabase/operations/operator_session_erase_recover_writer.sql` (`docs/operator-session-erase-runtime.md`,
+"Failed writes and operator recovery"). No timeout bypasses it. With enforcement off there are no
+obligations, and this check does not see an upload in flight.
+
+**Not covered.** `scrub_quarantined` pointers are not a refusal here. A reset is compared with the time the
+pointer was last indexed, so a publication still in flight when the reset commits can look newer than it.
+
+**Cost.** One transaction, no lock. On a local PostgreSQL 17 with one workspace of 20,000 sessions and 2
+million record rows: about 28 ms per check, growing with the workspace because the shared alias and
+ownership reads have no index led by source and session. With three added there it was about 2 ms:
+`session_index(org_id,workspace_id,harness,canonical_session_id)` and, on `ingest_record_revisions` and
+`ingest_claim_sessions`, `(org_id,workspace_id,source,session_id,user_id)`. They are not in this
+migration: building them on live tables is its own change.
+
+**Enabling.** Migrations 20261211001000 and 20261216060000 applied, an image with this route,
+`INGEST_LEDGER=sql` on ingest and the read API, then `READ_API_SESSION_SHARE_CHECK_ENABLED=true` on the
+read API. Enabled before the migration, every check is a 503.
+
 ### `GET /v1/sessions` list readiness (`READ_API_LIST_READINESS_ENABLED`, default off)
 
 Cloud lists sessions from this API and needs to tell, or filter, the sessions whose search projection is

@@ -1,0 +1,228 @@
+/**
+ * GET /v1/sessions/:sessionId/share-check end to end: the route over the real function (20261216060000), every
+ * migration applied in PGlite, executed AS the read role. Synthetic ids only.
+ */
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
+import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
+import { createReadApi, type VerifiedIdentity } from "../app.ts";
+import { poolTenantRunner, sqlLiveness, sqlOperatorErased, type TenantRunner } from "../liveness.ts";
+import { sqlSessionShareCheck } from "../session-share-check.ts";
+import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
+
+setDefaultTimeout(120_000);
+const root = join(import.meta.dir, "../../..");
+const read = (path: string) => readFileSync(join(root, path), "utf8");
+const sql = (path: string) => read(path).split("\n").filter((l) => !l.startsWith("\\")).join("\n");
+const OWNER = "user-owner", OTHER = "user-other", THIRD = "user-third";
+const owner: VerifiedIdentity = { userId: OWNER, orgId: "org-a", workspaceId: "ws-a", scopes: ["rth:read"] };
+const FN = "sessions.session_share_check_for(text,text)";
+
+let db: PGlite;
+let run: TenantRunner;
+beforeAll(async () => {
+  db = new PGlite({ extensions: { btree_gin, pg_trgm } });
+  await db.exec(read("supabase/tests/supabase_shim.sql"));
+  for (const f of SESSION_BOOTSTRAP_FILES) await db.exec(read(f));
+  for (const f of readdirSync(join(root, "supabase/migrations")).sort()) await db.exec(read(`supabase/migrations/${f}`));
+  await db.exec(sql("supabase/bootstrap/session_read_api_role.sql"));
+  run = poolTenantRunner({
+    async connect() {
+      await db.exec("SET ROLE bulls96_read_api");
+      return { query: (t: string, p?: unknown[]) => db.query(t, p) as Promise<{ rows: unknown[] }>, release: () => void db.exec("RESET ROLE") };
+    },
+  });
+});
+afterAll(async () => { await db.close(); });
+
+async function pointer(session: string, o: { user?: string; org?: string; ws?: string; source?: string; machine?: string; canonical?: string; deleted?: boolean } = {}) {
+  await db.query(`INSERT INTO sessions.session_index(org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,
+      storage_provider,bucket,manifest_key,content_sha256,raw_format,trace_id,canonical_session_id,deleted_at)
+    VALUES($1,$2,$3,$4,$5,$6,now(),now(),'s3','bucket','k/'||$4||$5,decode(repeat('ab',32),'hex'),'jsonl','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',$7,CASE WHEN $8 THEN now() END)`,
+    [o.org ?? "org-a", o.ws ?? "ws-a", o.source ?? "claude", session, o.machine ?? "m-1", o.user ?? OWNER, o.canonical ?? null, o.deleted ?? false]);
+}
+/** Seeds past foreign keys and guards: only what the check reads matters here. */
+async function raw(text: string, params: unknown[] = []) {
+  await db.exec("SET session_replication_role = replica");
+  try { await db.query(text, params); } finally { await db.exec("SET session_replication_role = origin"); }
+}
+const obligation = (session: string, failed = false) => raw(
+  "INSERT INTO sessions.session_erasure_writes(org_id,workspace_id,source,session_id,writer_id,failed_at) VALUES('org-a','ws-a','claude',$1,gen_random_uuid(),CASE WHEN $2 THEN now() END)", [session, failed]);
+
+function app(identity: VerifiedIdentity, logs: Array<Record<string, unknown>> = [], runner: TenantRunner = run) {
+  return createReadApi({
+    verify: async () => identity,
+    ch: { database: "d", async command() { throw new Error("never"); }, async insert() { throw new Error("never"); }, async select() { throw new Error("never"); } },
+    liveness: sqlLiveness(runner), completeSinceMs: 0, directoryWorkspaces: "*",
+    // Wired as with SESSION_ERASE_FENCE_ENFORCED=1: the shared gate must not answer its 404 for this route.
+    operatorErased: sqlOperatorErased(runner),
+    sessionShareCheck: sqlSessionShareCheck(runner),
+    log: (f) => logs.push(f),
+  });
+}
+async function check(session: string, o: { as?: Partial<VerifiedIdentity>; source?: string } = {}) {
+  const identity = { ...owner, ...o.as };
+  const source = o.source ?? "claude";
+  const res = await app(identity).request(`/v1/sessions/${encodeURIComponent(session)}/share-check?workspace=${identity.workspaceId}&source=${source}`, { headers: { authorization: "Bearer t" } });
+  const body = await res.json() as Record<string, any>;
+  if (res.status !== 200) return res.status;
+  const { sessionId, source: echoed, eligible, ...rest } = body;
+  expect([sessionId, echoed]).toEqual([session, source]);
+  expect(Object.keys(rest)).toEqual(eligible ? [] : ["reason"]);
+  return eligible === true ? "eligible" : rest.reason;
+}
+
+describe("share-check over the real function", () => {
+  test("owner, non-owner, several owners", async () => {
+    await pointer("own");
+    expect(await check("own")).toBe("eligible");
+    expect(await check("own", { as: { userId: OTHER } })).toBe("not_owner");
+    await pointer("own-2-machines"); await pointer("own-2-machines", { machine: "m-2" });
+    expect(await check("own-2-machines")).toBe("eligible");
+    await pointer("both"); await pointer("both", { machine: "m-2", user: OTHER });
+    expect(await check("both")).toBe("multiple_owners");
+    expect(await check("both", { as: { userId: OTHER } })).toBe("multiple_owners");
+    expect(await check("both", { as: { userId: THIRD } })).toBe("not_owner");
+  });
+
+  test("a second user in any ownership source, not only a pointer, is multiple_owners", async () => {
+    const seeds: Record<string, (s: string) => Promise<void>> = {
+      directory: (s) => raw("INSERT INTO sessions.session_directory_users(org_id,workspace_id,harness,session_id,user_id,last_activity_at) VALUES('org-a','ws-a','claude',$1,$2,now())", [s, OTHER]),
+      ownership: (s) => raw("INSERT INTO sessions.ingest_session_ownership(org_id,workspace_id,user_id,origin_id,source,session_id) VALUES('org-a','ws-a',$2,'o-1','claude',$1)", [s, OTHER]),
+      turns: (s) => raw("INSERT INTO sessions.turn_writers(org_id,workspace_id,user_id,source,session_id) VALUES('org-a','ws-a',$2,'claude',$1)", [s, OTHER]),
+      claim: (s) => raw(`INSERT INTO sessions.ingest_claim_attempts(claim_token,org_id,workspace_id,user_id,origin_id,batch_id,digest,epochs,records)
+        VALUES(gen_random_uuid(),'org-a','ws-a',$2,'o-1','b-'||$1,repeat('d',64),'[]',jsonb_build_array(jsonb_build_object('source','claude','session_id',$1::text)))`, [s, OTHER]),
+    };
+    for (const [name, seed] of Object.entries(seeds)) {
+      const s = `mixed-${name}`;
+      await pointer(s);
+      expect([name, await check(s)]).toEqual([name, "eligible"]);
+      await seed(s);
+      expect([name, await check(s)]).toEqual([name, "multiple_owners"]);
+    }
+  });
+
+  test("unknown, other workspace, other org and wrong source are one identical not_found", async () => {
+    await pointer("ws-b-only", { ws: "ws-b" });
+    await pointer("org-b-only", { org: "org-b" });
+    await pointer("codex-only", { source: "codex" });
+    await pointer("gone", { deleted: true });
+    for (const s of ["nope", "ws-b-only", "org-b-only", "codex-only", "gone"]) expect([s, await check(s)]).toEqual([s, "not_found"]);
+    expect(await check("codex-only", { source: "codex" })).toBe("eligible");
+    expect(await check("ws-b-only", { as: { workspaceId: "ws-b" } })).toBe("eligible");
+    expect(await check("org-b-only", { as: { orgId: "org-b" } })).toBe("eligible");
+    // The same id owned in two workspaces: each token sees only its own.
+    await pointer("twice", { user: OTHER }); await pointer("twice", { ws: "ws-b" });
+    expect(await check("twice")).toBe("not_owner");
+    expect(await check("twice", { as: { workspaceId: "ws-b" } })).toBe("eligible");
+  });
+
+  test("aliases: either id form answers for the whole closure; an ambiguous alias is 503", async () => {
+    await pointer("phys", { canonical: "canon" });
+    expect([await check("phys"), await check("canon")]).toEqual(["eligible", "eligible"]);
+    await pointer("phys-2", { canonical: "canon", user: OTHER, machine: "m-2" });
+    expect([await check("phys"), await check("canon"), await check("phys-2")]).toEqual(["multiple_owners", "multiple_owners", "multiple_owners"]);
+    await pointer("amb", { canonical: "x-1" }); await pointer("amb", { canonical: "x-2", machine: "m-2" });
+    expect([await check("amb"), await check("x-1")]).toEqual([503, 503]);
+  });
+
+  test("any erase record, tombstone or deselection under any id form is not_found, for owner and stranger alike", async () => {
+    const seeds: Record<string, (id: string) => Promise<void>> = {
+      fence: (id) => raw("INSERT INTO sessions.session_erasure_fences(org_id,workspace_id,source,session_id) VALUES('org-a','ws-a','claude',$1)", [id]),
+      scope: (id) => raw("INSERT INTO sessions.session_erasure_scopes(org_id,workspace_id,source,session_id,target_session_id) VALUES('org-a','ws-a','claude','elsewhere-'||$1,$1)", [id]),
+      binding: (id) => raw("INSERT INTO sessions.session_erasure_owner_bindings(org_id,workspace_id,source,session_id,owner_user_id,request_id) VALUES('org-a','ws-a','claude',$1,$2,'r')", [id, OWNER]),
+      receipt: (id) => raw(`INSERT INTO sessions.session_erasure_receipts(org_id,workspace_id,source,session_id,request_id,artifacts,actor_kind,actor_id)
+        VALUES('org-a','ws-a','claude',$1,'r-'||$1,(SELECT jsonb_object_agg(k,'{"count":0,"state":"pending"}'::jsonb) FROM unnest(sessions.ingest_operator_erase_artifact_keys()) k),'user','op')`, [id]),
+      "tombstoned pointer": (id) => pointer(id, { machine: "m-9", deleted: true, ...(id.startsWith("p") ? { canonical: `c${id.slice(1)}` } : {}) }),
+      "tombstoned directory row": (id) => raw("INSERT INTO sessions.session_directory(org_id,workspace_id,harness,session_id,created_at,last_activity_at,deleted_at) VALUES('org-a','ws-a','claude',$1,now(),now(),now())", [id]),
+    };
+    let n = 0;
+    for (const [name, seed] of Object.entries(seeds)) for (const form of ["p", "c"]) {
+      const k = ++n, p = `p-${k}`, c = `c-${k}`;
+      await pointer(p, { canonical: c });
+      expect([name, await check(p)]).toEqual([name, "eligible"]);
+      await seed(form === "p" ? p : c);
+      for (const id of [p, c]) expect([name, form, id, await check(id), await check(id, { as: { userId: OTHER } })]).toEqual([name, form, id, "not_found", "not_found"]);
+    }
+    // The caller's own deselection, and an erase of the caller in progress.
+    await pointer("desel-p", { canonical: "desel-c" });
+    await raw("INSERT INTO sessions.upload_deletions(org_id,workspace_id,user_id,origin_id,source,session_id) VALUES('org-a','ws-a',$1,'o-1','claude','desel-p')", [OWNER]);
+    expect([await check("desel-p"), await check("desel-c")]).toEqual(["not_found", "not_found"]);
+    // "Delete all my sessions" with no ledger row naming this one: gone until it is indexed again; a stranger's reset is nothing.
+    await pointer("reset", { user: "user-r" });
+    const asR = { as: { userId: "user-r" } };
+    const reset = (user: string, at: string) => raw(`INSERT INTO sessions.upload_resets(org_id,workspace_id,user_id,request_id,reset_at) VALUES('org-a','ws-a',$1,'r-'||$1,${at})`, [user]);
+    await reset("user-s", "now()+interval '1 minute'");
+    expect(await check("reset", asR)).toBe("eligible");
+    await reset("user-r", "now()");
+    expect(await check("reset", asR)).toBe("not_found");
+    await raw("UPDATE sessions.session_index SET indexed_at=now()+interval '1 second' WHERE session_id='reset'");
+    expect(await check("reset", asR)).toBe("eligible");
+    await pointer("leaving", { user: THIRD });
+    expect(await check("leaving", { as: { userId: THIRD } })).toBe("eligible");
+    await raw("INSERT INTO sessions.operator_user_erasures(request_id,org_id,workspace_id,user_id,state,origins) VALUES('ue','org-a','ws-a',$1,'purging','{}')", [THIRD]);
+    expect(await check("leaving", { as: { userId: THIRD } })).toBe("not_found");
+  });
+
+  test("a running session: eligible between uploads, 503 during one, 503 for good after a failed one", async () => {
+    await pointer("running");
+    expect(await check("running")).toBe("eligible");
+    await obligation("running");
+    expect(await check("running")).toBe(503);
+    await db.exec("DELETE FROM sessions.session_erasure_writes WHERE session_id='running'");
+    expect(await check("running")).toBe("eligible");
+    await obligation("running", true);
+    expect(await check("running")).toBe(503);
+  });
+
+  test("a failed fence lookup or a missing function is 503, with no database text and no id in the answer or log", async () => {
+    await pointer("secret-session");
+    for (const [breakIt, restore] of [
+      ["ALTER TABLE sessions.session_erasure_fences RENAME TO hidden_fences", "ALTER TABLE sessions.hidden_fences RENAME TO session_erasure_fences"],
+      ["ALTER FUNCTION sessions.session_share_check_for(text,text) RENAME TO hidden_check", "ALTER FUNCTION sessions.hidden_check(text,text) RENAME TO session_share_check_for"],
+    ] as const) {
+      await db.exec(breakIt);
+      try {
+        const logs: Array<Record<string, unknown>> = [];
+        const res = await app(owner, logs).request("/v1/sessions/secret-session/share-check?workspace=ws-a&source=claude", { headers: { authorization: "Bearer t" } });
+        const text = await res.text();
+        expect(res.status).toBe(503);
+        expect(JSON.parse(text).error).toEqual({ code: "backend_unavailable", message: "read backend unavailable" });
+        expect(text + JSON.stringify(logs)).not.toMatch(/secret-session|session_erasure_fences|hidden|user-owner/u);
+      } finally { await db.exec(restore); }
+    }
+    expect(await check("secret-session")).toBe("eligible");
+  });
+});
+
+describe("the function's own boundary", () => {
+  test("only the read role may execute it, under a fixed search_path, and the role still verifies", async () => {
+    const [f] = (await db.query<{ secdef: boolean; vol: string; cfg: string[]; acl: string }>("SELECT prosecdef secdef,provolatile vol,proconfig cfg,proacl::text acl FROM pg_proc WHERE oid=$1::regprocedure", [FN])).rows;
+    expect([f!.secdef, f!.vol, f!.cfg]).toEqual([true, "s", ["search_path=pg_catalog, pg_temp"]]);
+    expect(f!.acl).not.toMatch(/[{,]=X/u);
+    for (const role of ["anon", "authenticated", "service_role", "bulls96_session_ingest"])
+      expect([role, (await db.query<{ x: boolean }>("SELECT has_function_privilege($1,$2,'EXECUTE') x", [role, FN])).rows[0]!.x]).toEqual([role, false]);
+    await db.exec(sql("supabase/bootstrap/session_read_api_role_verify.sql"));
+    // Even the owner is refused: the caller must be the read role itself.
+    await expect(db.query("SELECT sessions.session_share_check_for('claude','own')")).rejects.toThrow(/caller is not/);
+  });
+
+  test("a missing org, workspace or user binding raises, and no binding outlives its transaction", async () => {
+    const bind = { "bulls96_read.org_id": "org-a", "bulls96_read.workspace_id": "ws-a", "bulls96_read.user_id": OWNER };
+    await db.exec("SET ROLE bulls96_read_api");
+    try {
+      for (const missing of [...Object.keys(bind), ""]) {
+        await db.exec("BEGIN READ ONLY");
+        for (const [k, v] of Object.entries(bind)) if (k !== missing) await db.query("SELECT set_config($1,$2,true)", [k, v]);
+        const r = db.query<{ v: string }>("SELECT sessions.session_share_check_for('claude','own') v");
+        if (missing) await expect(r).rejects.toThrow(/binding required/);
+        else expect((await r).rows[0]!.v).toBe("eligible");
+        await db.exec("ROLLBACK");
+      }
+      await expect(db.query("SELECT sessions.session_share_check_for('claude','own')")).rejects.toThrow(/binding required/);
+    } finally { await db.exec("RESET ROLE"); }
+  });
+});
