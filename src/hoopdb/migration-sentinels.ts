@@ -793,7 +793,7 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
   },
   "upstream:20261216060000_session_share_check.sql": {
     evidence: "function sessions.session_share_check_for",
-    sql: "SELECT to_regprocedure('sessions.session_share_check_for(text,text,text)') IS NOT NULL AS applied",
+    sql: "SELECT to_regprocedure('sessions.session_share_check_for(text,text,text,timestamp with time zone)') IS NOT NULL AS applied",
   },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",

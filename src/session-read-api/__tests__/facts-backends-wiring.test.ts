@@ -114,7 +114,7 @@ describe("self-host service facts backends", () => {
       sql = [];
       try {
         await expect(built.deps.sessionShareTranscript!({ orgId: "org-a", workspaceId: "ws-a", userId: "u", source: "claude", sessionId: "s", limit: 1 })).rejects.toThrow();
-        expect(sql.find((s) => s.text.includes("session_share_check_for"))?.params).toEqual(["claude", "s", basis]);
+        expect(sql.find((s) => s.text.includes("session_share_check_for"))?.params).toEqual(["claude", "s", basis, "infinity"]);
       } finally { await built.close(); }
       }
       await expect(build({ ...ENV, ...OBJECTS, ...ON, INGEST_LEDGER: "s3", READ_API_SHARE_VERIFIED_WORKSPACES: "*" })).rejects.toThrow("wildcard");

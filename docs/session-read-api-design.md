@@ -573,7 +573,7 @@ Refusals, in order: 401 (and 403 without `rth:read`); flag off 501 `share_check_
 `directory_workspace_not_enabled`; any other parameter, a bad `source` or a bad id 400; a token
 without a user 403. The log line carries the verdict, never an id.
 
-**The decision is SQL's.** `sessions.session_share_check_for(source, session, basis)` with basis `ledger` (migration
+**The decision is SQL's.** `sessions.session_share_check_for(source, session, basis, oldest)` with basis `ledger` (migration
 20261216060000) is read only, has a fixed `search_path`, takes org, workspace and user from
 transaction-local settings bound from the token, returns the verdict only, and is executable by
 `bulls96_read_api` alone. A migration is needed because that role can read neither the ownership nor the
@@ -650,14 +650,17 @@ more and must still name the proven generation, so that last check judged exactl
 change is a 409. The promise, per request: **no page is served if the withdrawal was recorded before that request's
 final check.** One recorded after it can miss that page, like a response already on its way, and stops the next
 request; several pods, or several readers, can each have one such request in flight. The last refusals and the pointer
-read share one 3 s limit, then 503, so a page cannot leave long after the check that allowed it.
+read share one 3 s limit, then 503 (the read's slot stays taken until those lookups end, at most 5 s more), so a page cannot leave long after the check that allowed it.
 
 With the S3 ledger a deselection or reset reaches
 `upload-fences.json` before SQL, or only there if the SQL step fails, so each round of refusals also reads that object
 (whatever `INGEST_LEDGER` says here) for the caller, under `PIPELINE_KEY_PREFIX` (ingest's `INGEST_KEY_ROOT`). The read API's credentials must be able to
-read it, and to learn that it is missing (a missing fence means nothing was ever withdrawn). After a finished reset, a
-session with no line received since it is `not_found` as well, so one that the ledger had no ownership stub for is
-covered. On a missing key, a store that answers 403 makes every share read a 503.
+read it, and to learn that it is missing (a missing fence means nothing was ever withdrawn). On a missing key, a store that answers 403 makes every share read a 503.
+
+**After "delete all my uploads".** A session uploaded to again after a reset still has its old lines in its objects, so
+one line received at or before the owner's last reset, in SQL or in the fence, makes the whole session `not_found`. An
+unreadable time counts as before it. Lines are never filtered out. share-check never reads the lines, so there the
+session's first activity stands in, which can refuse a session that was uploaded whole after the reset.
 
 **`uploadState` is always `unknown`.** A page never has a known gap: a missing or unreadable part is a 503. But this
 read cannot tell whether more of the session is still to be uploaded, so a client must present a share as what was

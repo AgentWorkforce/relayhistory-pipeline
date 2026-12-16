@@ -108,10 +108,18 @@ export interface ShareTranscriptDeps {
   deadlineMs?: number;
   /** Default SHARE_FINAL_CHECK_MS. */
   finalCheckMs?: number;
+  /** Default SHARE_FINAL_SETTLE_MS. */
+  finalSettleMs?: number;
 }
 
 /** The last refusals and the generation check together: a page must not leave long after the check that allowed it. */
 export const SHARE_FINAL_CHECK_MS = 3000;
+/**
+ * After that limit the read keeps its slot until those lookups have ended, at most this long: by then the server has
+ * cancelled its query (connection wait 2 s, statement_timeout 2 s), and only a dead connection has not said so.
+ */
+export const SHARE_FINAL_SETTLE_MS = 5000;
+const settled = (work: Promise<unknown>) => work.then(() => {}, () => {});
 class FinalCheckStalled extends Error {}
 async function within<T>(ms: number, work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -158,7 +166,7 @@ export function shareReadSlots(running = SHARE_READS_RUNNING, waiting = SHARE_RE
 const tooLarge = (e: CanonicalReadError) => e.reason === "pointer_bound" || e.details.some((d) => d.endsWith("_too_large"));
 
 export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareTranscript {
-  const slots = shareReadSlots(), finalCheckMs = deps.finalCheckMs ?? SHARE_FINAL_CHECK_MS;
+  const slots = shareReadSlots(), finalCheckMs = deps.finalCheckMs ?? SHARE_FINAL_CHECK_MS, finalSettleMs = deps.finalSettleMs ?? SHARE_FINAL_SETTLE_MS;
   return async (key) => {
     const { orgId, workspaceId, userId, source, sessionId, limit } = key;
     if (!deps.verifiedWorkspaces.has(orgId, workspaceId)) return { eligible: false, reason: "workspace_not_verified" };
@@ -167,13 +175,15 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
 
     const who = { orgId, workspaceId, userId, source, sessionId };
     // SQL first, the fence last: a withdrawal reaches the fence before SQL.
-    // Once the lines are read, a session with nothing received since the caller's last reset is withdrawn too, as in SQL.
-    let newestMs: number | undefined;
+    // "Delete all my uploads" does not remove the old lines of a session that is uploaded to again: they are still in its
+    // objects. So once the lines are read, ONE received at or before the caller's last reset refuses the whole session.
+    // NaN, an unreadable time, counts as older than any reset.
+    let oldestMs: number | undefined;
     const refusal = async (): Promise<ShareRefusal | undefined> => {
-      const verdict = await deps.check(who);
+      const verdict = await deps.check(who, oldestMs === undefined ? "infinity" : Number.isFinite(oldestMs) ? new Date(oldestMs).toISOString() : "-infinity");
       if (verdict !== "eligible") return verdict;
       const fence = await deps.fenced(who);
-      return fence.withdrawn || (newestMs !== undefined && fence.lastResetAtMs > 0 && !(newestMs > fence.lastResetAtMs)) ? "not_found" : undefined;
+      return fence.withdrawn || (oldestMs !== undefined && fence.lastResetAtMs > 0 && !(oldestMs > fence.lastResetAtMs)) ? "not_found" : undefined;
     };
     const before = await refusal();
     if (before) return { eligible: false, reason: before };
@@ -184,13 +194,16 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
       pointers(pointers) { if (pointers.some((p) => p.session_id !== sessionId)) throw new NoSuchSession(); uploads.pointers(pointers); },
       parts(parts) {
         uploads.parts(parts);
-        // An unreadable time is NaN, which counts as older than any reset.
-        newestMs = parts.flatMap((p) => p.records).reduce((ms, r) => Math.max(ms, Date.parse(String(r.received_at))), 0);
+        oldestMs = NaN;
+        for (const [i, r] of parts.flatMap((p) => p.records).entries()) {
+          const ms = Date.parse(String(r.received_at));
+          oldestMs = i === 0 ? ms : Math.min(oldestMs, ms); // Math.min keeps a NaN.
+        }
       },
     };
     const session = JSON.stringify([orgId, workspaceId, source, sessionId]);
     const attempt = async () => {
-      let generation = "", read: CanonicalIdentity | undefined, release: (() => void) | undefined, work: Promise<unknown> = Promise.resolve();
+      let generation = "", read: CanonicalIdentity | undefined, release: (() => void) | undefined, work: Promise<unknown> = Promise.resolve(), over = false;
       try {
         const page = await canonicalEventPage({
           source: async (identity, deadline) => {
@@ -201,7 +214,7 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
             release = done;
             read = identity;
             const reading = deps.source(identity, proof, signal);
-            work = reading.then(() => {}, () => {});
+            work = settled(reading);
             const snapshot = await reading;
             if (!snapshot.exists) throw new NoSuchSession();
             // Legacy evidence has no uploader. The proof refuses it already; this is the read's own word for it.
@@ -217,14 +230,20 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
         // checks judged exactly the lines that were proven. A withdrawal that lands after its own check, in the moment
         // before the page leaves, is not seen: it stops the next page.
         const proven = read!;
-        return await within(finalCheckMs, (async () => {
+        const final = (async () => {
           const reason = await refusal();
           if (reason) return { eligible: false as const, reason };
+          if (over) throw new FinalCheckStalled("the final share check did not finish in time");
           if ((await deps.generation(proven)) !== generation) throw new CanonicalReadError("source_generation_changed");
-          return { eligible: true as const, generation, page };
-        })());
+          return { eligible: true as const, generation };
+        })();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        work = Promise.race([settled(final), new Promise<void>((done) => { timer = setTimeout(done, finalCheckMs + finalSettleMs); })]).finally(() => clearTimeout(timer));
+        const decided = await within(finalCheckMs, final);
+        return decided.eligible ? { ...decided, page } : decided;
       } finally {
-        // A read past its deadline still holds its memory until its work has ended.
+        over = true;
+        // A read past its deadline still holds its memory, and a stalled check its query, until that work has ended.
         if (release) void work.then(release);
       }
     };

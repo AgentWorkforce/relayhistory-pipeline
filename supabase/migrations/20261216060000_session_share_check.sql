@@ -14,7 +14,7 @@
 --   not_found        no live pointer row for this id and source; or ANY id form of it is receipted, fenced, scoped or
 --                    owner-bound by an erase, tombstoned (pointer or directory row), or holds text known to be
 --                    unscrubbed (scrub_quarantined: a share goes to strangers); or the caller deselected it
---                    (upload_deletions), reset all uploads after it was last indexed (upload_resets), or is being
+--                    (upload_deletions), reset all uploads after any of it was stored (upload_resets, p_oldest), or is being
 --                    erased (operator_user_erasures). One answer for all of them.
 --   eligible         a live pointer, none of the above, and the owner-erase proof (20261211001000
 --                    ingest_owner_erase_proof, unchanged) says every row naming the session is the caller's
@@ -29,9 +29,14 @@
 --              with the caller, so `eligible` means "nothing refuses it and every pointer names the caller", never
 --              "proven": share-transcript must not release a byte on it alone. `unprovable` is then the alias closure only.
 --
+-- p_oldest is when the session's OLDEST stored line was received. "Delete all my uploads" leaves the lines of a session
+-- uploaded to again afterwards in its objects, so any line from before the reset refuses the whole session, however new
+-- the pointer is. 'infinity': the caller has not read the lines yet and will ask again when it has. '-infinity': they
+-- have no readable time. NULL (share-check, which never reads them): the session's first activity stands in.
+--
 -- Stricter than the owner erase, deliberately: the erase may delete a partly tombstoned or deselected session, a
 -- share must not publish one. It takes no lock: a plain read of one snapshot (STABLE), repeated on every page read.
-CREATE FUNCTION sessions.session_share_check_for(p_source text,p_session text,p_basis text) RETURNS text
+CREATE FUNCTION sessions.session_share_check_for(p_source text,p_session text,p_basis text,p_oldest timestamptz) RETURNS text
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $share_check$
 DECLARE v_org text;v_ws text;v_user text;v_ids text[];v_proof text;v_mine boolean;v_foreign boolean;
 BEGIN
@@ -70,9 +75,11 @@ BEGIN
       AND d.session_id=ANY(v_ids))
   OR EXISTS(SELECT 1 FROM sessions.upload_deletions AS u
     WHERE u.org_id=v_org AND u.workspace_id=v_ws AND u.user_id=v_user AND u.source=p_source AND u.session_id=ANY(v_ids))
-  -- A reset fences only the sessions the ledger names; a pointer it did not name stays live. Not indexed since = gone.
+  -- A reset fences only the sessions the ledger names; a pointer it did not name stays live. Not indexed since, or
+  -- holding a line from before it = gone.
   OR EXISTS(SELECT 1 FROM sessions.upload_resets AS z JOIN sessions.session_index AS s
-      ON s.org_id=v_org AND s.workspace_id=v_ws AND s.harness=p_source AND s.user_id=v_user AND s.indexed_at<=z.reset_at
+      ON s.org_id=v_org AND s.workspace_id=v_ws AND s.harness=p_source AND s.user_id=v_user
+     AND(s.indexed_at<=z.reset_at OR coalesce(p_oldest,s.created_at)<=z.reset_at)
      AND(s.session_id=ANY(v_ids) OR s.canonical_session_id=ANY(v_ids))
     WHERE z.org_id=v_org AND z.workspace_id=v_ws AND z.user_id=v_user)
   OR EXISTS(SELECT 1 FROM sessions.operator_user_erasures AS e
@@ -93,6 +100,6 @@ BEGIN
   ELSE 'unprovable' END;
 END $share_check$;
 
-REVOKE ALL ON FUNCTION sessions.session_share_check_for(text,text,text)
+REVOKE ALL ON FUNCTION sessions.session_share_check_for(text,text,text,timestamptz)
  FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest;
-GRANT EXECUTE ON FUNCTION sessions.session_share_check_for(text,text,text) TO bulls96_read_api;
+GRANT EXECUTE ON FUNCTION sessions.session_share_check_for(text,text,text,timestamptz) TO bulls96_read_api;

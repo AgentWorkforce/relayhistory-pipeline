@@ -276,16 +276,25 @@ describe("the decision point", () => {
     await expect(down.read(KEY)).rejects.toThrow("fence unreadable");
   });
 
-  test("a finished reset refuses a session with nothing received since, even one the ledger has no stub for", async () => {
+  test("one stored line from before the last reset refuses the whole session, however much was uploaded since", async () => {
     let lastResetAtMs = 0;
-    const w = world({ fenced: async () => ({ withdrawn: false, lastResetAtMs }) });
-    await w.put();
+    const oldest: unknown[] = [];
+    const w = world({ fenced: async () => ({ withdrawn: false, lastResetAtMs }), check: async (_k, at) => { oldest.push(at); return "eligible"; } });
+    await w.put({ texts: ["deleted"] });
     expect((await w.read(KEY)).eligible).toBe(true);
+    // SQL is told the same: not read yet, then the oldest line's time.
+    expect(oldest[0]).toBe("infinity");
+    expect(Math.abs(Date.parse(String(oldest[1])) - Date.now())).toBeLessThan(60_000);
     lastResetAtMs = Date.now() + 1;
-    expect(await w.read(KEY)).toEqual(refused("not_found"));
     await Bun.sleep(5);
-    await w.put({ batchId: "since" });
-    expect((await w.read(KEY)).eligible).toBe(true);
+    expect(await w.read(KEY)).toEqual(refused("not_found"));
+    await w.put({ texts: ["new"], batchId: "since" });
+    expect(await w.read(KEY)).toEqual(refused("not_found"));
+
+    const fresh = world({ fenced: async () => ({ withdrawn: false, lastResetAtMs }) });
+    await fresh.put({ texts: ["only new"] });
+    const r = await fresh.read(KEY);
+    expect(r.eligible && r.events.map((e) => e.content)).toEqual(["only new"]);
   });
 
   test("the boundary: a withdrawal after its own last check is not seen by this page, and stops the next one", async () => {
@@ -302,13 +311,27 @@ describe("the decision point", () => {
   test("a stalled final check is an outage, quickly, and gives the slot back", async () => {
     for (const stalled of ["check", "generation"] as const) {
       let n = 0;
-      const w = world({ finalCheckMs: 20,
+      const w = world({ finalCheckMs: 20, finalSettleMs: 10,
         ...(stalled === "check" ? { check: () => (++n % 2 === 0 ? new Promise<never>(() => {}) : Promise.resolve("eligible" as const)) } : { generation: () => new Promise<never>(() => {}) }) });
       await w.put();
       const from = performance.now();
       for (let i = 0; i < 3; i++) await expect(w.read(KEY)).rejects.toThrow("did not finish in time");
       expect(performance.now() - from).toBeLessThan(1500);
     }
+  });
+
+  test("a stalled final check keeps its slot until its query has ended or the server must have cancelled it", async () => {
+    let queries = 0;
+    const w = world({ finalCheckMs: 10, finalSettleMs: 120, deadlineMs: 40, generation: () => { queries++; return new Promise<never>(() => {}); } });
+    await w.put();
+    const ask = () => w.read(KEY).then(() => "page", (e: Error) => e.message);
+    expect(await ask()).toContain("did not finish in time");
+    // The same link asking again waits for the slot and gives up: no second query joins the first.
+    expect(await ask()).not.toContain("did not finish");
+    expect(queries).toBe(1);
+    await Bun.sleep(130);
+    expect(await ask()).toContain("did not finish in time");
+    expect(queries).toBe(2);
   });
 
   test("an alias id no pointer carries is not_found, never an empty transcript", async () => {

@@ -32,7 +32,7 @@ export const sessionShareCheck: LaneManifest = {
   migration: MIGRATION,
   prefixes: ["sessions.session_share_check_for("],
   grantSources: [{ path: MIGRATION, roles: ["bulls96_read_api"] }],
-  functions: { "sessions.session_share_check_for(text,text,text)": { secdef: true, grants: ["bulls96_read_api"] } },
+  functions: { "sessions.session_share_check_for(text,text,text,timestamp with time zone)": { secdef: true, grants: ["bulls96_read_api"] } },
   replaces: {},
   extraOutputs: rollback,
 };

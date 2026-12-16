@@ -12,7 +12,7 @@
 import type { TenantRunner } from "./liveness.ts";
 
 export const SHARE_CHECK_USER_SQL = "SELECT set_config('bulls96_read.user_id', $1, true)";
-export const SHARE_CHECK_SQL = "SELECT sessions.session_share_check_for($1,$2,$3) AS verdict";
+export const SHARE_CHECK_SQL = "SELECT sessions.session_share_check_for($1,$2,$3,$4::timestamptz) AS verdict";
 
 export type ShareCheckVerdict = "eligible" | "not_owner" | "multiple_owners" | "not_found";
 const VERDICTS: readonly string[] = ["eligible", "not_owner", "multiple_owners", "not_found"] satisfies ShareCheckVerdict[];
@@ -25,16 +25,21 @@ export class ShareCheckUnprovable extends Error {
   }
 }
 
-export type SessionShareCheck = (key: { orgId: string; workspaceId: string; userId: string; source: string; sessionId: string }) => Promise<ShareCheckVerdict>;
+/**
+ * When the session's oldest stored line was received, for a reset of the caller's uploads: an ISO time, "infinity" (the
+ * lines are not read yet), "-infinity" (a line has no readable time), or absent (they never will be: first activity).
+ */
+export type OldestLine = string;
+export type SessionShareCheck = (key: { orgId: string; workspaceId: string; userId: string; source: string; sessionId: string }, oldest?: OldestLine) => Promise<ShareCheckVerdict>;
 
 /** Who proves ownership: the SQL ledger (this route), or the stored lines themselves (share-transcript only). */
 export type ShareCheckBasis = "ledger" | "objects";
 
 export function sqlSessionShareCheck(run: TenantRunner, basis: ShareCheckBasis = "ledger"): SessionShareCheck {
-  return async ({ orgId, workspaceId, userId, source, sessionId }) => {
+  return async ({ orgId, workspaceId, userId, source, sessionId }, oldest) => {
     const { rows } = await run(orgId, workspaceId, async (q) => {
       await q.query(SHARE_CHECK_USER_SQL, [userId]);
-      return q.query<{ verdict: unknown }>(SHARE_CHECK_SQL, [source, sessionId, basis]);
+      return q.query<{ verdict: unknown }>(SHARE_CHECK_SQL, [source, sessionId, basis, oldest ?? null]);
     });
     const verdict = rows.length === 1 ? rows[0]!.verdict : undefined;
     if (typeof verdict !== "string" || !VERDICTS.includes(verdict)) throw new ShareCheckUnprovable();

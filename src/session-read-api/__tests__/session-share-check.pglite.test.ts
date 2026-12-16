@@ -29,7 +29,7 @@ const read = (path: string) => readFileSync(join(root, path), "utf8");
 const sql = (path: string) => read(path).split("\n").filter((l) => !l.startsWith("\\")).join("\n");
 const OWNER = "user-owner", OTHER = "user-other", THIRD = "user-third";
 const owner: VerifiedIdentity = { userId: OWNER, orgId: "org-a", workspaceId: "ws-a", scopes: ["rth:read"] };
-const FN = "sessions.session_share_check_for(text,text,text)";
+const FN = "sessions.session_share_check_for(text,text,text,timestamptz)";
 
 let db: PGlite;
 let run: TenantRunner;
@@ -178,6 +178,11 @@ describe("share-check over the real function", () => {
     expect(await check("reset", asR)).toBe("not_found");
     expect(await objects("reset", "user-r")).toBe("not_found");
     await raw("UPDATE sessions.session_index SET indexed_at=now()+interval '1 second' WHERE session_id='reset'");
+    // Indexed again since, but the session began before the reset: the lines the reset deleted may still be in it.
+    expect(await check("reset", asR)).toBe("not_found");
+    const told = (oldest: string) => sqlSessionShareCheck(run, "objects")({ orgId: "org-a", workspaceId: "ws-a", userId: "user-r", source: "claude", sessionId: "reset" }, oldest);
+    expect([await told("infinity"), await told(new Date(Date.now() + 60_000).toISOString()), await told("2026-01-01T00:00:00Z"), await told("-infinity")]).toEqual(["eligible", "eligible", "not_found", "not_found"]);
+    await raw("UPDATE sessions.session_index SET created_at=now()+interval '1 second' WHERE session_id='reset'");
     expect(await check("reset", asR)).toBe("eligible");
     await pointer("leaving", { user: THIRD });
     expect(await check("leaving", { as: { userId: THIRD } })).toBe("eligible");
@@ -213,7 +218,7 @@ describe("share-check over the real function", () => {
     await pointer("secret-session");
     for (const [breakIt, restore] of [
       ["ALTER TABLE sessions.session_erasure_fences RENAME TO hidden_fences", "ALTER TABLE sessions.hidden_fences RENAME TO session_erasure_fences"],
-      ["ALTER FUNCTION sessions.session_share_check_for(text,text,text) RENAME TO hidden_check", "ALTER FUNCTION sessions.hidden_check(text,text,text) RENAME TO session_share_check_for"],
+      ["ALTER FUNCTION sessions.session_share_check_for(text,text,text,timestamptz) RENAME TO hidden_check", "ALTER FUNCTION sessions.hidden_check(text,text,text,timestamptz) RENAME TO session_share_check_for"],
     ] as const) {
       await db.exec(breakIt);
       try {
@@ -252,7 +257,7 @@ describe("the function's own boundary", () => {
       expect([role, (await db.query<{ x: boolean }>("SELECT has_function_privilege($1,$2,'EXECUTE') x", [role, FN])).rows[0]!.x]).toEqual([role, false]);
     await db.exec(sql("supabase/bootstrap/session_read_api_role_verify.sql"));
     // Even the owner is refused: the caller must be the read role itself.
-    await expect(db.query("SELECT sessions.session_share_check_for('claude','own','ledger')")).rejects.toThrow(/caller is not/);
+    await expect(db.query("SELECT sessions.session_share_check_for('claude','own','ledger',NULL)")).rejects.toThrow(/caller is not/);
   });
 
   test("a missing org, workspace or user binding raises, and no binding outlives its transaction", async () => {
@@ -262,12 +267,12 @@ describe("the function's own boundary", () => {
       for (const missing of [...Object.keys(bind), ""]) {
         await db.exec("BEGIN READ ONLY");
         for (const [k, v] of Object.entries(bind)) if (k !== missing) await db.query("SELECT set_config($1,$2,true)", [k, v]);
-        const r = db.query<{ v: string }>("SELECT sessions.session_share_check_for('claude','own','ledger') v");
+        const r = db.query<{ v: string }>("SELECT sessions.session_share_check_for('claude','own','ledger',NULL) v");
         if (missing) await expect(r).rejects.toThrow(/binding required/);
         else expect((await r).rows[0]!.v).toBe("eligible");
         await db.exec("ROLLBACK");
       }
-      await expect(db.query("SELECT sessions.session_share_check_for('claude','own','ledger')")).rejects.toThrow(/binding required/);
+      await expect(db.query("SELECT sessions.session_share_check_for('claude','own','ledger',NULL)")).rejects.toThrow(/binding required/);
     } finally { await db.exec("RESET ROLE"); }
   });
 });
@@ -352,6 +357,21 @@ describe("share-transcript end to end: the real writer, S3 ledger, pointer SQL a
     await s.ledger.setSessionUploads({ tenant: T, originId: "origin-1", sessions: [["claude", "e2e-mismatch"]], enabled: false });
     expect(await check("e2e-mismatch")).toBe("eligible");
     expect(await s.ask()).toEqual(gone);
+  });
+
+  test("after a reset, one new line never brings the deleted ones back: the s3 ledger's reset and the sql ledger's", async () => {
+    for (const ledger of ["s3", "sql"]) {
+      const id = `e2e-after-reset-${ledger}`, s = await shared(id, { INGEST_LEDGER: ledger });
+      const before = await s.ask();
+      expect(before.eligible && before.events.map((e) => e.content)).toEqual(["line 1"]);
+      if (ledger === "s3") await s.ledger.resetUploadedSessions(T, "request-3");
+      else await raw("INSERT INTO sessions.upload_resets(org_id,workspace_id,user_id,request_id,reset_at) VALUES('org-a','ws-a',$1,'after-reset',clock_timestamp())", [OWNER]);
+      await Bun.sleep(5);
+      if (ledger === "s3") await s.ledger.setSessionUploads({ tenant: T, originId: "origin-1", sessions: [["claude", id]], enabled: true });
+      await s.upload(2);
+      expect([ledger, await s.ask()]).toEqual([ledger, gone]);
+    }
+    await raw("DELETE FROM sessions.upload_resets WHERE request_id='after-reset'");
   });
 
   test("a re-upload that lands between the two checks is read again, whole", async () => {
