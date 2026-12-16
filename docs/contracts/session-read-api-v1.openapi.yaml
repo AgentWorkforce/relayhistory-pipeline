@@ -254,16 +254,15 @@ paths:
       description: >-
         Self-host service with `READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED=true`
         only (default off, 501 `share_transcript_not_configured`). Every page
-        proves every stored line again. Events are oldest first. 409
-        `share_generation_changed`: the session changed, restart without a
-        cursor. A 503 must never be treated as eligible. Title, summaries and
-        analysis are not bound to the proof and are never served. Any other
-        query parameter is a 400.
+        proves every stored line again. Events are oldest first. A 503
+        must never be treated as eligible. Title, summaries and analysis are
+        not bound to the proof and are never served. Any other query parameter
+        is a 400.
       parameters:
         - $ref: "#/components/parameters/sessionId"
         - $ref: "#/components/parameters/workspace"
         - {name: source, in: query, required: true, description: The session's exact harness., schema: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,63}$"}}
-        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 1000, default: 200}}
+        - {name: limit, in: query, description: "Events per page, 1 to 1000. A number outside that range is clamped to it, not a 400; text that is not a number gives the default.", schema: {type: integer, default: 200}}
         - {name: cursor, in: query, description: "nextCursor of the previous page. Holds session and machine ids: keep it server side.", schema: {type: string}}
       responses:
         "200":
@@ -316,6 +315,22 @@ paths:
                       source: {type: string}
                       eligible: {type: boolean, const: false}
                       reason: {type: string, enum: [not_found, not_owner, multiple_owners, unverifiable_origin, too_large, workspace_not_verified]}
+        "409":
+          description: "`share_generation_changed`: the stored session changed since the cursor was issued, or twice while the first page was read. Start again without a cursor."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: object
+                    required: [code, message, reason]
+                    properties:
+                      code: {type: string, const: share_generation_changed}
+                      message: {type: string}
+                      reason: {type: string, const: share_generation_changed}
+                  correlationId: {type: string}
         default: {$ref: "#/components/responses/Error"}
   /v1/sessions/{sessionId}/metadata:
     get:
