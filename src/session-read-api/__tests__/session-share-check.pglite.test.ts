@@ -343,19 +343,24 @@ describe("share-transcript end to end: the real writer, S3 ledger, pointer SQL a
   afterAll(() => cleanups.forEach((f) => f()));
 
   /** One uploaded and indexed session. `during` runs inside the read, after its first pointer lookup: between the two checks. */
-  async function shared(sessionId: string, settings: Record<string, string> = {}, source = "claude") {
+  async function shared(sessionId: string, settings: Record<string, string> = {}, source = "claude", oldWriter = false) {
     const root = mkdtempSync(join(tmpdir(), "share-e2e-"));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
     const env = { RELAYHISTORY_SELFHOST_READ_API: "true", LOCKER_PROVIDER: "fs", LOCKER_BUCKET: "bucket", LOCKER_FS_ROOT: root, PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls", ...settings };
     const { store, provider, bucket } = buildLockerStore(env);
     const ledger = s3Ledger(store, "96bulls");
-    const upload = async (n: number) => {
+    const upload = async (n: number, old = false) => {
       const p = await prepareDelivery(T, await batch([record({ record_id: `r${n}`, session_id: sessionId, source, payload: { text: `line ${n}`, role: "user", ts_ms: 1_761_955_200_000 + n } })], { batch_id: `b${n}`, account_id: await deliveryAccount(T) }));
       // The claim registers the session with the ledger, which is how a later reset finds it.
       const claim = await ledger.claim({ tenant: T, originId: "origin-1", batchId: `b${n}`, batchDigest: p.batchDigest, receiptId: `rhr_${String(n).repeat(64)}`, sessions: [[source, sessionId]],
         records: p.records.map((r) => ({ recordId: r.record_id, revision: Number(r.revision), revisionId: r.revision_id, digest: "d".repeat(64), source, sessionId })) as never });
       expect(claim.kind).toBe("claimed");
       const { manifests: [m] } = await writeBatchObjects({ store, keyRoot: "96bulls", sleep: async () => {} }, { ...T, originId: "origin-1", batchDigest: p.batchDigest, records: p.records });
+      // As the writer stored it before 31c17d70b: no original id.
+      if (old) {
+        delete (m!.manifest.extensions as any)["96bulls"].canonical_session_id;
+        await store.put(objectKey(m!.key), new TextEncoder().encode(JSON.stringify(m!.manifest)), { contentType: "application/json" });
+      }
       const { session, raw: body } = m!.manifest, id = canonicalManifestIdentity(m!.manifest);
       await db.query("DELETE FROM sessions.session_index WHERE manifest_key=$1", [m!.key]);
       await db.query(`INSERT INTO sessions.session_index(org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,storage_provider,bucket,manifest_key,content_sha256,
@@ -364,7 +369,7 @@ describe("share-transcript end to end: the real writer, S3 ledger, pointer SQL a
         [session.session_id, session.machine_id, OWNER, provider, bucket, m!.key, body.content_sha256, id.sessionId, id.machineId, m!.manifest.revision, body.chunk_count, session.harness]);
       return session.session_id;
     };
-    const physical = await upload(1);
+    const physical = await upload(1, oldWriter);
     let during: (() => Promise<unknown>) | undefined;
     const hooked: TenantRunner = async (o, w, work) => { const r = await run(o, w, work); const f = during; during = undefined; await f?.(); return r; };
     const canonical = (await serviceCanonicalDeps(env, hooked))!;
@@ -382,6 +387,9 @@ describe("share-transcript end to end: the real writer, S3 ledger, pointer SQL a
     expect(r.eligible && r.events.map((e) => e.content)).toEqual(["line 1"]);
     expect(await s.ask("run:e2e/one", OTHER)).toEqual({ eligible: false, reason: "not_owner" });
     expect(await s.ask(s.physical)).toEqual(gone);
+    // Also the cut form of a long id whose original is known.
+    const long = await shared("q".repeat(200));
+    expect([long.physical.length, (await long.ask()).eligible, await long.ask(long.physical)]).toEqual([128, true, gone]);
   });
 
   test("an erase, a deselection and a reset that land between the two checks each stop the page", async () => {
@@ -474,6 +482,20 @@ describe("share-transcript end to end: the real writer, S3 ledger, pointer SQL a
         await select(true);
         expect([name, await s.ask(asked)]).toEqual([name, gone]);
       }
+    }
+  });
+
+  test("a manifest from before the writer kept the original id is not_found, deleted or not, until the next upload writes it", async () => {
+    for (const ledger of ["s3", "sql"]) for (const deleted of [false, true]) for (const base of ["e2e:old", "e2e-old"]) {
+      const id = `${base}-${ledger}-${deleted}`, name = [id], s = await shared(id, { INGEST_LEDGER: ledger }, "claude", true);
+      const select = (enabled: boolean) => s.ledger.setSessionUploads({ tenant: T, originId: "origin-1", sessions: [["claude", id]], enabled });
+      // SQL alone sees nothing wrong with the stored id: only the manifest tells.
+      expect([name, await objects(s.physical)]).toEqual([name, "eligible"]);
+      if (deleted) { await select(false); await select(true); }
+      expect([name, await s.ask(s.physical), await s.ask(id)]).toEqual([name, gone, gone]);
+      await s.upload(2);
+      const r = await s.ask();
+      expect([name, r.eligible ? r.events.map((e) => e.content) : r]).toEqual([name, deleted ? gone : ["line 1", "line 2"]]);
     }
   });
 

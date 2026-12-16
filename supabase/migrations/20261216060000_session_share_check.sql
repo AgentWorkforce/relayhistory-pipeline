@@ -79,11 +79,9 @@ BEGIN
   OR EXISTS(SELECT 1 FROM sessions.session_erasure_owner_bindings AS b
     WHERE b.org_id=v_org AND b.workspace_id=v_ws AND b.source=p_source AND b.session_id=ANY(v_ids))
   OR EXISTS(SELECT 1 FROM sessions.session_index AS s
-    WHERE s.org_id=v_org AND s.workspace_id=v_ws AND s.harness=p_source AND(s.deleted_at IS NOT NULL OR s.scrub_quarantined)
-      AND(s.session_id=ANY(v_ids) OR s.canonical_session_id=ANY(v_ids)))
-  OR EXISTS(SELECT 1 FROM sessions.session_index AS s
     WHERE s.org_id=v_org AND s.workspace_id=v_ws AND s.harness=p_source AND(s.session_id=ANY(v_ids) OR s.canonical_session_id=ANY(v_ids))
-      AND coalesce(s.canonical_session_id,s.session_id)=s.session_id AND char_length(s.session_id)=128 AND s.session_id~'-[0-9a-f]{8}$')
+      AND(s.deleted_at IS NOT NULL OR s.scrub_quarantined
+       OR(coalesce(s.canonical_session_id,s.session_id)=s.session_id AND char_length(s.session_id)=128 AND s.session_id~'-[0-9a-f]{8}$')))
   OR EXISTS(SELECT 1 FROM sessions.session_directory AS d
     WHERE d.org_id=v_org AND d.workspace_id=v_ws AND d.harness=p_source AND d.deleted_at IS NOT NULL
       AND d.session_id=ANY(v_ids))

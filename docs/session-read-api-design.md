@@ -634,7 +634,7 @@ stored it, after the ingest scrub, and can name any of them.
 
 | Answer | When |
 | --- | --- |
-| `not_found`, `not_owner`, `multiple_owners` | as share-check, from the same function (basis `objects` with the S3 ledger: every refusal above, and the live pointers' users). Also `not_found`: the caller withdrew the session in the S3 ledger's fence, or the id is only an alias of the one the pointer carries |
+| `not_found`, `not_owner`, `multiple_owners` | as share-check, from the same function (basis `objects` with the S3 ledger: every refusal above, and the live pointers' users). Also `not_found`: the caller withdrew the session in the S3 ledger's fence, the id is only an alias of the one the pointer carries (also the cut form of a long id), or a manifest does not name it as the original id ("Names", below) |
 | `unverifiable_origin` | a stored line does not prove that the caller uploaded it: a courier or backfill object, a relay turn, the legacy export, a line from another origin |
 | `too_large` | over `READ_API_CANONICAL_SCOPE_BYTES` or another read bound |
 | `workspace_not_verified` | the workspace is not in `READ_API_SHARE_VERIFIED_WORKSPACES` |
@@ -671,7 +671,9 @@ upload, or deleted and then uploaded whole again, cannot be shared either.
 a source, every character outside `A-Za-z0-9._-` becomes `_`, and the original is not kept. An id over 128 characters is
 cut and ends in `-` and 8 hex digits, and its original is kept only up to 255 characters. So both routes answer `not_found`
 for a source that contains `_`, and for a cut id without its original: a deletion could not be seen. It is not a 503, because
-trying again never helps. No known source name contains `_`.
+trying again never helps. No known source name contains `_`. An id with another character outside that set is changed too,
+and its original is in the manifest (`canonical_session_id`) only since commit 31c17d70b. So share-transcript also answers
+`not_found` unless every manifest it reads names the asked id there, plain ids included. The next upload writes it.
 
 **After "delete all my uploads".** A reset can miss a session that the ledger does not name, and that session still has its
 old lines in its objects. So one line received before the owner's last reset, or less than 5 minutes after it, in SQL or in the
@@ -692,7 +694,10 @@ organization: `PIPELINE_KEY_PREFIX` and `LOCKER_BUCKET` are the ones ingest writ
 marker that admits its uploads is valid and its backfills were verified complete; and withdrawals made before the S3
 ledger took over are still in SQL. With either ledger it must record that no session was deselected before migration
 20261104030000 was applied and turned on again since: `ingest_fence_versions` started empty there, so nothing marks such a
-session. The route does not read that marker, and cannot see that history. If any of this is not known, do not list it. A workspace where an admin token could mint another
+session. For share-check, which does not read manifests, it must also record that no live
+manifest in this workspace was last written before 31c17d70b, that is, by a session-ingest writer without that commit
+(2026-11-03): those lack `canonical_session_id`, so a changed id cannot be traced ("Names", above). share-transcript
+refuses them itself. The routes do not read the fence-authority marker, and cannot see that history. If any of this is not known, do not list it. A workspace where an admin token could mint another
 user's session is not verified.
 
 **Not served.** The search index, buffered rows, stored titles, summaries and analysis are not bound to the proven

@@ -162,7 +162,7 @@ describe("what proves an upload", () => {
     await w.put();
     const manifest = [...w.manifests.values()][0]!;
     const records = [{ origin_id: "origin-1" }] as any[];
-    const proof = proveUploads(TENANT.workspaceId, TENANT.userId);
+    const proof = proveUploads(TENANT.workspaceId, TENANT.userId, "sess-1");
     const parts = (m: ManifestV1, r = records) => () => proof.parts([{ manifest: m, records: r }]);
     expect(manifest.session.machine_id).toBe(liveMachineId(TENANT.workspaceId, "origin-1", TENANT.userId));
     expect(parts(manifest)).not.toThrow();
@@ -176,8 +176,15 @@ describe("what proves an upload", () => {
       { ...manifest, extensions: {} },
     ]) expect(parts(m as ManifestV1)).toThrow();
     for (const origin of [undefined, null, "", 7]) expect(parts(manifest, [...records, { origin_id: origin }])).toThrow();
-    expect(() => proveUploads("ws-b", TENANT.userId).parts([{ manifest, records }])).toThrow();
-    expect(() => proveUploads(TENANT.workspaceId, "user-2").parts([{ manifest, records }])).toThrow();
+    expect(() => proveUploads("ws-b", TENANT.userId, "sess-1").parts([{ manifest, records }])).toThrow();
+    expect(() => proveUploads(TENANT.workspaceId, "user-2", "sess-1").parts([{ manifest, records }])).toThrow();
+    // The original id: absent, not text, or another one. One such manifest among good ones is enough.
+    const bulls = (manifest.extensions as any)["96bulls"];
+    expect(bulls.canonical_session_id).toBe("sess-1");
+    for (const canonical_session_id of [undefined, null, "", 7, "sess:1"]) {
+      const bad = { ...manifest, extensions: { ...manifest.extensions, "96bulls": { ...bulls, canonical_session_id } } } as ManifestV1;
+      expect(() => proof.parts([{ manifest, records }, { manifest: bad, records }])).toThrow();
+    }
   });
 });
 
@@ -596,7 +603,7 @@ test("as service-canonical.ts wires it: the read, the generation and the fence a
   expect(r.eligible && r.events.map((e) => e.content)).toEqual(["hello"]);
   // A pointer query on a dead connection never answers: the source itself still ends when its signal does.
   const dead = (await serviceCanonicalDeps(env, () => new Promise<never>(() => {})))!;
-  await expect(dead.share.source({ orgId: "org-a", workspaceId: "ws-a", source: "claude", sessionId: "sess-1" }, proveUploads("ws-a", "user-1"), AbortSignal.timeout(10))).rejects.toThrow("aborted");
+  await expect(dead.share.source({ orgId: "org-a", workspaceId: "ws-a", source: "claude", sessionId: "sess-1" }, proveUploads("ws-a", "user-1", "sess-1"), AbortSignal.timeout(10))).rejects.toThrow("aborted");
   await s3Ledger(store, "96bulls").setSessionUploads({ tenant: TENANT, originId: "origin-1", sessions: [["claude", "sess-1"]], enabled: false });
   expect(await read(KEY)).toEqual(refused("not_found"));
 });

@@ -10,7 +10,8 @@
  *      against its manifest digests, and the pointers read again afterwards.
  *   3. In that read, proveUploads: every manifest came from the delivery writer, and EVERY stored line's origin, with
  *      this workspace and this user, derives the machine id the object is stored under (writer.ts liveMachineId; the
- *      user is inside that hash).
+ *      user is inside that hash). And every manifest names the asked id as the session's original one: deletions are
+ *      kept under that id, so without it one could not be seen.
  *   4. The refusals again, then the live pointers once more: still the proven generation. Only then does a byte leave.
  * The refusals also read the S3 ledger's fence, which a deselection or reset reaches before SQL. They do so whatever
  * INGEST_LEDGER says in this process: it cannot see ingest's own setting, and a wrong `sql` must not hide a withdrawal.
@@ -47,7 +48,7 @@ export type ShareSource = (identity: CanonicalIdentity, proof: UploadProof, sign
 export type ShareRefusal = Exclude<ShareCheckVerdict, "eligible"> | "unverifiable_origin" | "too_large" | "workspace_not_verified";
 /** Permanent: the stored lines do not prove their uploader. */
 class UnverifiableOrigin extends Error {}
-/** No pointer carries this id as its own: it is another alias of a session, or the session has just gone. */
+/** No pointer carries this id as its own (another alias, or just gone), or a manifest does not say it is the original id. */
 class NoSuchSession extends Error {}
 /** The session changed while it was read, or since the cursor was issued: the reader starts again. */
 export class ShareGenerationChanged extends Error {
@@ -61,8 +62,8 @@ export class ShareCursorInvalid extends Error {
 /** Origins our own services use: their machine ids carry the user, but a line there may hold someone else's words. */
 const SYNTHETIC_ORIGINS: ReadonlySet<string> = new Set([TURN_ORIGIN_ID, LEGACY_EXPORT_ORIGIN_ID]);
 
-/** The per-line proof for one caller. Throws on the first pointer, manifest or line that does not prove it. */
-export function proveUploads(workspaceId: string, userId: string): UploadProof {
+/** The per-line proof for one caller and session. Throws on the first pointer, manifest or line that does not prove it. */
+export function proveUploads(workspaceId: string, userId: string, sessionId: string): UploadProof {
   const no = (): never => { throw new UnverifiableOrigin(); };
   const machines = new Map<string, string>();
   return {
@@ -74,6 +75,8 @@ export function proveUploads(workspaceId: string, userId: string): UploadProof {
       for (const { manifest, records } of parts) {
         if (manifestUserId(manifest) !== userId || manifest.session.workspace_id !== workspaceId || manifest.raw.owner !== LIVE_OWNER ||
             manifest.raw.epochs.some((e) => e.opened_by !== LIVE_OWNER) || neonDerivedManifest(manifest)) no();
+        // The writer has recorded the id the client sent since 31c17d70b. A manifest without it may hide a changed id.
+        if ((manifest.extensions?.["96bulls"] as { canonical_session_id?: unknown } | undefined)?.canonical_session_id !== sessionId) throw new NoSuchSession();
         for (const { origin_id: origin } of records) {
           if (typeof origin !== "string" || origin === "" || SYNTHETIC_ORIGINS.has(origin)) no();
           let machine = machines.get(origin);
@@ -199,7 +202,7 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
     const before = await refusal();
     if (before) return { eligible: false, reason: before };
 
-    const uploads = proveUploads(workspaceId, userId);
+    const uploads = proveUploads(workspaceId, userId, sessionId);
     const proof: UploadProof = {
       // The pointer lookup also answers to a session's physical id; the read itself takes only the canonical one.
       pointers(pointers) { if (pointers.some((p) => p.session_id !== sessionId)) throw new NoSuchSession(); uploads.pointers(pointers); },
