@@ -10,17 +10,23 @@ import type { ObjectStore } from "../shared/vendor.ts";
 export interface ShareFenceKey { orgId: string; workspaceId: string; userId: string; source: string; sessionId: string }
 
 /**
+ * `lastResetAtMs`: the caller's latest "delete all my uploads", 0 for none. A reset withdraws the sessions the ledger
+ * has an ownership stub for; the caller of this compares the time with the session's lines, for one it has no stub for.
+ */
+export interface ShareFenceVerdict { withdrawn: boolean; lastResetAtMs: number }
+
+/**
  * Has the caller withdrawn this session, under any upload origin? A pending deselection counts. A reset still running
  * has not said which sessions it takes: that throws, as an unreadable fence does. No fence object: nothing was ever
  * withdrawn (a store that answers a missing key with "denied" throws instead).
  */
-export async function shareFenced(store: ObjectStore, keyRoot: string, key: ShareFenceKey): Promise<boolean> {
+export async function shareFenced(store: ObjectStore, keyRoot: string, key: ShareFenceKey): Promise<ShareFenceVerdict> {
   const io = s3LedgerObjects(store, keyRoot);
   const read = await io.readFence(io.keysFor({ orgId: key.orgId, workspaceId: key.workspaceId, userId: key.userId }).fence);
-  if (read.state === "absent") return false;
+  if (read.state === "absent") return { withdrawn: false, lastResetAtMs: 0 };
   const f = read.fence;
   const pending = Object.values(f.pending ?? {}).flatMap((p) => (p.kind === "selection" ? p.sessions : []));
-  if ([...Object.values(f.deleted).flat(), ...pending].some(([source, id]) => source === key.source && id === key.sessionId)) return true;
+  if ([...Object.values(f.deleted).flat(), ...pending].some(([source, id]) => source === key.source && id === key.sessionId)) return { withdrawn: true, lastResetAtMs: f.lastResetAtMs };
   if (hasPendingReset(f) || Object.values(f.resetRequests).includes(null) || f.resetsCompleted < f.resets) throw new Error("a reset of the caller's uploads is running");
-  return false;
+  return { withdrawn: false, lastResetAtMs: f.lastResetAtMs };
 }

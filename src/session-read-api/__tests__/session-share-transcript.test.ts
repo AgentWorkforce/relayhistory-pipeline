@@ -67,6 +67,7 @@ function world(over: Partial<ShareTranscriptDeps> & { scopeBytes?: number; verdi
   const checks: unknown[] = [];
   const read = sessionShareTranscript({
     verifiedWorkspaces: parseVerifiedWorkspaces(`${TENANT.orgId}/${TENANT.workspaceId}`),
+    fenced: async () => ({ withdrawn: false, lastResetAtMs: 0 }),
     check: async (k) => { checks.push(k); return verdicts.shift() ?? "eligible"; },
     generation: async (identity) => canonicalSourceGeneration(await forId(identity.sessionId), identity),
     // As service-canonical.ts wires it.
@@ -266,13 +267,48 @@ describe("the decision point", () => {
   test("a withdrawal only the ledger's fence knows refuses, before the read, after it and when the read failed", async () => {
     for (const at of [1, 2]) {
       let n = 0;
-      const w = world({ fenced: async () => ++n >= at });
+      const w = world({ fenced: async () => ({ withdrawn: ++n >= at, lastResetAtMs: 0 }) });
       await w.put();
       expect([at, await w.read(KEY), w.reads() > 0]).toEqual([at, refused("not_found"), at === 2]);
     }
     const down = world({ fenced: async () => { throw new Error("fence unreadable"); } });
     await down.put();
     await expect(down.read(KEY)).rejects.toThrow("fence unreadable");
+  });
+
+  test("a finished reset refuses a session with nothing received since, even one the ledger has no stub for", async () => {
+    let lastResetAtMs = 0;
+    const w = world({ fenced: async () => ({ withdrawn: false, lastResetAtMs }) });
+    await w.put();
+    expect((await w.read(KEY)).eligible).toBe(true);
+    lastResetAtMs = Date.now() + 1;
+    expect(await w.read(KEY)).toEqual(refused("not_found"));
+    await Bun.sleep(5);
+    await w.put({ batchId: "since" });
+    expect((await w.read(KEY)).eligible).toBe(true);
+  });
+
+  test("the boundary: a withdrawal after its own last check is not seen by this page, and stops the next one", async () => {
+    let withdrawn = false;
+    const w = world({ fenced: async () => ({ withdrawn, lastResetAtMs: 0 }) });
+    await w.put({ texts: ["1", "2"] });
+    // Pointer reads 1 and 2 are the read's, 3 is the generation check after the last refusal.
+    w.onPointers(async (n) => { if (n === 3) withdrawn = true; });
+    const first = await w.read({ ...KEY, limit: 1 });
+    if (!first.eligible || !first.nextCursor) throw new Error("no page");
+    expect(await w.read({ ...KEY, limit: 1, cursor: first.nextCursor })).toEqual(refused("not_found"));
+  });
+
+  test("a stalled final check is an outage, quickly, and gives the slot back", async () => {
+    for (const stalled of ["check", "generation"] as const) {
+      let n = 0;
+      const w = world({ finalCheckMs: 20,
+        ...(stalled === "check" ? { check: () => (++n % 2 === 0 ? new Promise<never>(() => {}) : Promise.resolve("eligible" as const)) } : { generation: () => new Promise<never>(() => {}) }) });
+      await w.put();
+      const from = performance.now();
+      for (let i = 0; i < 3; i++) await expect(w.read(KEY)).rejects.toThrow("did not finish in time");
+      expect(performance.now() - from).toBeLessThan(1500);
+    }
   });
 
   test("an alias id no pointer carries is not_found, never an empty transcript", async () => {
@@ -290,13 +326,13 @@ describe("the S3 ledger's fence, written by the ledger itself", () => {
 
   test("absent: nothing withdrawn; a deselection refuses exactly that session for that user until it is lifted", async () => {
     const { store } = world();
-    expect(await shareFenced(store, "96bulls", who)).toBe(false);
+    expect((await shareFenced(store, "96bulls", who)).withdrawn).toBe(false);
     await select(store, false);
-    expect(await shareFenced(store, "96bulls", who)).toBe(true);
+    expect((await shareFenced(store, "96bulls", who)).withdrawn).toBe(true);
     for (const other of [{ source: "codex" }, { sessionId: "sess-2" }, { userId: "user-2" }, { workspaceId: "ws-b" }, { orgId: "org-b" }])
-      expect([other, await shareFenced(store, "96bulls", { ...who, ...other })]).toEqual([other, false]);
+      expect([other, (await shareFenced(store, "96bulls", { ...who, ...other })).withdrawn]).toEqual([other, false]);
     await select(store, true);
-    expect(await shareFenced(store, "96bulls", who)).toBe(false);
+    expect((await shareFenced(store, "96bulls", who)).withdrawn).toBe(false);
   });
 
   test("a pending deselection refuses; a running reset, a pending one and an unreadable fence throw", async () => {
@@ -305,13 +341,13 @@ describe("the S3 ledger's fence, written by the ledger itself", () => {
     const put = async (doc: unknown) => { await store.put(key, new TextEncoder().encode(JSON.stringify(doc))); };
     const base = newFence();
     await put({ ...base, v: 2, pending: { k: { kind: "selection", originId: "o-9", sessions: [["claude", "sess-1"]] } } });
-    expect(await shareFenced(store, "96bulls", who)).toBe(true);
+    expect((await shareFenced(store, "96bulls", who)).withdrawn).toBe(true);
     await put({ ...base, v: 2, pending: { k: { kind: "reset", requestId: "r" } } });
     await expect(shareFenced(store, "96bulls", who)).rejects.toThrow("reset");
     await put({ ...base, resets: 1, resetRequests: { r: null } });
     await expect(shareFenced(store, "96bulls", who)).rejects.toThrow("reset");
     await put({ ...base, resets: 1, resetsCompleted: 1, resetRequests: { r: 0 } });
-    expect(await shareFenced(store, "96bulls", who)).toBe(false);
+    expect((await shareFenced(store, "96bulls", who)).withdrawn).toBe(false);
     await put({ broken: true });
     await expect(shareFenced(store, "96bulls", who)).rejects.toThrow();
   });
@@ -336,6 +372,21 @@ describe("read slots", () => {
     release.a1!();
     await settle();
     expect(got.at(-1)).toBe("a2");
+  });
+
+  test("releasing twice frees one slot, not somebody else's", async () => {
+    const take = shareReadSlots(1, 8, 3);
+    const first = await take("a", never);
+    const waiting = take("a", never);
+    first();
+    const held = await waiting;
+    first();
+    let third = false;
+    const last = take("a", never).then((r) => { third = true; return r; });
+    await settle();
+    expect(third).toBe(false);
+    held();
+    (await last)();
   });
 
   test("a waiting read leaves at its deadline or when the reader goes away, and its place is free again", async () => {
@@ -457,6 +508,9 @@ test("as service-canonical.ts wires it: the read, the generation and the fence a
   const read = sessionShareTranscript({ check: async () => "eligible", fenced: canonical.shareFenced!, verifiedWorkspaces: parseVerifiedWorkspaces("org-a/ws-a"), ...canonical.share });
   const r = await read(KEY);
   expect(r.eligible && r.events.map((e) => e.content)).toEqual(["hello"]);
+  // A pointer query on a dead connection never answers: the source itself still ends when its signal does.
+  const dead = (await serviceCanonicalDeps(env, () => new Promise<never>(() => {})))!;
+  await expect(dead.share.source({ orgId: "org-a", workspaceId: "ws-a", source: "claude", sessionId: "sess-1" }, proveUploads("ws-a", "user-1"), AbortSignal.timeout(10))).rejects.toThrow("aborted");
   await s3Ledger(store, "96bulls").setSessionUploads({ tenant: TENANT, originId: "origin-1", sessions: [["claude", "sess-1"]], enabled: false });
   expect(await read(KEY)).toEqual(refused("not_found"));
 });

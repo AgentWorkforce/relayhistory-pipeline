@@ -761,18 +761,19 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   // The self-host service only. Enabled without a proven SQL ledger it stays off (501) and says so once.
   const shareCheck = entry === "service" ? shareCheckWiring(env, READ_API_SESSION_SHARE_CHECK_ENABLED) : "off";
   if (shareCheck === "ledger_unproven") log.warn("session share-check stays off: it needs INGEST_LEDGER=sql set explicitly", { reason: shareCheck });
-  // The self-host service only, for exactly the ledger ingest uses. sql: SQL knows every owner and withdrawal, so the
-  // share-check's own proof must hold too. s3: ownership is the stored lines' and withdrawals are read from the ledger's fence.
+  // The self-host service only, for the ledger ingest uses. sql: the share-check's own SQL ownership proof must hold too.
+  // s3: SQL has no owners, so the stored lines alone prove them. The ledger's fence is read either way: this process
+  // cannot see ingest's setting, and a wrong `sql` here must not hide a withdrawal.
   const shareLedger = env.INGEST_LEDGER;
   const shareTranscript = entry !== "service" || !exactTrueFlag(env[READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED]) ? "off"
-    : !canonical ? "locker_not_configured"
-    : shareLedger === "sql" || (shareLedger === "s3" && canonical.shareFenced) ? "on" : "ledger_unproven";
+    : !canonical?.shareFenced ? "locker_not_configured"
+    : shareLedger === "sql" || shareLedger === "s3" ? "on" : "ledger_unproven";
   if (shareTranscript !== "off" && shareTranscript !== "on")
-    log.warn("session share-transcript stays off: it needs LOCKER_BUCKET and INGEST_LEDGER=sql, or s3 with PIPELINE_KEY_PREFIX", { reason: shareTranscript });
+    log.warn("session share-transcript stays off: it needs LOCKER_BUCKET, PIPELINE_KEY_PREFIX and INGEST_LEDGER=sql or s3", { reason: shareTranscript });
   const shareTranscriptDeps = shareTranscript === "on"
     ? { sessionShareTranscript: sessionShareTranscript({
         check: sqlSessionShareCheck(poolTenantRunner(pool as never), shareLedger === "sql" ? "ledger" : "objects"),
-        ...(shareLedger === "s3" ? { fenced: canonical!.shareFenced! } : {}),
+        fenced: canonical!.shareFenced!,
         verifiedWorkspaces: parseVerifiedWorkspaces(env[READ_API_SHARE_VERIFIED_WORKSPACES]),
         ...canonical!.share,
       }) } : {};

@@ -96,7 +96,7 @@ describe("self-host service facts backends", () => {
     try {
       for (const [env, wired] of [
         [OBJECTS, false], [ON, false], [{ ...OBJECTS, READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED: "1" }, false],
-        [{ ...OBJECTS, ...ON }, false], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "S3" }, false], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "s3", PIPELINE_KEY_PREFIX: "" }, false],
+        [{ ...OBJECTS, ...ON }, false], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "S3" }, false], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "s3", PIPELINE_KEY_PREFIX: "" }, false], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "sql", PIPELINE_KEY_PREFIX: "" }, false],
         [{ ...OBJECTS, ...ON, INGEST_LEDGER: "s3" }, true], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "sql" }, true],
       ] as Array<[Record<string, string>, boolean]>) {
         const built = await build({ ...ENV, ...env });

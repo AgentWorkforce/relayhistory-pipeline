@@ -101,7 +101,7 @@ export interface ServiceCanonicalDeps {
   events: import("./canonical-events.ts").CanonicalEventsDeps;
   /** share-transcript only: the same read, with every pointer and stored record shown to the proof first. */
   share: Pick<import("./session-share-transcript.ts").ShareTranscriptDeps, "source" | "generation" | "deadlineMs">;
-  /** share-transcript with INGEST_LEDGER=s3 only (session-share-fence.ts). Absent without PIPELINE_KEY_PREFIX, the ledger's key root. */
+  /** share-transcript only (session-share-fence.ts). Absent without PIPELINE_KEY_PREFIX, the ledger's key root. */
   shareFenced?: NonNullable<import("./session-share-transcript.ts").ShareTranscriptDeps["fenced"]>;
   timing: TimingDeps;
   turns: TurnsDeps;
@@ -181,6 +181,15 @@ export function canonicalFetchConcurrency(env: NodeJS.ProcessEnv): number {
   return value;
 }
 
+/** A query on a dead connection never settles (statement_timeout is the server's): a share read must still end at its deadline. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(new Error("share read aborted"));
+    if (signal.aborted) stop(); else signal.addEventListener("abort", stop, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+  });
+}
+
 /**
  * The canonical source for the service, or undefined when LOCKER_BUCKET is unset
  * (the routes then answer 501 `*_not_configured`, unchanged). Throws at startup
@@ -247,7 +256,7 @@ export async function serviceCanonicalDeps(
     share: {
       source: (identity, proof, signal) => {
         const bound = deps(signal);
-        const proven = async (id: CanonicalIdentity) => { const rows = await bound.pointers(id); proof.pointers(rows); return rows; };
+        const proven = async (id: CanonicalIdentity) => { const rows = await untilAborted(bound.pointers(id), signal); proof.pointers(rows); return rows; };
         return canonicalSnapshot({ ...bound, pointers: proven, admitParts: proof.parts }, identity, scope);
       },
       generation: async (identity) => canonicalSourceGeneration(await checkedPointers(identity), identity),

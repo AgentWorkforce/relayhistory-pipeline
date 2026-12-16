@@ -12,7 +12,9 @@
  *      this workspace and this user, derives the machine id the object is stored under (writer.ts liveMachineId; the
  *      user is inside that hash).
  *   4. The refusals again, then the live pointers once more: still the proven generation. Only then does a byte leave.
- * With INGEST_LEDGER=s3 the refusals also read the ledger's fence, which a deselection or reset reaches before SQL.
+ * The refusals also read the S3 ledger's fence, which a deselection or reset reaches before SQL. They do so whatever
+ * INGEST_LEDGER says in this process: it cannot see ingest's own setting, and a wrong `sql` must not hide a withdrawal.
+ * The promise, per request: no page is served if the withdrawal was recorded before that request's final check.
  *
  * What the proof cannot see is how a user signed in when a line was uploaded: that is an operator's finding per
  * workspace, hence READ_API_SHARE_VERIFIED_WORKSPACES, empty by default, with no "all".
@@ -29,6 +31,7 @@ import { CanonicalReadError, type CanonicalDeps, type CanonicalIdentity, type Ca
 import { CANONICAL_CURSOR_PREFIX, canonicalEventPage } from "./canonical-events.ts";
 import type { ShapedEvent } from "./page.ts";
 import type { SessionShareCheck, ShareCheckVerdict } from "./session-share-check.ts";
+import type { ShareFenceVerdict } from "./session-share-fence.ts";
 import type { CanonicalRows } from "./session-timing-source.ts";
 
 export const SHARE_CURSOR_PREFIX = "b96s1:";
@@ -99,10 +102,21 @@ export interface ShareTranscriptDeps {
   source: ShareSource;
   /** The generation the live pointers name now. Takes the read's own identity object: its key order is in the hash. */
   generation(identity: CanonicalIdentity): Promise<string>;
-  /** INGEST_LEDGER=s3: has the caller withdrawn the session in the ledger's own fence (session-share-fence.ts)? */
-  fenced?(key: { orgId: string; workspaceId: string; userId: string; source: string; sessionId: string }): Promise<boolean>;
+  /** Has the caller withdrawn the session in the S3 ledger's own fence (session-share-fence.ts)? Asked whatever INGEST_LEDGER says here. */
+  fenced(key: { orgId: string; workspaceId: string; userId: string; source: string; sessionId: string }): Promise<ShareFenceVerdict>;
   verifiedWorkspaces: VerifiedWorkspaces;
   deadlineMs?: number;
+  /** Default SHARE_FINAL_CHECK_MS. */
+  finalCheckMs?: number;
+}
+
+/** The last refusals and the generation check together: a page must not leave long after the check that allowed it. */
+export const SHARE_FINAL_CHECK_MS = 3000;
+class FinalCheckStalled extends Error {}
+async function within<T>(ms: number, work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { return await Promise.race([work, new Promise<never>((_, no) => { timer = setTimeout(() => no(new FinalCheckStalled("the final share check did not finish in time")), ms); })]); }
+  finally { clearTimeout(timer); }
 }
 
 /**
@@ -123,7 +137,7 @@ export function shareReadSlots(running = SHARE_READS_RUNNING, waiting = SHARE_RE
       w.go();
     }
   };
-  /** Resolves to the release, to be called once, when the read's work has really ended. */
+  /** Resolves to the release (a second call does nothing), to be called when the read's work has really ended. */
   return async (session: string, signal: AbortSignal): Promise<() => void> => {
     signal.throwIfAborted();
     const mustWait = active.size >= running || active.has(session);
@@ -135,7 +149,8 @@ export function shareReadSlots(running = SHARE_READS_RUNNING, waiting = SHARE_RE
       queue.push(me);
       next();
     });
-    return () => { active.delete(session); next(); };
+    let held = true;
+    return () => { if (!held) return; held = false; active.delete(session); next(); };
   };
 }
 
@@ -143,7 +158,7 @@ export function shareReadSlots(running = SHARE_READS_RUNNING, waiting = SHARE_RE
 const tooLarge = (e: CanonicalReadError) => e.reason === "pointer_bound" || e.details.some((d) => d.endsWith("_too_large"));
 
 export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareTranscript {
-  const slots = shareReadSlots();
+  const slots = shareReadSlots(), finalCheckMs = deps.finalCheckMs ?? SHARE_FINAL_CHECK_MS;
   return async (key) => {
     const { orgId, workspaceId, userId, source, sessionId, limit } = key;
     if (!deps.verifiedWorkspaces.has(orgId, workspaceId)) return { eligible: false, reason: "workspace_not_verified" };
@@ -152,10 +167,13 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
 
     const who = { orgId, workspaceId, userId, source, sessionId };
     // SQL first, the fence last: a withdrawal reaches the fence before SQL.
+    // Once the lines are read, a session with nothing received since the caller's last reset is withdrawn too, as in SQL.
+    let newestMs: number | undefined;
     const refusal = async (): Promise<ShareRefusal | undefined> => {
       const verdict = await deps.check(who);
       if (verdict !== "eligible") return verdict;
-      return (await deps.fenced?.(who)) ? "not_found" : undefined;
+      const fence = await deps.fenced(who);
+      return fence.withdrawn || (newestMs !== undefined && fence.lastResetAtMs > 0 && !(newestMs > fence.lastResetAtMs)) ? "not_found" : undefined;
     };
     const before = await refusal();
     if (before) return { eligible: false, reason: before };
@@ -164,7 +182,11 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
     const proof: UploadProof = {
       // The pointer lookup also answers to a session's physical id; the read itself takes only the canonical one.
       pointers(pointers) { if (pointers.some((p) => p.session_id !== sessionId)) throw new NoSuchSession(); uploads.pointers(pointers); },
-      parts: uploads.parts,
+      parts(parts) {
+        uploads.parts(parts);
+        // An unreadable time is NaN, which counts as older than any reset.
+        newestMs = parts.flatMap((p) => p.records).reduce((ms, r) => Math.max(ms, Date.parse(String(r.received_at))), 0);
+      },
     };
     const session = JSON.stringify([orgId, workspaceId, source, sessionId]);
     const attempt = async () => {
@@ -192,11 +214,15 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
         }, { erased: async () => new Set<string>() }, { orgId, workspaceId, sessionId, source, order: "asc", limit }, cursor);
 
         // The decision point. The read ended on this generation and it is still the live one after the checks, so the
-        // checks judged exactly the lines that were proven.
-        const reason = await refusal();
-        if (reason) return { eligible: false as const, reason };
-        if (!read || (await deps.generation(read)) !== generation) throw new CanonicalReadError("source_generation_changed");
-        return { eligible: true as const, generation, page };
+        // checks judged exactly the lines that were proven. A withdrawal that lands after its own check, in the moment
+        // before the page leaves, is not seen: it stops the next page.
+        const proven = read!;
+        return await within(finalCheckMs, (async () => {
+          const reason = await refusal();
+          if (reason) return { eligible: false as const, reason };
+          if ((await deps.generation(proven)) !== generation) throw new CanonicalReadError("source_generation_changed");
+          return { eligible: true as const, generation, page };
+        })());
       } finally {
         // A read past its deadline still holds its memory until its work has ended.
         if (release) void work.then(release);
@@ -210,7 +236,8 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
       result = await attempt().catch((error) => { if (cursor === undefined && changed(error)) return attempt(); throw error; });
     } catch (error) {
       // A session erased or claimed meanwhile is that answer, whatever the read tripped over.
-      const during = await refusal();
+      if (error instanceof FinalCheckStalled) throw error;
+      const during = await within(finalCheckMs, refusal());
       if (during) return { eligible: false, reason: during };
       if (error instanceof NoSuchSession) return { eligible: false, reason: "not_found" };
       if (error instanceof UnverifiableOrigin) return { eligible: false, reason: "unverifiable_origin" };

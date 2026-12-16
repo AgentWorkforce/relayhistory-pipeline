@@ -15,9 +15,10 @@ import { serviceCanonicalDeps } from "../service-canonical.ts";
 import { sqlSessionShareCheck } from "../session-share-check.ts";
 import { parseVerifiedWorkspaces, sessionShareTranscript } from "../session-share-transcript.ts";
 import { batch, record } from "../../session-ingest/__tests__/support.ts";
-import { s3Ledger } from "../../session-ingest/ledger-s3.ts";
+import { s3Ledger, s3LedgerKeys } from "../../session-ingest/ledger-s3.ts";
 import { deliveryAccount, prepareDelivery } from "../../session-ingest/vendor/delivery/prepare.ts";
 import { writeBatchObjects } from "../../session-ingest/writer.ts";
+import { objectKey } from "../../shared/vendor.ts";
 import { buildLockerStore } from "../../shared/locker.ts";
 import { canonicalManifestIdentity } from "../../shared/manifest-identity.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
@@ -302,9 +303,10 @@ describe("share-transcript end to end: the real writer, S3 ledger, pointer SQL a
     let during: (() => Promise<unknown>) | undefined;
     const hooked: TenantRunner = async (o, w, work) => { const r = await run(o, w, work); const f = during; during = undefined; await f?.(); return r; };
     const canonical = (await serviceCanonicalDeps(env, hooked))!;
-    const transcript = sessionShareTranscript({ check: sqlSessionShareCheck(run, "objects"), fenced: canonical.shareFenced!, verifiedWorkspaces: parseVerifiedWorkspaces("org-a/ws-a"), ...canonical.share });
+    const transcript = sessionShareTranscript({ check: sqlSessionShareCheck(run, settings.INGEST_LEDGER === "sql" ? "ledger" : "objects"), fenced: canonical.shareFenced!, verifiedWorkspaces: parseVerifiedWorkspaces("org-a/ws-a"), ...canonical.share });
     const ask = (id = sessionId, userId = OWNER) => transcript({ ...T, userId, source: "claude", sessionId: id, limit: 10 });
-    return { ask, physical, ledger, upload, during: (f: () => Promise<unknown>) => { during = f; } };
+    const forget = () => store.delete(objectKey(s3LedgerKeys("96bulls", T).owner("origin-1", "claude", sessionId)));
+    return { ask, physical, ledger, upload, forget, during: (f: () => Promise<unknown>) => { during = f; } };
   }
   const gone = { eligible: false, reason: "not_found" };
 
@@ -335,6 +337,21 @@ describe("share-transcript end to end: the real writer, S3 ledger, pointer SQL a
     reset.during(() => reset.ledger.resetUploadedSessions(T, "request-1"));
     expect(await reset.ask()).toEqual(gone);
     expect(await objects("e2e-reset")).toBe("eligible");
+
+    // A reset the ledger finished without finding this session (no ownership stub), and SQL never heard of.
+    const missed = await shared("e2e-missed");
+    await missed.forget();
+    await missed.ledger.resetUploadedSessions(T, "request-2");
+    expect(await missed.ask()).toEqual(gone);
+    expect(await objects("e2e-missed")).toBe("eligible");
+  });
+
+  test("a read API that says sql beside an ingest on s3 still refuses a withdrawal only the fence knows", async () => {
+    const s = await shared("e2e-mismatch", { INGEST_LEDGER: "sql" });
+    expect((await s.ask()).eligible).toBe(true);
+    await s.ledger.setSessionUploads({ tenant: T, originId: "origin-1", sessions: [["claude", "e2e-mismatch"]], enabled: false });
+    expect(await check("e2e-mismatch")).toBe("eligible");
+    expect(await s.ask()).toEqual(gone);
   });
 
   test("a re-upload that lands between the two checks is read again, whole", async () => {
