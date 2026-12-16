@@ -259,7 +259,8 @@ export async function serviceCanonicalDeps(
       source: (identity, proof, signal) => {
         const bound = deps(signal);
         const proven = async (id: CanonicalIdentity) => { const rows = await untilAborted(bound.pointers(id), signal); proof.pointers(rows); return rows; };
-        return canonicalSnapshot({ ...bound, pointers: proven, admitParts: proof.parts }, identity, scope);
+        // A public link must not make one pod hold what an operator allowed for signed-in reads: never above the default.
+        return canonicalSnapshot({ ...bound, pointers: proven, admitParts: proof.parts }, identity, { ...scope, scopeBytes: Math.min(scope.scopeBytes, SELFHOST_CANONICAL_SCOPE_BYTES) });
       },
       generation: async (identity) => canonicalSourceGeneration(await checkedPointers(identity), identity),
       fenceMs,

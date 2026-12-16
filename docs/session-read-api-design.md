@@ -636,7 +636,7 @@ stored it, after the ingest scrub, and can name any of them.
 | --- | --- |
 | `not_found`, `not_owner`, `multiple_owners` | as share-check, from the same function (basis `objects` with the S3 ledger: every refusal above, and the live pointers' users). Also `not_found`: the caller withdrew the session in the S3 ledger's fence, the id is only an alias of the one the pointer carries (also the cut form of a long id), or a manifest does not name it as the original id ("Names", below) |
 | `unverifiable_origin` | a stored line does not prove that the caller uploaded it: a courier or backfill object, a relay turn, the legacy export, a line from another origin |
-| `too_large` | over `READ_API_CANONICAL_SCOPE_BYTES` or another read bound |
+| `too_large` | over 32 MiB of raw lines, over a lower `READ_API_CANONICAL_SCOPE_BYTES`, or over another read bound |
 | `workspace_not_verified` | the workspace is not in `READ_API_SHARE_VERIFIED_WORKSPACES` |
 | 400 | a malformed cursor, or one from another session or route |
 | 409 `share_generation_changed` | the session changed since the cursor was issued, or twice while its first page was read: start again without a cursor |
@@ -714,8 +714,11 @@ session, with eight waiting (three per session), and fails the rest (503). Waiti
 and ends when the reader disconnects; a read past its deadline keeps its slot until its work has ended. The limit is
 per pod, not shared between pods. The first refusals run before a read has its slot; the ones after it, also after a failed read, keep it.
 
+A share read never takes more than 32 MiB of raw lines, also where `READ_API_CANONICAL_SCOPE_BYTES` allows other reads
+more; a larger session is `too_large` here and nowhere else. A lower value of that setting applies to shares too.
+
 Give the pod a memory limit of at least 1.5 GiB with the default `READ_API_CANONICAL_SCOPE_BYTES` (32 MiB), or at least
-1 GiB with 16 MiB. A 512 MiB pod must not serve this route. `/events`, timing and turns use the same bound and have no
+1 GiB with 16 MiB; with a higher value, size it for the other reads. A 512 MiB pod must not serve this route. `/events`, timing and turns use the same bound and have no
 such limit, so a busy service needs more. A remote object store adds its own latency to the 3 s default deadline.
 Set `READ_API_CANONICAL_PIN_LAGGING_POINTER=true`: without it, reads of a session that is still uploading are often a 503.
 
