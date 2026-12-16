@@ -573,7 +573,7 @@ Refusals, in order: 401 (and 403 without `rth:read`); flag off 501 `share_check_
 `directory_workspace_not_enabled`; any other parameter, a bad `source` or a bad id 400; a token
 without a user 403. The log line carries the verdict, never an id.
 
-**The decision is SQL's.** `sessions.session_share_check_for(source, session)` (migration
+**The decision is SQL's.** `sessions.session_share_check_for(source, session, basis)` with basis `ledger` (migration
 20261216060000) is read only, has a fixed `search_path`, takes org, workspace and user from
 transaction-local settings bound from the token, returns the verdict only, and is executable by
 `bulls96_read_api` alone. A migration is needed because that role can read neither the ownership nor the
@@ -607,6 +607,61 @@ migration: building them on live tables is its own change.
 **Enabling.** Migrations 20261211001000 and 20261216060000 applied, an image with this route,
 `INGEST_LEDGER=sql` on ingest and the read API, then `READ_API_SESSION_SHARE_CHECK_ENABLED=true` on the
 read API. Enabled before the migration, every check is a 503.
+
+### `GET /v1/sessions/:sessionId/share-transcript` contract (`READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED`, default off)
+
+One page of a session's transcript for a public link, with the proof that it may be shown, in one read
+(`src/session-read-api/session-share-transcript.ts`). Self-host service only, with canonical objects
+(`LOCKER_BUCKET`). It works with either ingest ledger: ownership is proven from the stored lines, not from SQL.
+Query: `workspace` and `source` exactly once, optional `limit` (1 to 1000, default 200) and `cursor`. Org,
+workspace and user come only from the token.
+
+```json
+{"sessionId":"<id>","source":"claude","eligible":true,"generation":"<sha256>","title":null,
+ "summary":{"short":{"status":"not_available"},"long":{"status":"not_available"}},"analysis":{"status":"not_available"},
+ "events":[{"eventId":"","kind":"","type":"","ts":"","actorName":"","actorRole":"","toolName":"","toolStatus":"","content":"","contentTruncated":false}],
+ "nextCursor":null}
+{"sessionId":"<id>","source":"claude","eligible":false,"reason":"unverifiable_origin"}
+```
+
+Events are oldest first; every name, role, tool and content field can be null. They carry no user, machine, project or file-list field; the text itself is as ingest
+stored it, after the ingest scrub, and can name any of them.
+
+| Answer | When |
+| --- | --- |
+| `not_found`, `not_owner`, `multiple_owners` | as share-check, from the same function with basis `objects`: every refusal above, and the live pointers' users |
+| `unverifiable_origin` | a stored line does not prove that the caller uploaded it: a courier or backfill object, a relay turn, the legacy export, a line from another origin |
+| `too_large` | over `READ_API_CANONICAL_SCOPE_BYTES` or another read bound |
+| `workspace_not_verified` | the workspace is not in `READ_API_SHARE_VERIFIED_WORKSPACES` |
+| 400 | a malformed cursor, or one from another session or route |
+| 409 `share_generation_changed` | the session changed since the cursor was issued: start again without one |
+| 503 | not decided: a database, fence or object error, a read past its deadline, too many reads at once. Never treat as eligible |
+
+**The proof.** Ingest stores each upload under a machine id that is a hash of workspace, upload origin and
+signed-in user. Every page reads all objects the live pointers name (each checked against its pointer and
+digests), recomputes that hash for every stored line from the line's own origin and the caller, and refuses the
+session if one differs. It runs before lines are folded, so a superseded line counts too. The SQL refusals run
+before the read and again after it, so an erase that commits during the read wins.
+
+**What it cannot prove** is how a user had signed in when a line was uploaded. `READ_API_SHARE_VERIFIED_WORKSPACES`
+(comma-separated ids, empty by default, wildcards refused at startup) is the operator's finding that every uploader
+that ever wrote to the workspace authenticated its user. A workspace where an admin token could mint another
+user's session is not verified.
+
+**Not served.** The search index, buffered rows, stored titles, summaries and analysis are not bound to the proven
+bytes, so they are never read and are stated as `not_available`.
+
+**Cost.** Each page rereads the whole session. Measured on one laptop with a local file store, one read: 9 MiB of raw
+lines about 0.15 s and 95 MiB of memory above idle; 33 MiB 0.6 to 0.7 s and 380 MiB; 65 MiB 1.2 to 1.6 s and 660 MiB.
+Four at once at 33 MiB: 870 MiB, up to 2.4 s. So one process runs two share reads at a time with eight waiting, and
+fails the rest (503). Keep the 32 MiB default unless the pod memory allows about 13 times the bound per read, twice,
+on top of everything else it serves. A remote object store adds its own latency to the 3 s default deadline.
+
+**The session id** must be the one the pointer carries; another alias of it can answer 503. The cursor is encoded,
+not encrypted: it holds the session and machine ids, so a public page must not hand it to strangers.
+
+**Enabling.** Migration 20261216060000 applied, an image with this route, `LOCKER_BUCKET`, the flag, and at least one
+verified workspace.
 
 ### `GET /v1/sessions` list readiness (`READ_API_LIST_READINESS_ENABLED`, default off)
 

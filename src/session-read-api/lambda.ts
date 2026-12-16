@@ -92,6 +92,7 @@ import { createReadApi, parseDirectoryWorkspaces, type ReadApiDeps } from "./app
 import { sqlDirectory } from "./directory.ts";
 import { sqlSessionSources } from "./session-sources.ts";
 import { shareCheckWiring, sqlSessionShareCheck } from "./session-share-check.ts";
+import { parseVerifiedWorkspaces, sessionShareTranscript } from "./session-share-transcript.ts";
 import { sqlBriefTitles } from "./brief-titles.ts";
 import {
   READ_API_INTROSPECT_POSITIVE_TTL_MS_DEFAULT,
@@ -107,7 +108,7 @@ import {
   coordinationOverlapsEnabled, exactTrueFlag, parseCompleteSince, parseFactsBackend, parseSummarySearchBackend, readApiRouteEnabled,
   type SummarySearchBackendKind,
   READ_API_BRIEF_SUMMARY_ENABLED, READ_API_COORDINATION_ADVISORIES_ENABLED, READ_API_COORDINATION_OVERLAPS_BACKEND, READ_API_COORDINATION_OVERLAPS_ENABLED,
-  READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SHARE_CHECK_ENABLED, READ_API_SESSION_SOURCES_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED, READ_API_WORK_GROUPS_ENABLED, READ_API_WORK_GROUPS_WORKSPACES,
+  READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SHARE_CHECK_ENABLED, READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED, READ_API_SHARE_VERIFIED_WORKSPACES, READ_API_SESSION_SOURCES_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED, READ_API_WORK_GROUPS_ENABLED, READ_API_WORK_GROUPS_WORKSPACES,
   READ_API_DIGEST_BACKEND, READ_API_OUTPUT_BACKEND, READ_API_ADVISORY_PRIORITY_ENABLED, READ_API_ADVISORY_INSTANCE_ENABLED,
   READ_API_SESSION_PARTIAL_RETRYABLE, sessionPartialRetryableFlag,
 } from "./config.ts";
@@ -760,6 +761,15 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   // The self-host service only. Enabled without a proven SQL ledger it stays off (501) and says so once.
   const shareCheck = entry === "service" ? shareCheckWiring(env, READ_API_SESSION_SHARE_CHECK_ENABLED) : "off";
   if (shareCheck === "ledger_unproven") log.warn("session share-check stays off: it needs INGEST_LEDGER=sql set explicitly", { reason: shareCheck });
+  // The self-host service only. Without canonical objects there is nothing to prove or show: it stays off (501).
+  const shareTranscript = entry === "service" && exactTrueFlag(env[READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED]);
+  if (shareTranscript && !canonical) log.warn("session share-transcript stays off: it needs LOCKER_BUCKET", { reason: "locker_not_configured" });
+  const shareTranscriptDeps = shareTranscript && canonical
+    ? { sessionShareTranscript: sessionShareTranscript({
+        check: sqlSessionShareCheck(poolTenantRunner(pool as never), "objects"),
+        verifiedWorkspaces: parseVerifiedWorkspaces(env[READ_API_SHARE_VERIFIED_WORKSPACES]),
+        ...canonical.share,
+      }) } : {};
   // The self-host service only, READ_API_DIGEST_ENABLED=1 (digest-narrative-selfhost.ts): the
   // narrative cache on this read pool and, with a model, key and READ_API_DIGEST_NARRATIVE_DB_URL,
   // in-process generation through a separate writer pool. Also returned beside `deps`; it serves
@@ -803,6 +813,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     ...(summarySearchPg ? { summarySearchBackend: "postgres" as const } : {}),
     ...(exactTrueFlag(env[READ_API_SESSION_SOURCES_ENABLED]) ? { sessionSources: sqlSessionSources(poolTenantRunner(pool as never)) } : {}),
     ...(shareCheck === "on" ? { sessionShareCheck: sqlSessionShareCheck(poolTenantRunner(pool as never)) } : {}),
+    ...shareTranscriptDeps,
     ...(messageOrigin ? { messageOrigin: true } : {}),
     briefTitles: sqlBriefTitles(poolTenantRunner(pool as never)),
     briefTitleWorkspaces: parseDirectoryWorkspaces(env.READ_API_BRIEF_TITLES_WORKSPACES),

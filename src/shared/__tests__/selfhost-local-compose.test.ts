@@ -195,6 +195,8 @@ describe("selfhost-local compose: layout", () => {
     expect(problems(mutated((c) => { c["session-ingest"]!.environment!.INGEST_LEDGER = "s3"; }))).toEqual(["session-ingest"]);
     expect(problems(mutated((c) => { delete c["session-read-api"]!.environment!.INGEST_LEDGER; }))).toEqual(["session-read-api"]);
     expect(services["session-read-api"]!.environment!.READ_API_SESSION_SHARE_CHECK_ENABLED).toBe("${RH_SESSION_SHARE_CHECK:-false}");
+    expect(services["session-read-api"]!.environment!.READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED).toBe("${RH_SESSION_SHARE_TRANSCRIPT:-false}");
+    expect(services["session-read-api"]!.environment!.READ_API_SHARE_VERIFIED_WORKSPACES).toBe("${RH_SHARE_VERIFIED_WORKSPACES:-}");
   });
 
   test("exactly the S4 services, each image-selected service runs a SERVICE the image entrypoint knows", () => {

@@ -1,7 +1,7 @@
 -- SLOT 20261216060000. Share check: may THIS caller share THIS session by link? Read only.
 -- Code only: applying this to any real database needs Khaliq's separate, explicit OK.
--- Route: GET /v1/sessions/:sessionId/share-check (src/session-read-api/session-share-check.ts, default off).
--- Contract: docs/session-read-api-design.md, "share-check".
+-- Routes, both default off: GET /v1/sessions/:sessionId/share-check (src/session-read-api/session-share-check.ts) and
+-- .../share-transcript (session-share-transcript.ts). Contract: docs/session-read-api-design.md.
 --
 -- One function, no table, no change to any existing object. The read role cannot see the ownership tables and has
 -- no EXECUTE on the owner-erase proof, and sessions.session_index.user_id alone is a weaker rule than the proof, so
@@ -23,11 +23,17 @@
 --   unprovable       anything else: an open or failed write obligation, an unattributable row, an ambiguous or
 --                    oversized alias closure, or a proof verdict this function does not know. The route answers 503.
 --
+-- p_basis names who proves ownership. The refusals above are the same for both.
+--   'ledger'   this function, with the owner-erase proof. Right only where ingest's ledger is SQL.
+--   'objects'  the CALLING ROUTE, from the stored lines it is about to show. Here only the live pointers are compared
+--              with the caller, so `eligible` means "nothing refuses it and every pointer names the caller", never
+--              "proven": share-transcript must not release a byte on it alone. `unprovable` is then the alias closure only.
+--
 -- Stricter than the owner erase, deliberately: the erase may delete a partly tombstoned or deselected session, a
 -- share must not publish one. It takes no lock: a plain read of one snapshot (STABLE), repeated on every page read.
-CREATE FUNCTION sessions.session_share_check_for(p_source text,p_session text) RETURNS text
+CREATE FUNCTION sessions.session_share_check_for(p_source text,p_session text,p_basis text) RETURNS text
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $share_check$
-DECLARE v_org text;v_ws text;v_user text;v_ids text[];v_proof text;
+DECLARE v_org text;v_ws text;v_user text;v_ids text[];v_proof text;v_mine boolean;v_foreign boolean;
 BEGIN
  PERFORM sessions.ingest_require_role('bulls96_read_api');
  v_org:=nullif(current_setting('bulls96_read.org_id',true),'');
@@ -35,6 +41,8 @@ BEGIN
  v_user:=nullif(current_setting('bulls96_read.user_id',true),'');
  IF v_org IS NULL OR v_ws IS NULL OR v_user IS NULL THEN
   RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='share check: tenant and user binding required';END IF;
+ IF p_basis IS NULL OR p_basis NOT IN('ledger','objects') THEN
+  RAISE EXCEPTION USING ERRCODE='22023',MESSAGE='share check: basis must be ledger or objects';END IF;
  PERFORM sessions.ingest_identifier(to_jsonb(p_source),false),sessions.ingest_identifier(to_jsonb(p_session),false);
 
  IF NOT EXISTS(SELECT 1 FROM sessions.session_index AS s
@@ -72,11 +80,19 @@ BEGIN
   RETURN 'not_found';
  END IF;
 
+ IF p_basis='objects' THEN
+  SELECT coalesce(bool_or(s.user_id=v_user),false),coalesce(bool_or(s.user_id<>v_user),false) INTO v_mine,v_foreign
+   FROM sessions.session_index AS s
+   WHERE s.org_id=v_org AND s.workspace_id=v_ws AND s.harness=p_source AND s.deleted_at IS NULL
+     AND(s.session_id=ANY(v_ids) OR s.canonical_session_id=ANY(v_ids));
+  RETURN CASE WHEN v_mine AND v_foreign THEN 'multiple_owners' WHEN v_mine THEN 'eligible' ELSE 'not_owner' END;
+ END IF;
+
  v_proof:=sessions.ingest_owner_erase_proof(v_org,v_ws,p_source,v_ids,v_user);
  RETURN CASE v_proof WHEN 'owner' THEN 'eligible' WHEN 'mixed' THEN 'multiple_owners' WHEN 'foreign' THEN 'not_owner'
   ELSE 'unprovable' END;
 END $share_check$;
 
-REVOKE ALL ON FUNCTION sessions.session_share_check_for(text,text)
+REVOKE ALL ON FUNCTION sessions.session_share_check_for(text,text,text)
  FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest;
-GRANT EXECUTE ON FUNCTION sessions.session_share_check_for(text,text) TO bulls96_read_api;
+GRANT EXECUTE ON FUNCTION sessions.session_share_check_for(text,text,text) TO bulls96_read_api;

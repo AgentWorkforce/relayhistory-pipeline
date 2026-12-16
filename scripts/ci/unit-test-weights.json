@@ -419,6 +419,7 @@
     "src/session-read-api/__tests__/session-analysis-reader.test.ts": 1,
     "src/session-read-api/__tests__/session-share-check.pglite.test.ts": 10,
     "src/session-read-api/__tests__/session-share-check.test.ts": 1,
+    "src/session-read-api/__tests__/session-share-transcript.test.ts": 1,
     "src/session-read-api/__tests__/sessions-users.test.ts": 1,
     "src/session-read-api/__tests__/summary-activity.test.ts": 1,
     "src/session-read-api/__tests__/timing-canonical.pglite.test.ts": 6,

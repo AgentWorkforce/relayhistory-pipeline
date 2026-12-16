@@ -162,7 +162,7 @@ BEGIN
          'sessions.session_directory_users_for(text,timestamp with time zone,timestamp with time zone,integer)',
          'sessions.session_intel_workspace_alerts_v1(text,text,integer)',
          'sessions.session_intel_workspace_claims_v1(text,text,text[],integer)',
-         'sessions.session_share_check_for(text,text)',
+         'sessions.session_share_check_for(text,text,text)',
          'sessions.session_summary_activity_for(text,timestamp with time zone,timestamp with time zone)',
          'sessions.work_groups_page_v1(text,text,text,text,text,integer)')
   LOOP

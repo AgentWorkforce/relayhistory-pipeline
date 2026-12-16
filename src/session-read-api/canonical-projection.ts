@@ -67,6 +67,11 @@ interface SearchIndexDeps {
   fetchConcurrency?: number;
   /** MESSAGE_ORIGIN_LABELS_ENABLED on an index writer (projectedToNeonRow). Absent: off. */
   originLabels?: boolean;
+  /**
+   * Sees every manifest with ALL its stored records, before any of them is folded, dropped or projected. A throw ends
+   * the read with that error. share-transcript's ownership proof; absent everywhere else.
+   */
+  admitParts?: (parts: ReadonlyArray<{ manifest: ManifestV1; records: readonly RelayhistoryStreamRecord[] }>) => void;
 }
 interface SearchIndexLimits {
   maxScopeBytes: number;
@@ -585,6 +590,8 @@ export async function readCanonicalScope(
       );
     }
   }
+
+  deps.admitParts?.(parts);
 
   // Legacy evidence skips delivery acceptance and owner binding. The shared
   // gate is also used by streamCanonicalScope, so whole and streamed reads

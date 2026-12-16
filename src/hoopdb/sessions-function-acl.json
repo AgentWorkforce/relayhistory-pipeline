@@ -2040,7 +2040,7 @@
     "sessions.session_replay_sources_changed()": [
       "<owner>:EXECUTE"
     ],
-    "sessions.session_share_check_for(text,text)": [
+    "sessions.session_share_check_for(text,text,text)": [
       "<owner>:EXECUTE",
       "bulls96_read_api:EXECUTE"
     ],

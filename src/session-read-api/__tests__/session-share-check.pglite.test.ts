@@ -19,7 +19,7 @@ const read = (path: string) => readFileSync(join(root, path), "utf8");
 const sql = (path: string) => read(path).split("\n").filter((l) => !l.startsWith("\\")).join("\n");
 const OWNER = "user-owner", OTHER = "user-other", THIRD = "user-third";
 const owner: VerifiedIdentity = { userId: OWNER, orgId: "org-a", workspaceId: "ws-a", scopes: ["rth:read"] };
-const FN = "sessions.session_share_check_for(text,text)";
+const FN = "sessions.session_share_check_for(text,text,text)";
 
 let db: PGlite;
 let run: TenantRunner;
@@ -74,6 +74,10 @@ async function check(session: string, o: { as?: Partial<VerifiedIdentity>; sourc
   expect(Object.keys(rest)).toEqual(eligible ? [] : ["reason"]);
   return eligible === true ? "eligible" : rest.reason;
 }
+
+/** The same function with the basis share-transcript uses: pointers name the owner, the route proves the bytes. */
+const objects = (session: string, userId = OWNER) =>
+  sqlSessionShareCheck(run, "objects")({ orgId: "org-a", workspaceId: "ws-a", userId, source: "claude", sessionId: session });
 
 describe("share-check over the real function", () => {
   test("owner, non-owner, several owners", async () => {
@@ -146,11 +150,14 @@ describe("share-check over the real function", () => {
       expect([name, await check(p)]).toEqual([name, "eligible"]);
       await seed(form === "p" ? p : c);
       for (const id of [p, c]) expect([name, form, id, await check(id), await check(id, { as: { userId: OTHER } })]).toEqual([name, form, id, "not_found", "not_found"]);
+      // The same refusals whoever proves ownership.
+      for (const id of [p, c]) expect([name, form, id, await objects(id), await objects(id, OTHER)]).toEqual([name, form, id, "not_found", "not_found"]);
     }
     // The caller's own deselection, and an erase of the caller in progress.
     await pointer("desel-p", { canonical: "desel-c" });
     await raw("INSERT INTO sessions.upload_deletions(org_id,workspace_id,user_id,origin_id,source,session_id) VALUES('org-a','ws-a',$1,'o-1','claude','desel-p')", [OWNER]);
     expect([await check("desel-p"), await check("desel-c")]).toEqual(["not_found", "not_found"]);
+    expect([await objects("desel-p"), await objects("desel-c")]).toEqual(["not_found", "not_found"]);
     // "Delete all my sessions" with no ledger row naming this one: gone until it is indexed again; a stranger's reset is nothing.
     await pointer("reset", { user: "user-r" });
     const asR = { as: { userId: "user-r" } };
@@ -159,12 +166,14 @@ describe("share-check over the real function", () => {
     expect(await check("reset", asR)).toBe("eligible");
     await reset("user-r", "now()");
     expect(await check("reset", asR)).toBe("not_found");
+    expect(await objects("reset", "user-r")).toBe("not_found");
     await raw("UPDATE sessions.session_index SET indexed_at=now()+interval '1 second' WHERE session_id='reset'");
     expect(await check("reset", asR)).toBe("eligible");
     await pointer("leaving", { user: THIRD });
     expect(await check("leaving", { as: { userId: THIRD } })).toBe("eligible");
     await raw("INSERT INTO sessions.operator_user_erasures(request_id,org_id,workspace_id,user_id,state,origins) VALUES('ue','org-a','ws-a',$1,'purging','{}')", [THIRD]);
     expect(await check("leaving", { as: { userId: THIRD } })).toBe("not_found");
+    expect(await objects("leaving", THIRD)).toBe("not_found");
   });
 
   test("text known to be unscrubbed is not_found under every id form, even when a second pointer is clean", async () => {
@@ -176,6 +185,7 @@ describe("share-check over the real function", () => {
     await db.exec("UPDATE sessions.session_index SET chunk_count=1 WHERE session_id='raw-p2'");
     expect((await db.query<{ q: boolean }>("SELECT scrub_quarantined q FROM sessions.session_index WHERE session_id='raw-p2'")).rows[0]!.q).toBe(true);
     for (const id of ["raw-p", "raw-c", "raw-p2"]) expect([id, await check(id), await check(id, { as: { userId: OTHER } })]).toEqual([id, "not_found", "not_found"]);
+    for (const id of ["raw-p", "raw-c", "raw-p2"]) expect([id, await objects(id)]).toEqual([id, "not_found"]);
   });
 
   test("a running session: eligible between uploads, 503 during one, 503 for good after a failed one", async () => {
@@ -193,7 +203,7 @@ describe("share-check over the real function", () => {
     await pointer("secret-session");
     for (const [breakIt, restore] of [
       ["ALTER TABLE sessions.session_erasure_fences RENAME TO hidden_fences", "ALTER TABLE sessions.hidden_fences RENAME TO session_erasure_fences"],
-      ["ALTER FUNCTION sessions.session_share_check_for(text,text) RENAME TO hidden_check", "ALTER FUNCTION sessions.hidden_check(text,text) RENAME TO session_share_check_for"],
+      ["ALTER FUNCTION sessions.session_share_check_for(text,text,text) RENAME TO hidden_check", "ALTER FUNCTION sessions.hidden_check(text,text,text) RENAME TO session_share_check_for"],
     ] as const) {
       await db.exec(breakIt);
       try {
@@ -210,6 +220,20 @@ describe("share-check over the real function", () => {
 });
 
 describe("the function's own boundary", () => {
+  test("basis objects compares live pointers only, across the alias closure; an unknown basis raises", async () => {
+    await pointer("o-own");
+    // The S3 ledger leaves these rows out of SQL, so they are not asked: the route proves the lines instead.
+    await raw("INSERT INTO sessions.turn_writers(org_id,workspace_id,user_id,source,session_id) VALUES('org-a','ws-a',$1,'claude','o-own')", [OTHER]);
+    await obligation("o-own", true);
+    expect([await check("o-own"), await objects("o-own"), await objects("o-own", OTHER), await objects("o-nope")]).toEqual([503, "eligible", "not_owner", "not_found"]);
+    await pointer("o-p1", { canonical: "o-c" }); await pointer("o-p2", { canonical: "o-c", machine: "m-2", user: OTHER });
+    for (const id of ["o-p1", "o-p2", "o-c"]) expect([id, await objects(id), await objects(id, "user-fourth")]).toEqual([id, "multiple_owners", "not_owner"]);
+    await pointer("o-amb", { canonical: "o-x1" }); await pointer("o-amb", { canonical: "o-x2", machine: "m-2" });
+    await expect(objects("o-amb")).rejects.toThrow("could not be proven");
+    for (const basis of ["", "OBJECTS", "none", null])
+      await expect(sqlSessionShareCheck(run, basis as never)({ orgId: "org-a", workspaceId: "ws-a", userId: OWNER, source: "claude", sessionId: "o-own" })).rejects.toThrow(/basis must be/);
+  });
+
   test("only the read role may execute it, under a fixed search_path, and the role still verifies", async () => {
     const [f] = (await db.query<{ secdef: boolean; vol: string; cfg: string[]; acl: string }>("SELECT prosecdef secdef,provolatile vol,proconfig cfg,proacl::text acl FROM pg_proc WHERE oid=$1::regprocedure", [FN])).rows;
     expect([f!.secdef, f!.vol, f!.cfg]).toEqual([true, "s", ["search_path=pg_catalog, pg_temp"]]);
@@ -218,7 +242,7 @@ describe("the function's own boundary", () => {
       expect([role, (await db.query<{ x: boolean }>("SELECT has_function_privilege($1,$2,'EXECUTE') x", [role, FN])).rows[0]!.x]).toEqual([role, false]);
     await db.exec(sql("supabase/bootstrap/session_read_api_role_verify.sql"));
     // Even the owner is refused: the caller must be the read role itself.
-    await expect(db.query("SELECT sessions.session_share_check_for('claude','own')")).rejects.toThrow(/caller is not/);
+    await expect(db.query("SELECT sessions.session_share_check_for('claude','own','ledger')")).rejects.toThrow(/caller is not/);
   });
 
   test("a missing org, workspace or user binding raises, and no binding outlives its transaction", async () => {
@@ -228,12 +252,12 @@ describe("the function's own boundary", () => {
       for (const missing of [...Object.keys(bind), ""]) {
         await db.exec("BEGIN READ ONLY");
         for (const [k, v] of Object.entries(bind)) if (k !== missing) await db.query("SELECT set_config($1,$2,true)", [k, v]);
-        const r = db.query<{ v: string }>("SELECT sessions.session_share_check_for('claude','own') v");
+        const r = db.query<{ v: string }>("SELECT sessions.session_share_check_for('claude','own','ledger') v");
         if (missing) await expect(r).rejects.toThrow(/binding required/);
         else expect((await r).rows[0]!.v).toBe("eligible");
         await db.exec("ROLLBACK");
       }
-      await expect(db.query("SELECT sessions.session_share_check_for('claude','own')")).rejects.toThrow(/binding required/);
+      await expect(db.query("SELECT sessions.session_share_check_for('claude','own','ledger')")).rejects.toThrow(/binding required/);
     } finally { await db.exec("RESET ROLE"); }
   });
 });

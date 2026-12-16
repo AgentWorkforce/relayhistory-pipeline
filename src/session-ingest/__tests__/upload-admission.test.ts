@@ -8,7 +8,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
-import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
+import { ObjectStoreError, objectKey, readAll, type ManifestV1, type ObjectStore } from "../../shared/vendor.ts";
+import { proveUploads } from "../../session-read-api/session-share-transcript.ts";
+import { liveMachineId } from "../writer.ts";
 import { bindingIdentity, createIngestApp, encodeIdentity, IDENTITY_HEADER, SYNC_SCOPE } from "../app.ts";
 import { admitMessage } from "../admission-consumer.ts";
 import { prepareForAdmission, TenantNotASegment } from "../admission-core.ts";
@@ -564,6 +566,40 @@ describe("hand-off into the unchanged admission consumer", () => {
     const consumer = { mode: "on" as const, deliver: { ledger, target: { store, keyRoot: ROOT } }, custodySource: "relayhistory" as const, decompress: zstd, nowMs: () => T0 + 3000 };
     expect(await admitMessage(consumer, sent[0]!, 1)).toMatchObject({ action: "ack", outcome: "admitted" });
     expect(ledger.claims[0]).toMatchObject({ tenant: TENANT, originId: "origin-1", batchId: b.batch_id });
+  });
+
+  test("an inbox batch is stored by the same writer, every line keeping its origin: share-transcript's proof passes", async () => {
+    const { store } = counted();
+    // The shape a runner's bridge uploads: its own origin, several kinds of line, one session.
+    const originId = "bridge-runner-7";
+    const b = await batch([
+      record({ record_id: "e1", origin_id: originId, payload: { role: "user", text: "fix the test", ts_ms: 1_761_955_200_000 } }),
+      record({ record_id: "e2", origin_id: originId, payload: { role: "assistant", text: "done", ts_ms: 1_761_955_201_000 } }),
+      record({ record_id: "s1", origin_id: originId, kind: "session", payload: { title: "t", last_activity_ms: 1_761_955_201_000 } }),
+    ], { origin_id: originId, batch_id: "b-1" });
+    const { key } = await upload(store, { originId, body: { protocolVersion: 1, batch: b } });
+    const { d, sent } = deps(store);
+    expect(await promoteUpload(key, d)).toMatchObject({ outcome: "handed_off" });
+    const consumer = { mode: "on" as const, deliver: { ledger: new MemoryLedger(), target: { store, keyRoot: ROOT } }, custodySource: "relayhistory" as const, decompress: zstd, nowMs: () => T0 + 3000 };
+    expect(await admitMessage(consumer, sent[0]!, 1)).toMatchObject({ outcome: "admitted" });
+
+    const keys: string[] = [];
+    for (let cursor: string | undefined; ;) { const page = await store.list(objectKey(`${ROOT}/${TENANT.orgId}/v1`), cursor); keys.push(...page.items.map((i) => String(i.key))); if (!(cursor = page.nextCursor)) break; }
+    const manifests = keys.filter((k) => k.endsWith("/manifest.json"));
+    expect(manifests).toHaveLength(1);
+    const manifest = await json(store, manifests[0]!) as ManifestV1;
+    const lines: Array<{ origin_id: string }> = [];
+    const chunks = keys.filter((k) => k.endsWith(".ndjson.zst") && k.startsWith(manifests[0]!.slice(0, -"manifest.json".length)));
+    expect(chunks).toHaveLength(manifest.raw.chunk_count);
+    for (const k of chunks) {
+      const bytes = zstd(await readAll((await store.getObject(objectKey(k))).body));
+      lines.push(...new TextDecoder().decode(bytes).trimEnd().split("\n").map((l) => JSON.parse(l)));
+    }
+    expect(lines.map((l) => l.origin_id)).toEqual([originId, originId, originId]);
+    expect(manifest.session.machine_id).toBe(liveMachineId(TENANT.workspaceId, originId, TENANT.userId));
+    const parts = [{ manifest, records: lines as never[] }];
+    expect(() => proveUploads(TENANT.workspaceId, TENANT.userId).parts(parts)).not.toThrow();
+    expect(() => proveUploads(TENANT.workspaceId, "user-2").parts(parts)).toThrow();
   });
 
   test("a reset completed after the witness: the consumer refuses delivery_privacy_superseded and the status says so", async () => {

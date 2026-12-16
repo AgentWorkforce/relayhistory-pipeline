@@ -246,6 +246,76 @@ paths:
                       eligible: {type: boolean, const: false}
                       reason: {type: string, enum: [not_owner, multiple_owners, not_found]}
         default: {$ref: "#/components/responses/Error"}
+  /v1/sessions/{sessionId}/share-transcript:
+    get:
+      tags: [read]
+      operationId: sessionShareTranscript
+      summary: One page of a session's transcript for a public link, with the proof that it is the token user's.
+      description: >-
+        Self-host service with `READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED=true`
+        only (default off, 501 `share_transcript_not_configured`). Every page
+        proves every stored line again. Events are oldest first. 409
+        `share_generation_changed`: the session changed, restart without a
+        cursor. A 503 must never be treated as eligible. Title, summaries and
+        analysis are not bound to the proof and are never served. Any other
+        query parameter is a 400.
+      parameters:
+        - $ref: "#/components/parameters/sessionId"
+        - $ref: "#/components/parameters/workspace"
+        - {name: source, in: query, required: true, description: The session's exact harness., schema: {type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,63}$"}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 1000, default: 200}}
+        - {name: cursor, in: query, description: "nextCursor of the previous page. Holds session and machine ids: keep it server side.", schema: {type: string}}
+      responses:
+        "200":
+          description: One page, or the refusal.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [sessionId, source, eligible, generation, title, summary, analysis, events, nextCursor]
+                    properties:
+                      sessionId: {type: string}
+                      source: {type: string}
+                      eligible: {type: boolean, const: true}
+                      generation: {type: string, description: Changes whenever the stored session changes.}
+                      title: {type: "null"}
+                      summary:
+                        type: object
+                        additionalProperties: false
+                        required: [short, long]
+                        properties:
+                          short: {type: object, required: [status], properties: {status: {type: string, const: not_available}}}
+                          long: {type: object, required: [status], properties: {status: {type: string, const: not_available}}}
+                      analysis: {type: object, required: [status], properties: {status: {type: string, const: not_available}}}
+                      events:
+                        type: array
+                        items:
+                          type: object
+                          additionalProperties: false
+                          required: [eventId, kind, type, ts, actorName, actorRole, toolName, toolStatus, content, contentTruncated]
+                          properties:
+                            eventId: {type: string}
+                            kind: {type: string}
+                            type: {type: string}
+                            ts: {type: string}
+                            actorName: {type: [string, "null"]}
+                            actorRole: {type: [string, "null"]}
+                            toolName: {type: [string, "null"]}
+                            toolStatus: {type: [string, "null"]}
+                            content: {type: [string, "null"]}
+                            contentTruncated: {type: boolean}
+                      nextCursor: {type: [string, "null"]}
+                  - type: object
+                    additionalProperties: false
+                    required: [sessionId, source, eligible, reason]
+                    properties:
+                      sessionId: {type: string}
+                      source: {type: string}
+                      eligible: {type: boolean, const: false}
+                      reason: {type: string, enum: [not_found, not_owner, multiple_owners, unverifiable_origin, too_large, workspace_not_verified]}
+        default: {$ref: "#/components/responses/Error"}
   /v1/sessions/{sessionId}/metadata:
     get:
       tags: [read]

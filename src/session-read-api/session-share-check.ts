@@ -12,7 +12,7 @@
 import type { TenantRunner } from "./liveness.ts";
 
 export const SHARE_CHECK_USER_SQL = "SELECT set_config('bulls96_read.user_id', $1, true)";
-export const SHARE_CHECK_SQL = "SELECT sessions.session_share_check_for($1,$2) AS verdict";
+export const SHARE_CHECK_SQL = "SELECT sessions.session_share_check_for($1,$2,$3) AS verdict";
 
 export type ShareCheckVerdict = "eligible" | "not_owner" | "multiple_owners" | "not_found";
 const VERDICTS: readonly string[] = ["eligible", "not_owner", "multiple_owners", "not_found"] satisfies ShareCheckVerdict[];
@@ -27,11 +27,14 @@ export class ShareCheckUnprovable extends Error {
 
 export type SessionShareCheck = (key: { orgId: string; workspaceId: string; userId: string; source: string; sessionId: string }) => Promise<ShareCheckVerdict>;
 
-export function sqlSessionShareCheck(run: TenantRunner): SessionShareCheck {
+/** Who proves ownership: the SQL ledger (this route), or the stored lines themselves (share-transcript only). */
+export type ShareCheckBasis = "ledger" | "objects";
+
+export function sqlSessionShareCheck(run: TenantRunner, basis: ShareCheckBasis = "ledger"): SessionShareCheck {
   return async ({ orgId, workspaceId, userId, source, sessionId }) => {
     const { rows } = await run(orgId, workspaceId, async (q) => {
       await q.query(SHARE_CHECK_USER_SQL, [userId]);
-      return q.query<{ verdict: unknown }>(SHARE_CHECK_SQL, [source, sessionId]);
+      return q.query<{ verdict: unknown }>(SHARE_CHECK_SQL, [source, sessionId, basis]);
     });
     const verdict = rows.length === 1 ? rows[0]!.verdict : undefined;
     if (typeof verdict !== "string" || !VERDICTS.includes(verdict)) throw new ShareCheckUnprovable();

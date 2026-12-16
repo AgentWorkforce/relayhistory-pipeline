@@ -112,6 +112,13 @@ export const READ_API_SESSION_SOURCES_ENABLED = "READ_API_SESSION_SOURCES_ENABLE
  */
 export const READ_API_SESSION_SHARE_CHECK_ENABLED = "READ_API_SESSION_SHARE_CHECK_ENABLED";
 /**
+ * Self-host SERVICE only, exactly "true": GET /v1/sessions/:sessionId/share-transcript (session-share-transcript.ts).
+ * Default off. Also needs LOCKER_BUCKET (the canonical objects) and migration 20261216060000 applied; any ledger.
+ */
+export const READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED = "READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED";
+/** The workspaces whose past uploads an operator verified (parseVerifiedWorkspaces). Empty = none; "*" refuses startup. */
+export const READ_API_SHARE_VERIFIED_WORKSPACES = "READ_API_SHARE_VERIFIED_WORKSPACES";
+/**
  * Self-host SERVICE only, default off (ReadApiDeps.sessionPartialRetryable): the first page of a session-scoped read
  * (GET /v1/sessions/:sessionId/events, GET /v1/events?session=) of a partial session answers 503
  * `backend_unavailable`, reason `session_partial`, `Retry-After: 60`, instead of 501 `session_partial`. The hosted

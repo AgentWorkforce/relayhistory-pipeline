@@ -99,6 +99,8 @@ export interface ServiceCanonicalDeps {
   /** Native brief-only JSONL. Public record-stream routes never invoke this. */
   transcriptSource(identity: CanonicalIdentity, signal: AbortSignal): Promise<CanonicalTranscript | undefined>;
   events: import("./canonical-events.ts").CanonicalEventsDeps;
+  /** share-transcript only: the same read, with every pointer and stored record shown to the proof first. */
+  share: { source: import("./session-share-transcript.ts").ShareSource; deadlineMs?: number };
   timing: TimingDeps;
   turns: TurnsDeps;
   catalog: CatalogDeps;
@@ -240,6 +242,14 @@ export async function serviceCanonicalDeps(
   }
   return {
     transcriptSource: (identity, signal) => canonicalTranscriptSnapshot(deps(signal), identity, signal),
+    share: {
+      source: (identity, proof, signal) => {
+        const bound = deps(signal);
+        const proven = async (id: CanonicalIdentity) => { const rows = await bound.pointers(id); proof.pointers(rows); return rows; };
+        return canonicalSnapshot({ ...bound, pointers: proven, admitParts: proof.parts }, identity, scope);
+      },
+      ...deadline,
+    },
     events: { source, ...deadline },
     timing: { state: pointers.state, source, assumeNoTurns: env.READ_API_TIMING_ASSUME_NO_TURNS?.trim() === "true", ...deadline },
     turns: { harnesses: sqlSessionHarnesses(run), source, assumeNoLegacy: env.READ_API_TURNS_ASSUME_NO_LEGACY === "true", ...deadline },
