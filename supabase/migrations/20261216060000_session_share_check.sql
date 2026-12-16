@@ -15,13 +15,21 @@
 --                    owner-bound by an erase, tombstoned (pointer or directory row), or holds text known to be
 --                    unscrubbed (scrub_quarantined: a share goes to strangers); or the caller EVER deselected it
 --                    (upload_deletions, ingest_fence_versions), reset all uploads after any of it was stored (upload_resets, p_oldest), or is being
---                    erased (operator_user_erasures). One answer for all of them.
+--                    erased (operator_user_erasures); or its stored name cannot be traced to the one its deletions are kept
+--                    under (next paragraph). One answer for all of them.
 --   eligible         a live pointer, none of the above, and the owner-erase proof (20261211001000
 --                    ingest_owner_erase_proof, unchanged) says every row naming the session is the caller's
 --   multiple_owners  the proof's `mixed`
 --   not_owner        the proof's `foreign`
 --   unprovable       anything else: an open or failed write obligation, an unattributable row, an ambiguous or
 --                    oversized alias closure, or a proof verdict this function does not know. The route answers 503.
+--
+-- Names. Deletions are kept under the source and id the client sent. A pointer keeps the form that fits an object key
+-- (src/shared/layout-component.ts): any character outside A-Za-z0-9._- becomes '_', and over 128 characters the name is cut
+-- and ends in '-' and 8 hex digits. The original id is kept beside it (canonical_session_id) up to 255 characters, the
+-- original source never. So a source with '_', and a cut id with no original, are refused: a deletion could not be seen.
+-- A cut source is 128 characters, longer than the routes accept. An id with '_' and no separate original is an id that was
+-- sent that way: the original is kept whenever it differs and fits.
 --
 -- p_basis names who proves ownership. The refusals above are the same for both.
 --   'ledger'   this function, with the owner-erase proof. Right only where ingest's ledger is SQL.
@@ -51,6 +59,8 @@ BEGIN
   RAISE EXCEPTION USING ERRCODE='22023',MESSAGE='share check: basis must be ledger or objects';END IF;
  PERFORM sessions.ingest_identifier(to_jsonb(p_source),false),sessions.ingest_identifier(to_jsonb(p_session),false);
 
+ IF strpos(p_source,'_')>0 THEN RETURN 'not_found';END IF;
+
  IF NOT EXISTS(SELECT 1 FROM sessions.session_index AS s
    WHERE s.org_id=v_org AND s.workspace_id=v_ws AND s.harness=p_source AND s.deleted_at IS NULL
      AND(s.session_id=p_session OR s.canonical_session_id=p_session)) THEN RETURN 'not_found';END IF;
@@ -71,6 +81,9 @@ BEGIN
   OR EXISTS(SELECT 1 FROM sessions.session_index AS s
     WHERE s.org_id=v_org AND s.workspace_id=v_ws AND s.harness=p_source AND(s.deleted_at IS NOT NULL OR s.scrub_quarantined)
       AND(s.session_id=ANY(v_ids) OR s.canonical_session_id=ANY(v_ids)))
+  OR EXISTS(SELECT 1 FROM sessions.session_index AS s
+    WHERE s.org_id=v_org AND s.workspace_id=v_ws AND s.harness=p_source AND(s.session_id=ANY(v_ids) OR s.canonical_session_id=ANY(v_ids))
+      AND coalesce(s.canonical_session_id,s.session_id)=s.session_id AND char_length(s.session_id)=128 AND s.session_id~'-[0-9a-f]{8}$')
   OR EXISTS(SELECT 1 FROM sessions.session_directory AS d
     WHERE d.org_id=v_org AND d.workspace_id=v_ws AND d.harness=p_source AND d.deleted_at IS NOT NULL
       AND d.session_id=ANY(v_ids))

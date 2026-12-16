@@ -9,7 +9,7 @@ DO $guard$ DECLARE v_sha text;BEGIN
  LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261216060000_session_share_check.sql') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='share check: later migration applied';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261216060000_session_share_check.sql' FOR UPDATE;
- IF v_sha IS DISTINCT FROM '004951a7c5b9ca6941c8297830cccba551732e9d234beada86ddb3362a239be5' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='share check: own applied checksum required';END IF;
+ IF v_sha IS DISTINCT FROM '6b0e298cfdbf4c783b17b1e8369923e8f16695a381a9b99fff2d49d02677dbeb' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='share check: own applied checksum required';END IF;
 END $guard$;
 DROP FUNCTION sessions.session_share_check_for(text,text,text,timestamp with time zone);
 DELETE FROM sessions.__96bulls_migrations WHERE name='upstream:20261216060000_session_share_check.sql';

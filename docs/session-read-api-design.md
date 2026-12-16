@@ -565,7 +565,7 @@ token.
 | `eligible: true` | a live pointer for this id and source, nothing below, and every row naming the session under any id form is the caller's |
 | `not_owner` | recorded owners exist and the caller is none of them |
 | `multiple_owners` | the caller is one of several |
-| `not_found` | unknown, another workspace or org, another source, erased, tombstoned, fenced, holding text known to be unscrubbed (`scrub_quarantined`), ever deselected by the caller (also when uploads were turned on again), or the caller reset or is being erased. One answer for all |
+| `not_found` | unknown, another workspace or org, another source, erased, tombstoned, fenced, holding text known to be unscrubbed (`scrub_quarantined`), ever deselected by the caller (also when uploads were turned on again), or the caller reset or is being erased; or a stored name that cannot be traced to the one its deletions are kept under ("Names", below). One answer for all |
 | 503 `backend_unavailable` | not provable: an upload in progress or failed (below), a row without a user, an ambiguous or oversized alias closure, a database or fence error. Never treat as eligible |
 
 Refusals, in order: 401 (and 403 without `rth:read`); flag off 501 `share_check_not_configured`;
@@ -667,12 +667,19 @@ deletion of that session raises it: a deselection, or a reset that found the ses
 merely not selecting a session in the desktop app sends nothing. The cost, accepted: a session deselected before its first
 upload, or deleted and then uploaded whole again, cannot be shared either.
 
+**Names.** Deletions are kept under the source and id the client sent; a pointer keeps the form that fits an object key. In
+a source, every character outside `A-Za-z0-9._-` becomes `_`, and the original is not kept. An id over 128 characters is
+cut and ends in `-` and 8 hex digits, and its original is kept only up to 255 characters. So both routes answer `not_found`
+for a source that contains `_`, and for a cut id without its original: a deletion could not be seen. It is not a 503, because
+trying again never helps. No known source name contains `_`.
+
 **After "delete all my uploads".** A reset can miss a session that the ledger does not name, and that session still has its
 old lines in its objects. So one line received before the owner's last reset, or less than 5 minutes after it, in SQL or in the
 fence, makes the whole session `not_found`. The margin is for clocks: a line's time is the ingest host's, a reset's can be the
 database's. The cost, accepted: a session first uploaded within 5 minutes after a reset cannot be shared. An
 unreadable time counts as before the reset. Lines are never filtered out. share-check never reads the lines, so there the
-session's first activity stands in, which can refuse a session that was uploaded whole after the reset.
+session's first activity stands in, which can refuse a session that was uploaded whole after the reset. It compares that only
+with SQL's resets: from the fence it uses the deletions, not the reset time.
 
 **`uploadState` is always `unknown`.** A page never has a known gap: a missing or unreadable part is a 503. But this
 read cannot tell whether more of the session is still to be uploaded, so a client must present a share as what was
@@ -683,7 +690,9 @@ stored at that moment, never as a finished session.
 that ever wrote to the workspace authenticated its user. With the S3 ledger it must also record, for that
 organization: `PIPELINE_KEY_PREFIX` and `LOCKER_BUCKET` are the ones ingest writes its fence under; the fence-authority
 marker that admits its uploads is valid and its backfills were verified complete; and withdrawals made before the S3
-ledger took over are still in SQL. The route does not read that marker. If any of this is not known, do not list it. A workspace where an admin token could mint another
+ledger took over are still in SQL. With either ledger it must record that no session was deselected before migration
+20261104030000 was applied and turned on again since: `ingest_fence_versions` started empty there, so nothing marks such a
+session. The route does not read that marker, and cannot see that history. If any of this is not known, do not list it. A workspace where an admin token could mint another
 user's session is not verified.
 
 **Not served.** The search index, buffered rows, stored titles, summaries and analysis are not bound to the proven

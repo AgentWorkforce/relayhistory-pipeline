@@ -18,6 +18,7 @@ import { batch, record } from "../../session-ingest/__tests__/support.ts";
 import { s3Ledger, s3LedgerKeys } from "../../session-ingest/ledger-s3.ts";
 import { deliveryAccount, prepareDelivery } from "../../session-ingest/vendor/delivery/prepare.ts";
 import { writeBatchObjects } from "../../session-ingest/writer.ts";
+import { layoutComponent } from "../../shared/layout-component.ts";
 import { objectKey } from "../../shared/vendor.ts";
 import { buildLockerStore } from "../../shared/locker.ts";
 import { canonicalManifestIdentity } from "../../shared/manifest-identity.ts";
@@ -219,6 +220,25 @@ describe("share-check over the real function", () => {
     expect([await check("marked", who), await objects("marked", "user-m"), await check("later", who), await objects("later", "user-m")]).toEqual(["not_found", "not_found", "eligible", "eligible"]);
   });
 
+  test("a source with '_' and a cut id without its original are not_found on both bases; what only looks alike is not", async () => {
+    const cut = `${"z".repeat(119)}-0a1b2c3d`;
+    await pointer("n-src", { source: "my_tool" });
+    await pointer(cut); await pointer(`${"w".repeat(119)}-0a1b2c3d`, { canonical: "w".repeat(200) });
+    expect([await check("n-src", { source: "my_tool" }), await check(cut), await objects(cut)]).toEqual(["not_found", "not_found", "not_found"]);
+    const share = sqlSessionShareCheck(run, "objects");
+    expect(await share({ orgId: "org-a", workspaceId: "ws-a", userId: OWNER, source: "my_tool", sessionId: "n-src" })).toBe("not_found");
+    for (const id of ["w".repeat(200), `${"w".repeat(119)}-0a1b2c3d`]) expect([await check(id), await objects(id)]).toEqual(["eligible", "eligible"]);
+    // One character short, not hex, a short id with the same ending, and an ordinary id with '_'.
+    for (const id of [`${"v".repeat(118)}-0a1b2c3d`, `${"v".repeat(119)}-0a1b2c3g`, "v-0a1b2c3d", "ses_v1"]) {
+      await pointer(id);
+      expect([id, await check(id), await objects(id)]).toEqual([id, "eligible", "eligible"]);
+    }
+    for (const source of ["claude-web", "claude-ai", "claude-history", "grok-bot", "muse-assistant", "company-brain", "antigravity", "chatgpt"]) {
+      await pointer("n-plain", { source });
+      expect([source, await check("n-plain", { source })]).toEqual([source, "eligible"]);
+    }
+  });
+
   test("share-check also refuses what only the fence knows, and an unreadable fence is an outage", async () => {
     await pointer("fence-only");
     const key = { orgId: "org-a", workspaceId: "ws-a", userId: OWNER, source: "claude", sessionId: "fence-only" };
@@ -323,25 +343,25 @@ describe("share-transcript end to end: the real writer, S3 ledger, pointer SQL a
   afterAll(() => cleanups.forEach((f) => f()));
 
   /** One uploaded and indexed session. `during` runs inside the read, after its first pointer lookup: between the two checks. */
-  async function shared(sessionId: string, settings: Record<string, string> = {}) {
+  async function shared(sessionId: string, settings: Record<string, string> = {}, source = "claude") {
     const root = mkdtempSync(join(tmpdir(), "share-e2e-"));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
     const env = { RELAYHISTORY_SELFHOST_READ_API: "true", LOCKER_PROVIDER: "fs", LOCKER_BUCKET: "bucket", LOCKER_FS_ROOT: root, PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls", ...settings };
     const { store, provider, bucket } = buildLockerStore(env);
     const ledger = s3Ledger(store, "96bulls");
     const upload = async (n: number) => {
-      const p = await prepareDelivery(T, await batch([record({ record_id: `r${n}`, session_id: sessionId, payload: { text: `line ${n}`, role: "user", ts_ms: 1_761_955_200_000 + n } })], { batch_id: `b${n}`, account_id: await deliveryAccount(T) }));
+      const p = await prepareDelivery(T, await batch([record({ record_id: `r${n}`, session_id: sessionId, source, payload: { text: `line ${n}`, role: "user", ts_ms: 1_761_955_200_000 + n } })], { batch_id: `b${n}`, account_id: await deliveryAccount(T) }));
       // The claim registers the session with the ledger, which is how a later reset finds it.
-      const claim = await ledger.claim({ tenant: T, originId: "origin-1", batchId: `b${n}`, batchDigest: p.batchDigest, receiptId: `rhr_${String(n).repeat(64)}`, sessions: [["claude", sessionId]],
-        records: p.records.map((r) => ({ recordId: r.record_id, revision: Number(r.revision), revisionId: r.revision_id, digest: "d".repeat(64), source: "claude", sessionId })) as never });
+      const claim = await ledger.claim({ tenant: T, originId: "origin-1", batchId: `b${n}`, batchDigest: p.batchDigest, receiptId: `rhr_${String(n).repeat(64)}`, sessions: [[source, sessionId]],
+        records: p.records.map((r) => ({ recordId: r.record_id, revision: Number(r.revision), revisionId: r.revision_id, digest: "d".repeat(64), source, sessionId })) as never });
       expect(claim.kind).toBe("claimed");
       const { manifests: [m] } = await writeBatchObjects({ store, keyRoot: "96bulls", sleep: async () => {} }, { ...T, originId: "origin-1", batchDigest: p.batchDigest, records: p.records });
       const { session, raw: body } = m!.manifest, id = canonicalManifestIdentity(m!.manifest);
       await db.query("DELETE FROM sessions.session_index WHERE manifest_key=$1", [m!.key]);
       await db.query(`INSERT INTO sessions.session_index(org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,storage_provider,bucket,manifest_key,content_sha256,
           raw_format,trace_id,canonical_session_id,canonical_machine_id,revision,scrubbed,chunk_count)
-        VALUES('org-a','ws-a','claude',$1,$2,$3,now(),now(),$4,$5,$6,decode($7,'hex'),'ndjson','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',$8,$9,$10,true,$11)`,
-        [session.session_id, session.machine_id, OWNER, provider, bucket, m!.key, body.content_sha256, id.sessionId, id.machineId, m!.manifest.revision, body.chunk_count]);
+        VALUES('org-a','ws-a',$12,$1,$2,$3,now(),now(),$4,$5,$6,decode($7,'hex'),'ndjson','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',$8,$9,$10,true,$11)`,
+        [session.session_id, session.machine_id, OWNER, provider, bucket, m!.key, body.content_sha256, id.sessionId, id.machineId, m!.manifest.revision, body.chunk_count, session.harness]);
       return session.session_id;
     };
     const physical = await upload(1);
@@ -349,8 +369,8 @@ describe("share-transcript end to end: the real writer, S3 ledger, pointer SQL a
     const hooked: TenantRunner = async (o, w, work) => { const r = await run(o, w, work); const f = during; during = undefined; await f?.(); return r; };
     const canonical = (await serviceCanonicalDeps(env, hooked))!;
     const transcript = sessionShareTranscript({ check: sqlSessionShareCheck(run, settings.INGEST_LEDGER === "sql" ? "ledger" : "objects"), fenced: canonical.shareFenced!, verifiedWorkspaces: parseVerifiedWorkspaces("org-a/ws-a"), ...canonical.share });
-    const ask = (id = sessionId, userId = OWNER) => transcript({ ...T, userId, source: "claude", sessionId: id, limit: 10 });
-    const forget = () => store.delete(objectKey(s3LedgerKeys("96bulls", T).owner("origin-1", "claude", sessionId)));
+    const ask = (id = sessionId, userId = OWNER) => transcript({ ...T, userId, source: layoutComponent(source), sessionId: id, limit: 10 });
+    const forget = () => store.delete(objectKey(s3LedgerKeys("96bulls", T).owner("origin-1", source, sessionId)));
     return { ask, physical, ledger, upload, forget, during: (f: () => Promise<unknown>) => { during = f; } };
   }
   const gone = { eligible: false, reason: "not_found" };
@@ -433,6 +453,28 @@ describe("share-transcript end to end: the real writer, S3 ledger, pointer SQL a
     await never.upload(2);
     const r = await never.ask();
     expect(r.eligible && r.events.map((e) => e.content)).toEqual(["line 1", "line 2"]);
+  });
+
+  test("a stored name that hides the one its deletions are kept under is never shared; plain names and long ids still are", async () => {
+    for (const ledger of ["s3", "sql"]) for (const knows of ["fence", "sql"]) {
+      const cases: Array<[source: string, id: string, shareable: boolean]> = [
+        ["my tool", "e2e-name-1", false], ["acme:bot", "e2e-name-2", false], ["claude", "x".repeat(273), false],
+        ["claude-web", "e2e-name-3", true], ["grok-bot", "ses_name:4", true], ["claude", "y".repeat(200), true],
+      ];
+      for (const [source, base, shareable] of cases) {
+        const id = `${base}-${ledger}-${knows}`, s = await shared(id, { INGEST_LEDGER: ledger }, source);
+        const name = [source, id.length, ledger, knows], asked = shareable ? id : s.physical;
+        const select = (enabled: boolean) => knows === "fence"
+          ? s.ledger.setSessionUploads({ tenant: T, originId: "origin-1", sessions: [[source, id]], enabled })
+          : db.query("SELECT sessions.ingest_apply_selection('org-a','ws-a',$1,'origin-1',jsonb_build_array(jsonb_build_array($4::text,$2::text)),$3)", [OWNER, id, enabled, source]);
+        const r = await s.ask(asked);
+        expect([name, r.eligible ? r.events.map((e) => e.content) : r]).toEqual([name, shareable ? ["line 1"] : gone]);
+        await select(false);
+        expect([name, await s.ask(asked)]).toEqual([name, gone]);
+        await select(true);
+        expect([name, await s.ask(asked)]).toEqual([name, gone]);
+      }
+    }
   });
 
   test("a re-upload that lands between the two checks is read again, whole", async () => {
