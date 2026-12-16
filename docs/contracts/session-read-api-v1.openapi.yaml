@@ -274,12 +274,13 @@ paths:
                 oneOf:
                   - type: object
                     additionalProperties: false
-                    required: [sessionId, source, eligible, generation, title, summary, analysis, events, nextCursor]
+                    required: [sessionId, source, eligible, generation, uploadState, title, summary, analysis, events, nextCursor]
                     properties:
                       sessionId: {type: string}
                       source: {type: string}
                       eligible: {type: boolean, const: true}
                       generation: {type: string, description: Changes whenever the stored session changes.}
+                      uploadState: {type: string, const: unknown, description: "Whether more of the session is still to be uploaded is not known. Present the page as what is stored now, not as a finished session."}
                       title: {type: "null"}
                       summary:
                         type: object

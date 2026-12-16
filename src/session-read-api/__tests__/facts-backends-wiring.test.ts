@@ -89,14 +89,15 @@ describe("self-host service facts backends", () => {
     }
   });
 
-  test("share-transcript is wired by its flag and canonical objects, whatever the ledger; nobody is verified by default", async () => {
+  test("share-transcript is wired by its flag, canonical objects and an explicit ledger; nobody is verified by default", async () => {
     const ON = { READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED: "true" };
     const root = mkdtempSync(join(tmpdir(), "share-transcript-"));
     const OBJECTS = { LOCKER_PROVIDER: "fs", LOCKER_BUCKET: "history", LOCKER_FS_ROOT: root, PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" };
     try {
       for (const [env, wired] of [
         [OBJECTS, false], [ON, false], [{ ...OBJECTS, READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED: "1" }, false],
-        [{ ...OBJECTS, ...ON }, true], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "s3" }, true],
+        [{ ...OBJECTS, ...ON }, false], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "S3" }, false], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "s3", PIPELINE_KEY_PREFIX: "" }, false],
+        [{ ...OBJECTS, ...ON, INGEST_LEDGER: "s3" }, true], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "sql" }, true],
       ] as Array<[Record<string, string>, boolean]>) {
         const built = await build({ ...ENV, ...env });
         try {
@@ -107,15 +108,18 @@ describe("self-host service facts backends", () => {
           expect(sql).toEqual([]);
         } finally { await built.close(); }
       }
-      // A verified workspace reaches the SQL check, with the basis that makes the route the prover.
-      const built = await build({ ...ENV, ...OBJECTS, ...ON, READ_API_SHARE_VERIFIED_WORKSPACES: "ws-a" });
+      // A verified workspace reaches the SQL check: with the SQL ledger its ownership proof must hold too.
+      for (const [ledger, basis] of [["s3", "objects"], ["sql", "ledger"]]) {
+      const built = await build({ ...ENV, ...OBJECTS, ...ON, INGEST_LEDGER: ledger, READ_API_SHARE_VERIFIED_WORKSPACES: "org-a/ws-a" });
+      sql = [];
       try {
         await expect(built.deps.sessionShareTranscript!({ orgId: "org-a", workspaceId: "ws-a", userId: "u", source: "claude", sessionId: "s", limit: 1 })).rejects.toThrow();
-        expect(sql.find((s) => s.text.includes("session_share_check_for"))?.params).toEqual(["claude", "s", "objects"]);
+        expect(sql.find((s) => s.text.includes("session_share_check_for"))?.params).toEqual(["claude", "s", basis]);
       } finally { await built.close(); }
-      await expect(build({ ...ENV, ...OBJECTS, ...ON, READ_API_SHARE_VERIFIED_WORKSPACES: "*" })).rejects.toThrow("wildcard");
+      }
+      await expect(build({ ...ENV, ...OBJECTS, ...ON, INGEST_LEDGER: "s3", READ_API_SHARE_VERIFIED_WORKSPACES: "*" })).rejects.toThrow("wildcard");
       // The hosted Lambda never serves it.
-      const hosted = await readApiDepsFromSecret(JSON.stringify({ supabase_url: PG_URL, clickhouse: { url: "https://ch.invalid", user: "u", password: "p", database: "d" } }), { ...OBJECTS, ...ON, READ_API_COMPLETE_SINCE: "epoch" });
+      const hosted = await readApiDepsFromSecret(JSON.stringify({ supabase_url: PG_URL, clickhouse: { url: "https://ch.invalid", user: "u", password: "p", database: "d" } }), { ...OBJECTS, ...ON, INGEST_LEDGER: "s3", READ_API_COMPLETE_SINCE: "epoch" });
       try { expect(hosted.deps.sessionShareTranscript).toBeUndefined(); } finally { await hosted.close(); }
     } finally { rmSync(root, { recursive: true, force: true }); }
   });

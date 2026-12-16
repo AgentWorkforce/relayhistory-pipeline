@@ -3,14 +3,23 @@
  * migration applied in PGlite, executed AS the read role. Synthetic ids only.
  */
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { createReadApi, type VerifiedIdentity } from "../app.ts";
 import { poolTenantRunner, sqlLiveness, sqlOperatorErased, type TenantRunner } from "../liveness.ts";
+import { serviceCanonicalDeps } from "../service-canonical.ts";
 import { sqlSessionShareCheck } from "../session-share-check.ts";
+import { parseVerifiedWorkspaces, sessionShareTranscript } from "../session-share-transcript.ts";
+import { batch, record } from "../../session-ingest/__tests__/support.ts";
+import { s3Ledger } from "../../session-ingest/ledger-s3.ts";
+import { deliveryAccount, prepareDelivery } from "../../session-ingest/vendor/delivery/prepare.ts";
+import { writeBatchObjects } from "../../session-ingest/writer.ts";
+import { buildLockerStore } from "../../shared/locker.ts";
+import { canonicalManifestIdentity } from "../../shared/manifest-identity.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
 
 setDefaultTimeout(120_000);
@@ -259,5 +268,85 @@ describe("the function's own boundary", () => {
       }
       await expect(db.query("SELECT sessions.session_share_check_for('claude','own','ledger')")).rejects.toThrow(/binding required/);
     } finally { await db.exec("RESET ROLE"); }
+  });
+});
+
+describe("share-transcript end to end: the real writer, S3 ledger, pointer SQL and share function", () => {
+  const T = { orgId: "org-a", workspaceId: "ws-a", userId: OWNER };
+  const cleanups: Array<() => void> = [];
+  afterAll(() => cleanups.forEach((f) => f()));
+
+  /** One uploaded and indexed session. `during` runs inside the read, after its first pointer lookup: between the two checks. */
+  async function shared(sessionId: string, settings: Record<string, string> = {}) {
+    const root = mkdtempSync(join(tmpdir(), "share-e2e-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const env = { RELAYHISTORY_SELFHOST_READ_API: "true", LOCKER_PROVIDER: "fs", LOCKER_BUCKET: "bucket", LOCKER_FS_ROOT: root, PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls", ...settings };
+    const { store, provider, bucket } = buildLockerStore(env);
+    const ledger = s3Ledger(store, "96bulls");
+    const upload = async (n: number) => {
+      const p = await prepareDelivery(T, await batch([record({ record_id: `r${n}`, session_id: sessionId, payload: { text: `line ${n}`, role: "user", ts_ms: 1_761_955_200_000 + n } })], { batch_id: `b${n}`, account_id: await deliveryAccount(T) }));
+      // The claim registers the session with the ledger, which is how a later reset finds it.
+      const claim = await ledger.claim({ tenant: T, originId: "origin-1", batchId: `b${n}`, batchDigest: p.batchDigest, receiptId: `rhr_${String(n).repeat(64)}`, sessions: [["claude", sessionId]],
+        records: p.records.map((r) => ({ recordId: r.record_id, revision: Number(r.revision), revisionId: r.revision_id, digest: "d".repeat(64), source: "claude", sessionId })) as never });
+      expect(claim.kind).toBe("claimed");
+      const { manifests: [m] } = await writeBatchObjects({ store, keyRoot: "96bulls", sleep: async () => {} }, { ...T, originId: "origin-1", batchDigest: p.batchDigest, records: p.records });
+      const { session, raw: body } = m!.manifest, id = canonicalManifestIdentity(m!.manifest);
+      await db.query("DELETE FROM sessions.session_index WHERE manifest_key=$1", [m!.key]);
+      await db.query(`INSERT INTO sessions.session_index(org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,storage_provider,bucket,manifest_key,content_sha256,
+          raw_format,trace_id,canonical_session_id,canonical_machine_id,revision,scrubbed,chunk_count)
+        VALUES('org-a','ws-a','claude',$1,$2,$3,now(),now(),$4,$5,$6,decode($7,'hex'),'ndjson','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',$8,$9,$10,true,$11)`,
+        [session.session_id, session.machine_id, OWNER, provider, bucket, m!.key, body.content_sha256, id.sessionId, id.machineId, m!.manifest.revision, body.chunk_count]);
+      return session.session_id;
+    };
+    const physical = await upload(1);
+    let during: (() => Promise<unknown>) | undefined;
+    const hooked: TenantRunner = async (o, w, work) => { const r = await run(o, w, work); const f = during; during = undefined; await f?.(); return r; };
+    const canonical = (await serviceCanonicalDeps(env, hooked))!;
+    const transcript = sessionShareTranscript({ check: sqlSessionShareCheck(run, "objects"), fenced: canonical.shareFenced!, verifiedWorkspaces: parseVerifiedWorkspaces("org-a/ws-a"), ...canonical.share });
+    const ask = (id = sessionId, userId = OWNER) => transcript({ ...T, userId, source: "claude", sessionId: id, limit: 10 });
+    return { ask, physical, ledger, upload, during: (f: () => Promise<unknown>) => { during = f; } };
+  }
+  const gone = { eligible: false, reason: "not_found" };
+
+  test("the owner reads it; a stranger does not; the physical id is not_found, not an outage", async () => {
+    const s = await shared("run:e2e/one");
+    expect(s.physical).not.toBe("run:e2e/one");
+    const r = await s.ask();
+    expect(r.eligible && r.events.map((e) => e.content)).toEqual(["line 1"]);
+    expect(await s.ask("run:e2e/one", OTHER)).toEqual({ eligible: false, reason: "not_owner" });
+    expect(await s.ask(s.physical)).toEqual(gone);
+  });
+
+  test("an erase, a deselection and a reset that land between the two checks each stop the page", async () => {
+    const erase = await shared("e2e-erase");
+    expect((await erase.ask()).eligible).toBe(true);
+    erase.during(() => raw("INSERT INTO sessions.session_erasure_fences(org_id,workspace_id,source,session_id) VALUES('org-a','ws-a','claude','e2e-erase')"));
+    expect(await erase.ask()).toEqual(gone);
+
+    // Only the ledger's fence hears of these two: SQL has not been told yet.
+    const deselect = await shared("e2e-deselect");
+    expect((await deselect.ask()).eligible).toBe(true);
+    deselect.during(() => deselect.ledger.setSessionUploads({ tenant: T, originId: "origin-1", sessions: [["claude", "e2e-deselect"]], enabled: false }));
+    expect(await deselect.ask()).toEqual(gone);
+    expect(await objects("e2e-deselect")).toBe("eligible");
+
+    const reset = await shared("e2e-reset");
+    expect((await reset.ask()).eligible).toBe(true);
+    reset.during(() => reset.ledger.resetUploadedSessions(T, "request-1"));
+    expect(await reset.ask()).toEqual(gone);
+    expect(await objects("e2e-reset")).toBe("eligible");
+  });
+
+  test("a re-upload that lands between the two checks is read again, whole", async () => {
+    const s = await shared("e2e-again", { READ_API_CANONICAL_PIN_LAGGING_POINTER: "true" });
+    s.during(() => s.upload(2));
+    const r = await s.ask();
+    expect(r.eligible && r.events.map((e) => e.content)).toEqual(["line 1", "line 2"]);
+    // Without pinning the object is already newer than the pointer that was read: no page this time, and the next read is whole.
+    const unpinned = await shared("e2e-unpinned");
+    unpinned.during(() => unpinned.upload(2));
+    await expect(unpinned.ask()).rejects.toThrow("Canonical session read refused");
+    const next = await unpinned.ask();
+    expect(next.eligible && next.events.map((e) => e.content)).toEqual(["line 1", "line 2"]);
   });
 });

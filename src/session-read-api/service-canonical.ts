@@ -85,7 +85,7 @@
 import { readerMaxRuleset } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
 import { zstdDecompressSync } from "node:zlib";
 import { cachedProvider } from "../../packages/object-store/src/core.ts";
-import { CANONICAL_SCOPE_BYTES, CANONICAL_SCOPE_EVENTS, canonicalSnapshot, type CanonicalIdentity, type CanonicalDeps } from "./canonical.ts";
+import { CANONICAL_SCOPE_BYTES, CANONICAL_SCOPE_EVENTS, canonicalSnapshot, canonicalSourceGeneration, type CanonicalIdentity, type CanonicalDeps } from "./canonical.ts";
 import { canonicalTranscriptSnapshot, type CanonicalTranscript } from "./canonical-transcript.ts";
 import type { TenantRunner } from "./liveness.ts";
 import { sqlCanonicalPointers, type CanonicalRows } from "./session-timing-source.ts";
@@ -100,7 +100,9 @@ export interface ServiceCanonicalDeps {
   transcriptSource(identity: CanonicalIdentity, signal: AbortSignal): Promise<CanonicalTranscript | undefined>;
   events: import("./canonical-events.ts").CanonicalEventsDeps;
   /** share-transcript only: the same read, with every pointer and stored record shown to the proof first. */
-  share: { source: import("./session-share-transcript.ts").ShareSource; deadlineMs?: number };
+  share: Pick<import("./session-share-transcript.ts").ShareTranscriptDeps, "source" | "generation" | "deadlineMs">;
+  /** share-transcript with INGEST_LEDGER=s3 only (session-share-fence.ts). Absent without PIPELINE_KEY_PREFIX, the ledger's key root. */
+  shareFenced?: NonNullable<import("./session-share-transcript.ts").ShareTranscriptDeps["fenced"]>;
   timing: TimingDeps;
   turns: TurnsDeps;
   catalog: CatalogDeps;
@@ -248,8 +250,13 @@ export async function serviceCanonicalDeps(
         const proven = async (id: CanonicalIdentity) => { const rows = await bound.pointers(id); proof.pointers(rows); return rows; };
         return canonicalSnapshot({ ...bound, pointers: proven, admitParts: proof.parts }, identity, scope);
       },
+      generation: async (identity) => canonicalSourceGeneration(await checkedPointers(identity), identity),
       ...deadline,
     },
+    ...(prefix.PIPELINE_KEY_PREFIX ? { shareFenced: async (key) => {
+      const { shareFenced } = await import("./session-share-fence.ts");
+      return shareFenced(deps(AbortSignal.timeout(deadlineMs ?? CANONICAL_DEADLINE_MS_MIN)).store, prefix.PIPELINE_KEY_PREFIX!, key);
+    } } : {}),
     events: { source, ...deadline },
     timing: { state: pointers.state, source, assumeNoTurns: env.READ_API_TIMING_ASSUME_NO_TURNS?.trim() === "true", ...deadline },
     turns: { harnesses: sqlSessionHarnesses(run), source, assumeNoLegacy: env.READ_API_TURNS_ASSUME_NO_LEGACY === "true", ...deadline },

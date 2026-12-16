@@ -2139,7 +2139,7 @@ export function createReadApi(deps: ReadApiDeps) {
       const { sessionId, source } = key;
       const cursor = single(c, "cursor");
       if (cursor === "") throw bad("cursor is not valid");
-      const result = await read({ ...key, limit: clampLimit(single(c, "limit"), EVENTS_DEFAULT_LIMIT, EVENTS_MAX_LIMIT), ...(cursor !== undefined ? { cursor } : {}) }).catch((error: unknown) => {
+      const result = await read({ ...key, limit: clampLimit(single(c, "limit"), EVENTS_DEFAULT_LIMIT, EVENTS_MAX_LIMIT), ...(cursor !== undefined ? { cursor } : {}), signal: c.req.raw.signal }).catch((error: unknown) => {
         const name = (error as Error | undefined)?.name;
         if (name === "share_cursor_invalid") throw bad("cursor is not valid");
         if (name === "share_generation_changed") throw new HttpError(409, "share_generation_changed", "the session changed; restart without a cursor", "share_generation_changed");
@@ -2149,7 +2149,9 @@ export function createReadApi(deps: ReadApiDeps) {
       if (!result.eligible) return c.json({ sessionId, source, eligible: false, reason: result.reason });
       const none = { status: "not_available" as const };
       return c.json({
-        sessionId, source, eligible: true, generation: result.generation, title: null,
+        sessionId, source, eligible: true, generation: result.generation,
+        // What is stored now. Whether the session is still being uploaded is not known to this read.
+        uploadState: "unknown", title: null,
         summary: { short: none, long: none }, analysis: none, events: result.events, nextCursor: result.nextCursor,
       });
     } catch (error) {

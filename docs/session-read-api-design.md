@@ -612,12 +612,14 @@ read API. Enabled before the migration, every check is a 503.
 
 One page of a session's transcript for a public link, with the proof that it may be shown, in one read
 (`src/session-read-api/session-share-transcript.ts`). Self-host service only, with canonical objects
-(`LOCKER_BUCKET`). It works with either ingest ledger: ownership is proven from the stored lines, not from SQL.
+(`LOCKER_BUCKET`) and `INGEST_LEDGER` set here to exactly what ingest uses (unset or anything else logs
+`ledger_unproven` once and stays 501). Ownership is proven from the stored lines. With `sql` the share-check's own
+SQL proof must hold as well; with `s3`, where SQL has no owners, the ledger's fence is read too (below).
 Query: `workspace` and `source` exactly once, optional `limit` (1 to 1000, default 200) and `cursor`. Org,
 workspace and user come only from the token.
 
 ```json
-{"sessionId":"<id>","source":"claude","eligible":true,"generation":"<sha256>","title":null,
+{"sessionId":"<id>","source":"claude","eligible":true,"generation":"<sha256>","uploadState":"unknown","title":null,
  "summary":{"short":{"status":"not_available"},"long":{"status":"not_available"}},"analysis":{"status":"not_available"},
  "events":[{"eventId":"","kind":"","type":"","ts":"","actorName":"","actorRole":"","toolName":"","toolStatus":"","content":"","contentTruncated":false}],
  "nextCursor":null}
@@ -629,39 +631,56 @@ stored it, after the ingest scrub, and can name any of them.
 
 | Answer | When |
 | --- | --- |
-| `not_found`, `not_owner`, `multiple_owners` | as share-check, from the same function with basis `objects`: every refusal above, and the live pointers' users |
+| `not_found`, `not_owner`, `multiple_owners` | as share-check, from the same function (basis `objects` with the S3 ledger: every refusal above, and the live pointers' users). Also `not_found`: the caller withdrew the session in the S3 ledger's fence, or the id is only an alias of the one the pointer carries |
 | `unverifiable_origin` | a stored line does not prove that the caller uploaded it: a courier or backfill object, a relay turn, the legacy export, a line from another origin |
 | `too_large` | over `READ_API_CANONICAL_SCOPE_BYTES` or another read bound |
 | `workspace_not_verified` | the workspace is not in `READ_API_SHARE_VERIFIED_WORKSPACES` |
 | 400 | a malformed cursor, or one from another session or route |
-| 409 `share_generation_changed` | the session changed since the cursor was issued: start again without one |
-| 503 | not decided: a database, fence or object error, a read past its deadline, too many reads at once. Never treat as eligible |
+| 409 `share_generation_changed` | the session changed since the cursor was issued, or twice while its first page was read: start again without a cursor |
+| 503 | not decided: a database, fence or object error, a running reset of the caller's uploads, a read past its deadline, too many reads at once. Never treat as eligible |
 
 **The proof.** Ingest stores each upload under a machine id that is a hash of workspace, upload origin and
 signed-in user. Every page reads all objects the live pointers name (each checked against its pointer and
 digests), recomputes that hash for every stored line from the line's own origin and the caller, and refuses the
-session if one differs. It runs before lines are folded, so a superseded line counts too. The SQL refusals run
-before the read and again after it, so an erase that commits during the read wins.
+session if one differs. It runs before lines are folded, so a superseded line counts too.
+
+**The decision point.** The refusals run before the read and again after it. Then the live pointers are read once
+more and must still name the proven generation, so that last check judged exactly the lines on the page. An erase or
+withdrawal that commits during the read wins; a change is a 409. With the S3 ledger a deselection or reset reaches
+`upload-fences.json` before SQL, or only there if the SQL step fails, so each round of refusals also reads that object
+for the caller, under `PIPELINE_KEY_PREFIX` (ingest's `INGEST_KEY_ROOT`). The read API's credentials must be able to
+read it, and to learn that it is missing: a store that answers 403 for a missing key makes every share read a 503.
+
+**`uploadState` is always `unknown`.** A page never has a known gap: a missing or unreadable part is a 503. But this
+read cannot tell whether more of the session is still to be uploaded, so a client must present a share as what was
+stored at that moment, never as a finished session.
 
 **What it cannot prove** is how a user had signed in when a line was uploaded. `READ_API_SHARE_VERIFIED_WORKSPACES`
-(comma-separated ids, empty by default, wildcards refused at startup) is the operator's finding that every uploader
+(comma-separated `<org id>/<workspace id>` pairs, empty by default, wildcards refused at startup) is the operator's finding that every uploader
 that ever wrote to the workspace authenticated its user. A workspace where an admin token could mint another
 user's session is not verified.
 
 **Not served.** The search index, buffered rows, stored titles, summaries and analysis are not bound to the proven
 bytes, so they are never read and are stated as `not_available`.
 
-**Cost.** Each page rereads the whole session. Measured on one laptop with a local file store, one read: 9 MiB of raw
-lines about 0.15 s and 95 MiB of memory above idle; 33 MiB 0.6 to 0.7 s and 380 MiB; 65 MiB 1.2 to 1.6 s and 660 MiB.
-Four at once at 33 MiB: 870 MiB, up to 2.4 s. So one process runs two share reads at a time with eight waiting, and
-fails the rest (503). Keep the 32 MiB default unless the pod memory allows about 13 times the bound per read, twice,
-on top of everything else it serves. A remote object store adds its own latency to the 3 s default deadline.
+**Cost and pod memory.** Each page rereads the whole session. Measured on one laptop with a local file store, not in
+a pod: one read of 9 MiB of raw lines about 0.15 s and 95 MiB of memory above idle; 33 MiB 0.6 to 0.7 s and 350 to
+380 MiB. Two different 33 MiB sessions at once: up to 1.6 s and 600 to 700 MiB, so about 880 MiB for the process; two of
+17 MiB: 370 MiB, about 540 MiB for the process. So each service instance runs two share reads at a time, at most one per
+session, with eight waiting (three per session), and fails the rest (503). Waiting counts against the read deadline
+and ends when the reader disconnects; a read past its deadline keeps its slot until its work has ended. The limit is
+per pod, not shared between pods, and the small SQL and fence checks around the read are outside it.
 
-**The session id** must be the one the pointer carries; another alias of it can answer 503. The cursor is encoded,
+Give the pod a memory limit of at least 1.5 GiB with the default `READ_API_CANONICAL_SCOPE_BYTES` (32 MiB), or at least
+1 GiB with 16 MiB. A 512 MiB pod must not serve this route. `/events`, timing and turns use the same bound and have no
+such limit, so a busy service needs more. A remote object store adds its own latency to the 3 s default deadline.
+Set `READ_API_CANONICAL_PIN_LAGGING_POINTER=true`: without it, reads of a session that is still uploading are often a 503.
+
+The cursor is encoded,
 not encrypted: it holds the session and machine ids, so a public page must not hand it to strangers.
 
-**Enabling.** Migration 20261216060000 applied, an image with this route, `LOCKER_BUCKET`, the flag, and at least one
-verified workspace.
+**Enabling.** Migration 20261216060000 applied, an image with this route, `LOCKER_BUCKET`, `INGEST_LEDGER`, with
+`s3` the fence read permission above, the flag, and at least one verified workspace.
 
 ### `GET /v1/sessions` list readiness (`READ_API_LIST_READINESS_ENABLED`, default off)
 

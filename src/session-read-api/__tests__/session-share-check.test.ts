@@ -90,13 +90,13 @@ describe("GET /v1/sessions/:sessionId/share-transcript", () => {
   const PAGE: ShareTranscriptResult = { eligible: true, generation: "a".repeat(64), events: [EVENT], nextCursor: "b96s1:x" };
   function share(result: ShareTranscriptResult | Error, over: Partial<ReadApiDeps> & { identity?: VerifiedIdentity } = {}) {
     const keys: unknown[] = [];
-    return { keys, ...api(null, { sessionShareTranscript: async (key) => { keys.push(key); if (result instanceof Error) throw result; return result; }, ...over }) };
+    return { keys, ...api(null, { sessionShareTranscript: async (key) => { const { signal, ...rest } = key; expect(signal).toBeInstanceOf(AbortSignal); keys.push(rest); if (result instanceof Error) throw result; return result; }, ...over }) };
   }
 
   test("the exact bodies; derived text is stated as not available; no id or text in the log", async () => {
     const a = share(PAGE), none = { status: "not_available" };
     expect(await a.get(`${T_OK}&limit=5&cursor=b96s1:y`)).toEqual({ status: 200, cache: "private, no-store", body: {
-      sessionId: "s-1", source: "claude", eligible: true, generation: "a".repeat(64), title: null, summary: { short: none, long: none }, analysis: none, events: [EVENT], nextCursor: "b96s1:x" } });
+      sessionId: "s-1", source: "claude", eligible: true, generation: "a".repeat(64), uploadState: "unknown", title: null, summary: { short: none, long: none }, analysis: none, events: [EVENT], nextCursor: "b96s1:x" } });
     expect(a.keys).toEqual([{ orgId: "org-a", workspaceId: "ws-a", userId: "user-1", source: "claude", sessionId: "s-1", limit: 5, cursor: "b96s1:y" }]);
     expect(a.logs[0]).toMatchObject({ reason: "share_transcript_served", verdict: "eligible", events: 1 });
     expect(JSON.stringify(a.logs)).not.toMatch(/s-1\b|claude|user-1|private words/u);

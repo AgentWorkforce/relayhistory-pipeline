@@ -3,17 +3,24 @@
  * reader: what proves an upload, what refuses it, and what a page may say. Synthetic ids only, no database.
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { TURN_ORIGIN_ID } from "../../session-ingest/turns.ts";
+import { newFence, s3Ledger, s3LedgerKeys } from "../../session-ingest/ledger-s3.ts";
 import { deliveryAccount, prepareDelivery } from "../../session-ingest/vendor/delivery/prepare.ts";
 import { liveMachineId, writeBatchObjects } from "../../session-ingest/writer.ts";
 import { batch, record, scratchStore, TENANT } from "../../session-ingest/__tests__/support.ts";
 import { LEGACY_EXPORT_ORIGIN_ID } from "../../shared/legacy-export-machine.ts";
+import { buildLockerStore } from "../../shared/locker.ts";
 import { canonicalManifestIdentity } from "../../shared/manifest-identity.ts";
 import { objectKey, type ManifestV1, type ObjectStore } from "../../shared/vendor.ts";
-import { canonicalSnapshot, type CanonicalPointer } from "../canonical.ts";
+import { canonicalSnapshot, canonicalSourceGeneration, type CanonicalPointer } from "../canonical.ts";
+import { serviceCanonicalDeps } from "../service-canonical.ts";
 import type { ShareCheckVerdict } from "../session-share-check.ts";
-import { parseVerifiedWorkspaces, proveUploads, SHARE_CURSOR_PREFIX, SHARE_READS_RUNNING, SHARE_READS_WAITING, sessionShareTranscript, type ShareTranscriptDeps } from "../session-share-transcript.ts";
+import { shareFenced } from "../session-share-fence.ts";
+import { parseVerifiedWorkspaces, proveUploads, SHARE_CURSOR_PREFIX, sessionShareTranscript, shareReadSlots, type ShareTranscriptDeps } from "../session-share-transcript.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => cleanups.splice(0).forEach((f) => f()));
@@ -55,15 +62,18 @@ function world(over: Partial<ShareTranscriptDeps> & { scopeBytes?: number; verdi
       });
     });
   };
+  // As SESSION_POINTERS_SQL: the rows also answer to the session's physical id, and carry the canonical one.
+  const forId = async (id: string) => (await pointers()).filter((p) => p.session_id === id || id === "alias-of-sess-1");
   const checks: unknown[] = [];
   const read = sessionShareTranscript({
-    verifiedWorkspaces: new Set([TENANT.workspaceId]),
+    verifiedWorkspaces: parseVerifiedWorkspaces(`${TENANT.orgId}/${TENANT.workspaceId}`),
     check: async (k) => { checks.push(k); return verdicts.shift() ?? "eligible"; },
+    generation: async (identity) => canonicalSourceGeneration(await forId(identity.sessionId), identity),
     // As service-canonical.ts wires it.
     source: (identity, proof) => canonicalSnapshot({
       store, provider: "fs", bucket: "b", prefix: { PIPELINE_KEY_PREFIX: "96bulls", PIPELINE_ORG_FROM_PREFIX: "true" },
       decompress: (b, max) => new Uint8Array(zstdDecompressSync(b, { maxOutputLength: max })),
-      pointers: async () => { const p = await pointers(); proof.pointers(p); return p; }, admitParts: proof.parts,
+      pointers: async () => { const p = await forId(identity.sessionId); proof.pointers(p); return p; }, admitParts: proof.parts,
     }, identity, scopeBytes === undefined ? {} : { scopeBytes }),
     ...deps,
   });
@@ -169,13 +179,13 @@ describe("what proves an upload", () => {
 
 describe("what a read refuses", () => {
   test("a workspace nobody verified: no check, no read; the list takes exact ids only", async () => {
-    const w = world({ verifiedWorkspaces: new Set() });
+    const w = world({ verifiedWorkspaces: parseVerifiedWorkspaces("org-b/ws-a,org-a/ws-b") });
     await w.put();
     expect(await w.read(KEY)).toEqual(refused("workspace_not_verified"));
     expect([w.checks.length, w.reads()]).toEqual([0, 0]);
-    expect([...parseVerifiedWorkspaces(undefined)]).toEqual([]);
-    expect([...parseVerifiedWorkspaces(" ws-a, ,ws-b")]).toEqual(["ws-a", "ws-b"]);
-    for (const raw of ["*", "ws-a,*", "ws-*"]) expect(() => parseVerifiedWorkspaces(raw)).toThrow("wildcard");
+    const list = parseVerifiedWorkspaces(" o1/ws-a, ,o2/default");
+    expect([list.has("o1", "ws-a"), list.has("o2", "default"), list.has("o1", "default"), parseVerifiedWorkspaces(undefined).has("o1", "ws-a")]).toEqual([true, true, false, false]);
+    for (const raw of ["*", "o1/ws-a,*", "o1/*", "ws-a", "/ws-a", "o1/", "o1 /ws-a"]) expect(() => parseVerifiedWorkspaces(raw)).toThrow("wildcard");
   });
 
   test("the SQL refusal, before the read, after it, and when the read itself failed", async () => {
@@ -228,21 +238,150 @@ describe("what a read refuses", () => {
   });
 });
 
-test("few reads run at once, a few wait, the rest fail; a failed read gives its slot back", async () => {
-  const w = world();
-  await w.put();
-  let open = () => {}, inside = 0, most = 0;
-  const gate = new Promise<void>((r) => { open = r; });
-  w.onPointers(async () => { most = Math.max(most, ++inside); await gate; inside--; });
-  const all = Array.from({ length: SHARE_READS_RUNNING + SHARE_READS_WAITING + 3 }, () => w.read(KEY).then((r) => r.eligible, () => "failed"));
-  await Bun.sleep(20);
-  open();
-  const got = await Promise.all(all);
-  expect([got.filter((r) => r === true).length, got.filter((r) => r === "failed").length, most]).toEqual([SHARE_READS_RUNNING + SHARE_READS_WAITING, 3, SHARE_READS_RUNNING]);
-  w.onPointers(async () => { throw new Error("db down"); });
-  for (let i = 0; i < SHARE_READS_RUNNING + 1; i++) await expect(w.read(KEY)).rejects.toThrow("db down");
-  w.onPointers(async () => {});
-  expect((await w.read(KEY)).eligible).toBe(true);
+describe("the decision point", () => {
+  test("a same-owner replacement after the read's own pointer reread is never released as the proven session", async () => {
+    // Pointer reads 1 and 2 are the read's; the upload lands during the check that follows them.
+    const upload = (w: ReturnType<typeof world>, everyTime: boolean) => {
+      let checks = 0;
+      return async () => { checks++; if (checks === 2 || (everyTime && checks % 2 === 0)) await w.put({ texts: ["new"], batchId: `late-${crypto.randomUUID()}` }); return "eligible" as const; };
+    };
+    let hook = async (): Promise<ShareCheckVerdict> => "eligible";
+    const w = world({ check: () => hook() });
+    await w.put({ texts: ["old"] });
+    hook = upload(w, false);
+    const r = await w.read(KEY);
+    expect(r.eligible && r.events.map((e) => e.content)).toEqual(["old", "new"]);
+
+    hook = async () => "eligible";
+    const first = await w.read({ ...KEY, limit: 1 });
+    if (!first.eligible || !first.nextCursor) throw new Error("no cursor");
+    hook = upload(w, false);
+    await expect(w.read({ ...KEY, limit: 1, cursor: first.nextCursor })).rejects.toMatchObject({ name: "share_generation_changed" });
+    // Never still: the first page gives up after one retry.
+    let n = 0;
+    hook = async () => { await w.put({ texts: ["x"], batchId: `always-${n++}` }); return "eligible"; };
+    await expect(w.read(KEY)).rejects.toMatchObject({ name: "share_generation_changed" });
+  });
+
+  test("a withdrawal only the ledger's fence knows refuses, before the read, after it and when the read failed", async () => {
+    for (const at of [1, 2]) {
+      let n = 0;
+      const w = world({ fenced: async () => ++n >= at });
+      await w.put();
+      expect([at, await w.read(KEY), w.reads() > 0]).toEqual([at, refused("not_found"), at === 2]);
+    }
+    const down = world({ fenced: async () => { throw new Error("fence unreadable"); } });
+    await down.put();
+    await expect(down.read(KEY)).rejects.toThrow("fence unreadable");
+  });
+
+  test("an alias id no pointer carries is not_found, never an empty transcript", async () => {
+    const w = world();
+    await w.put();
+    for (const sessionId of ["alias-of-sess-1", "no-such-session"]) expect(await w.read({ ...KEY, sessionId })).toEqual(refused("not_found"));
+    expect(w.reads()).toBe(0);
+  });
+});
+
+describe("the S3 ledger's fence, written by the ledger itself", () => {
+  const who = { ...TENANT, source: "claude", sessionId: "sess-1" };
+  const select = (store: ObjectStore, enabled: boolean, sessions: [string, string][] = [["claude", "sess-1"]]) =>
+    s3Ledger(store, "96bulls").setSessionUploads({ tenant: TENANT, originId: "origin-1", sessions, enabled });
+
+  test("absent: nothing withdrawn; a deselection refuses exactly that session for that user until it is lifted", async () => {
+    const { store } = world();
+    expect(await shareFenced(store, "96bulls", who)).toBe(false);
+    await select(store, false);
+    expect(await shareFenced(store, "96bulls", who)).toBe(true);
+    for (const other of [{ source: "codex" }, { sessionId: "sess-2" }, { userId: "user-2" }, { workspaceId: "ws-b" }, { orgId: "org-b" }])
+      expect([other, await shareFenced(store, "96bulls", { ...who, ...other })]).toEqual([other, false]);
+    await select(store, true);
+    expect(await shareFenced(store, "96bulls", who)).toBe(false);
+  });
+
+  test("a pending deselection refuses; a running reset, a pending one and an unreadable fence throw", async () => {
+    const { store } = world();
+    const key = objectKey(s3LedgerKeys("96bulls", TENANT).fence);
+    const put = async (doc: unknown) => { await store.put(key, new TextEncoder().encode(JSON.stringify(doc))); };
+    const base = newFence();
+    await put({ ...base, v: 2, pending: { k: { kind: "selection", originId: "o-9", sessions: [["claude", "sess-1"]] } } });
+    expect(await shareFenced(store, "96bulls", who)).toBe(true);
+    await put({ ...base, v: 2, pending: { k: { kind: "reset", requestId: "r" } } });
+    await expect(shareFenced(store, "96bulls", who)).rejects.toThrow("reset");
+    await put({ ...base, resets: 1, resetRequests: { r: null } });
+    await expect(shareFenced(store, "96bulls", who)).rejects.toThrow("reset");
+    await put({ ...base, resets: 1, resetsCompleted: 1, resetRequests: { r: 0 } });
+    expect(await shareFenced(store, "96bulls", who)).toBe(false);
+    await put({ broken: true });
+    await expect(shareFenced(store, "96bulls", who)).rejects.toThrow();
+  });
+});
+
+describe("read slots", () => {
+  const never = new AbortController().signal;
+  const settle = () => Bun.sleep(1);
+
+  test("two run, one per session; a busy link fills neither the slots nor the queue", async () => {
+    const take = shareReadSlots(2, 8, 3);
+    const got: string[] = [], release: Record<string, () => void> = {};
+    const want = (session: string, name: string, signal = never) => take(session, signal).then((r) => { got.push(name); release[name] = r; }, (e: Error) => { got.push(`${name}: ${e.message}`); });
+    for (const n of ["a1", "a2", "a3", "a4", "a5"]) void want("a", n);
+    void want("b", "b1");
+    void want("c", "c1");
+    await settle();
+    expect(got).toEqual(["a1", "a5: too many share reads", "b1"].sort((x, y) => got.indexOf(x) - got.indexOf(y)));
+    release.b1!();
+    await settle();
+    expect(got.at(-1)).toBe("c1"); // a2 was first in line, but a1 still runs.
+    release.a1!();
+    await settle();
+    expect(got.at(-1)).toBe("a2");
+  });
+
+  test("a waiting read leaves at its deadline or when the reader goes away, and its place is free again", async () => {
+    const take = shareReadSlots(1, 1, 1);
+    const release = await take("a", never);
+    const gone = new AbortController();
+    const waiting = take("b", gone.signal);
+    await expect(take("c", never)).rejects.toThrow("too many");
+    gone.abort();
+    await expect(waiting).rejects.toThrow("gave up");
+    await expect(take("b", gone.signal)).rejects.toThrow();
+    const c = take("c", never);
+    release();
+    (await c)();
+    (await take("d", never))();
+  });
+
+  test("a read past its deadline keeps its slot until its work has ended, so live reads never exceed the limit", async () => {
+    let live = 0, most = 0;
+    const ends: Array<() => void> = [];
+    // Ignores its abort signal, as work that is already in flight can.
+    const w = world({ deadlineMs: 15, source: async () => { most = Math.max(most, ++live); await new Promise<void>((r) => ends.push(r)); live--; throw new Error("late"); } });
+    const ask = (id: string) => w.read({ ...KEY, sessionId: id }).then(() => "page", () => "failed");
+    expect(await Promise.all(["s1", "s2", "s3", "s4"].map(ask))).toEqual(["failed", "failed", "failed", "failed"]);
+    expect([live, most]).toEqual([2, 2]); // s3 and s4 never started.
+    expect(await ask("s5")).toBe("failed");
+    expect([live, most]).toEqual([2, 2]);
+    ends.splice(0).forEach((f) => f());
+    await settle();
+    const again = ask("s6");
+    await settle();
+    expect([live, most]).toEqual([1, 2]);
+    ends.splice(0).forEach((f) => f());
+    expect(await again).toBe("failed");
+  });
+
+  test("a reader who disconnects ends the read", async () => {
+    const reader = new AbortController();
+    let seen: AbortSignal | undefined;
+    const w = world({ source: (_i, _p, signal) => { seen = signal; return new Promise((_, no) => signal.addEventListener("abort", () => no(new Error("aborted")))); } });
+    const r = w.read({ ...KEY, signal: reader.signal });
+    await settle();
+    reader.abort();
+    await expect(r).rejects.toThrow("aborted");
+    expect(seen!.aborted).toBe(true);
+  });
 });
 
 describe("paging", () => {
@@ -279,7 +418,7 @@ describe("paging", () => {
     const always = world();
     await always.put();
     always.onPointers(async (n) => { if (n % 2 === 0) await always.put({ batchId: `batch-${n}` }); });
-    await expect(always.read(KEY)).rejects.toThrow("Canonical session read refused");
+    await expect(always.read(KEY)).rejects.toMatchObject({ name: "share_generation_changed" });
   });
 
   test("another user's line that lands between pages stops the next page", async () => {
@@ -302,4 +441,22 @@ describe("paging", () => {
     for (const cursor of ["x", SHARE_CURSOR_PREFIX, `${SHARE_CURSOR_PREFIX}e30`, first.nextCursor.replace(SHARE_CURSOR_PREFIX, "b96c1:"), other])
       await expect(w.read({ ...KEY, cursor })).rejects.toMatchObject({ name: "share_cursor_invalid" });
   });
+});
+
+test("as service-canonical.ts wires it: the read, the generation and the fence agree over the service's own store", async () => {
+  const root = mkdtempSync(join(tmpdir(), "share-wired-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const env = { RELAYHISTORY_SELFHOST_READ_API: "true", LOCKER_PROVIDER: "fs", LOCKER_BUCKET: "b", LOCKER_FS_ROOT: root, PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" };
+  const { store, provider, bucket } = buildLockerStore(env);
+  const p = await prepareDelivery(TENANT, await batch([record({ record_id: "r1" })]));
+  const { manifests: [m] } = await writeBatchObjects({ store, keyRoot: "96bulls", sleep: async () => {} }, { ...TENANT, originId: "origin-1", batchDigest: p.batchDigest, records: p.records });
+  const id = canonicalManifestIdentity(m!.manifest);
+  const row = { org_id: "org-a", workspace_id: "ws-a", harness: "claude", session_id: id.sessionId, machine_id: id.machineId, user_id: "user-1", storage_provider: provider, bucket,
+    manifest_key: m!.key, content_sha256: m!.manifest.raw.content_sha256, raw_format: "ndjson", revision: m!.manifest.revision, deleted_at: null };
+  const canonical = (await serviceCanonicalDeps(env, async (_o, _w, work) => work({ query: async () => ({ rows: [row] as never[] }) })))!;
+  const read = sessionShareTranscript({ check: async () => "eligible", fenced: canonical.shareFenced!, verifiedWorkspaces: parseVerifiedWorkspaces("org-a/ws-a"), ...canonical.share });
+  const r = await read(KEY);
+  expect(r.eligible && r.events.map((e) => e.content)).toEqual(["hello"]);
+  await s3Ledger(store, "96bulls").setSessionUploads({ tenant: TENANT, originId: "origin-1", sessions: [["claude", "sess-1"]], enabled: false });
+  expect(await read(KEY)).toEqual(refused("not_found"));
 });
