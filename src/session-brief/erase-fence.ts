@@ -71,15 +71,15 @@ export class BriefFenceUnavailable extends Error {
 type FenceReader = "definer" | "direct";
 
 /**
- * Step 1: the global gate, then proof that the fence can be decided here. First statement of the
- * transaction, so no row lock is ever held while waiting for an eraser.
+ * Proof that the fence can be decided in this transaction, and how.
  *
- * The fences are owner-only. They are read through sessions.summary_write_fenced_v1 where the summary
- * erase cutover installed it (hoopdb 0007), else directly by a role that may SELECT them without a row
- * policy hiding rows. A role with neither gets BriefFenceUnavailable.
+ * The fences are owner-only. A runtime role reads them through sessions.summary_write_fenced_v1, a boolean
+ * answer it may only EXECUTE (hoopdb 0007, the summary erase cutover). Without that function, a role that can
+ * already SELECT the table with no row policy hiding rows (its owner, a superuser: the local stack) reads it
+ * directly. So a missing 0007 stops the dedicated runtime role, which has neither; it does not stop an owner.
+ * Do not grant a runtime role SELECT to get past this.
  */
-export async function takeBriefEraseGate(tx: Query): Promise<FenceReader> {
-  await tx.query("SELECT pg_advisory_xact_lock_shared(961996, 50000)");
+async function fenceReader(tx: Query): Promise<FenceReader> {
   const { rows } = await tx.query<{ rc: boolean; fences: boolean; definer: boolean; direct: boolean; guards: number }>(
     `SELECT current_setting('transaction_isolation') = 'read committed' AS rc,
             f.oid IS NOT NULL AS fences,
@@ -99,6 +99,27 @@ export async function takeBriefEraseGate(tx: Query): Promise<FenceReader> {
   if (s.definer === true) return "definer";
   if (s.direct === true) return "direct";
   throw new BriefFenceUnavailable("fences_unreadable");
+}
+
+/**
+ * Step 1: the global gate, then the proof. First statement of the transaction, so no row lock is ever held
+ * while waiting for an eraser.
+ */
+export async function takeBriefEraseGate(tx: Query): Promise<FenceReader> {
+  await tx.query("SELECT pg_advisory_xact_lock_shared(961996, 50000)");
+  return fenceReader(tx);
+}
+
+/**
+ * The same proof for startup, /readyz and the claim gate (main.ts): throws BriefFenceUnavailable when a brief
+ * write could not be fenced now. It also reads a fence once, so a reader that exists and fails is found. No
+ * lock: a probe never waits for an eraser. Every write still proves it again in its own transaction.
+ */
+export async function verifyBriefFence(pool: pg.Pool): Promise<void> {
+  await briefFencedTransaction(pool, async (tx) => {
+    const probe = "fence-readiness-probe";
+    await anyFenced(tx, await fenceReader(tx), { orgId: probe, workspaceId: probe, harness: probe }, [probe]);
+  });
 }
 
 /** A fresh statement: is any of `ids` fenced? Only a definite false is "no". */
