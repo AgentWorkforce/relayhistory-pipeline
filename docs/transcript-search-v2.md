@@ -125,12 +125,14 @@ first. If bootstrap created relevance objects before the migration ledger row,
 the migrator adopts only the exact bootstrap definitions (functions, columns,
 trigger and valid indexes) on a table that is as the bootstrap left it as a whole:
 columns, constraints, indexes, triggers, policies, row security flags and rules.
-It then applies and records the migration. Table grants and storage settings may
-differ. An index an operator added to this table stops it too: drop it first and
+It then applies and records the migration. Table grants and table storage
+settings may differ; storage options of an index may not. An index an operator added to this table stops it too: drop it first and
 add it again afterwards. To see the answer beforehand, run the read-only
 `scripts/sql/transcript-relevance-check.sql` on the target database. Any drift
 still stops with `unledgered_schema`; the migrate exit log names the first
-bounded set of offending catalog objects for diagnosis.
+bounded set of offending catalog objects for diagnosis. These can include the
+operator's own names, such as an index or column they added; only plain lowercase
+names are printed, never definitions or data.
 For a custom search schema, run the owning adapter's explicit schema bootstrap.
 Grant the custom writer role `EXECUTE` on that schema's
 `transcript_search_vector_v1(text,text,text,text[],text[])` so PostgreSQL can
