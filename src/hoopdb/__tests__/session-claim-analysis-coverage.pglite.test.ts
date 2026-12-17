@@ -139,7 +139,9 @@ describe("20261206213000 session claim analysis coverage", () => {
     const rollbackDb = await migrated();
     try {
       // Full-tree sequence: bootstrap activation, evidence catch-up and hosted evidence are newest, then GC defer.
-      // 20261216060000 (share check) is the tip: its down comes off first.
+      // 20261217010000 (brief fence reader) is the tip: its down comes off first.
+      await rollbackDb.exec(sqlFile("supabase/rollbacks/20261217010000_session_brief_fence_reader.down.sql"));
+      // 20261216060000 (share check) comes off next.
       await rollbackDb.exec(sqlFile("supabase/rollbacks/20261216060000_session_share_check.down.sql"));
       // 20261211001000 (owner session erase) comes off next.
       await rollbackDb.exec(sqlFile("supabase/rollbacks/20261211001000_owner_session_erase.down.sql"));

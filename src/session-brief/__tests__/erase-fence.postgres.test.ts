@@ -13,7 +13,7 @@ import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts
 import { SessionAnalysisProviderError } from "../engine/transport.ts";
 import { gatedBriefQueueWrite } from "../erase-fence.ts";
 import { armWakeup, claimWakeups } from "../store.ts";
-import { NOTHING, SUMMARY_FENCE_READER, WINDOW, eraseBegin, erasePurge, keyOf, residue, worker, type Key } from "./erase-fence-support.ts";
+import { NOTHING, GRANT_FENCE_READER, WINDOW, eraseBegin, erasePurge, keyOf, residue, worker, type Key } from "./erase-fence-support.ts";
 
 setDefaultTimeout(180_000);
 const url = process.env.SESSION_INGEST_TEST_PG_URL;
@@ -54,7 +54,7 @@ describe.skipIf(!url)("session brief and operator erase on actual PostgreSQL", (
     for (const f of SESSION_BOOTSTRAP_FILES) await owner.query(sql(f));
     for (const dir of ["supabase/migrations", "src/hoopdb/migrations"])
       for (const f of readdirSync(join(root, dir)).filter((f) => f.endsWith(".sql")).sort()) await owner.query(sql(`${dir}/${f}`));
-    await owner.query(SUMMARY_FENCE_READER);
+    await owner.query(GRANT_FENCE_READER);
     workers = new pg.Pool({ connectionString: target.href, max: 4, options: "-c role=service_role -c lock_timeout=20s -c statement_timeout=60s" });
   });
   afterEach(async () => {

@@ -35,7 +35,7 @@ type Query = Pick<SqlExecutor, "query">;
 export const BRIEF_FENCED_BEGIN = "BEGIN ISOLATION LEVEL READ COMMITTED";
 /** The tables whose operator_erase_metadata_guard (20261105050020) must be live. */
 const GUARDED = ["sessions.session_briefs", "sessions.session_brief_wakeups", "sessions.session_brief_attempts"];
-/** sessions.summary_write_fenced_v1 takes at most four ids. */
+/** sessions.session_brief_write_fenced_v1 takes at most four ids. */
 const MAX_IDS = 4;
 
 /** The session was permanently erased: the work is dropped. */
@@ -73,10 +73,11 @@ type FenceReader = "definer" | "direct";
 /**
  * Proof that the fence can be decided in this transaction, and how.
  *
- * The fences are owner-only. A runtime role reads them through sessions.summary_write_fenced_v1, a boolean
- * answer it may only EXECUTE (hoopdb 0007, the summary erase cutover). Without that function, a role that can
- * already SELECT the table with no row policy hiding rows (its owner, a superuser: the local stack) reads it
- * directly. So a missing 0007 stops the dedicated runtime role, which has neither; it does not stop an owner.
+ * The fences are owner-only. A runtime role reads them through sessions.session_brief_write_fenced_v1, a boolean
+ * answer it may only EXECUTE (20261217010000; the migrator grants it). The release line's reader, part of the
+ * summary erase cutover (hoopdb 0007), has another name and is not looked for. Without this function, a role that
+ * can already SELECT the table with no row policy hiding rows (its owner, a superuser: the local stack) reads it
+ * directly. So a missing function stops the dedicated runtime role, which has neither; it does not stop an owner.
  * Do not grant a runtime role SELECT to get past this.
  */
 async function fenceReader(tx: Query): Promise<FenceReader> {
@@ -84,7 +85,7 @@ async function fenceReader(tx: Query): Promise<FenceReader> {
     `SELECT current_setting('transaction_isolation') = 'read committed' AS rc,
             f.oid IS NOT NULL AS fences,
             coalesce(has_function_privilege(
-              to_regprocedure('sessions.summary_write_fenced_v1(text,text,text,text[])'), 'EXECUTE'), false) AS definer,
+              to_regprocedure('sessions.session_brief_write_fenced_v1(text,text,text,text[])'), 'EXECUTE'), false) AS definer,
             coalesce(has_table_privilege(f.oid, 'SELECT') AND NOT row_security_active(f.oid), false) AS direct,
             (SELECT count(*)::int FROM pg_catalog.pg_trigger AS t
               WHERE t.tgname = 'operator_erase_metadata_guard' AND t.tgenabled IN ('O', 'A')
@@ -126,7 +127,7 @@ export async function verifyBriefFence(pool: pg.Pool): Promise<void> {
 async function anyFenced(tx: Query, reader: FenceReader, key: Omit<SessionDirectoryKey, "sessionId">, ids: string[]): Promise<boolean> {
   const { rows } = await tx.query<{ fenced: boolean | null }>(
     reader === "definer"
-      ? "SELECT sessions.summary_write_fenced_v1($1, $2, $3, $4::text[]) AS fenced"
+      ? "SELECT sessions.session_brief_write_fenced_v1($1, $2, $3, $4::text[]) AS fenced"
       : `SELECT EXISTS (SELECT 1 FROM sessions.session_erasure_fences
                          WHERE org_id = $1 AND workspace_id = $2 AND source = $3 AND session_id = ANY($4::text[])) AS fenced`,
     [key.orgId, key.workspaceId, key.harness, ids],

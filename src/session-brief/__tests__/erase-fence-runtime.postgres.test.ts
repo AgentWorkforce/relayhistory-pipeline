@@ -9,8 +9,9 @@ import { spawnSync } from "node:child_process";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
+import { openHoopDb } from "../../shared/db.ts";
 import { pointer } from "./harness.ts";
-import { keyOf } from "./erase-fence-support.ts";
+import { keyOf, residue, worker } from "./erase-fence-support.ts";
 
 setDefaultTimeout(240_000);
 const url = process.env.SESSION_INGEST_TEST_PG_URL;
@@ -67,6 +68,7 @@ describe.skipIf(!url)("the session-brief service as the runtime role", () => {
       p.kill();
       await p.exited;
     }
+    await owner.query("DELETE FROM sessions.session_brief_wakeups");
   });
   afterAll(async () => {
     await owner?.end();
@@ -126,12 +128,66 @@ describe.skipIf(!url)("the session-brief service as the runtime role", () => {
     expect(await armsWithin("rt-off", 15_000)).toBe(true);
   });
 
-  test("flag on, without the fence reader (this tree's migrations have none): it never becomes ready", async () => {
-    expect((await owner.query("SELECT to_regprocedure('sessions.summary_write_fenced_v1(text,text,text,text[])') AS f")).rows[0].f).toBeNull();
-    const s = await service({ SESSION_ERASE_FENCE_ENFORCED: "1" });
-    const { code, seen, output } = await s.refused();
-    expect(code).not.toBe(0);
-    expect(seen).not.toContain(200);
-    expect(output).toContain("brief_erase_fence_fences_unreadable");
+  test("the migrator alone gives the runtime role the fence reader, and no read of the fences", async () => {
+    const r = await owner.query(`SELECT has_function_privilege($1, 'sessions.session_brief_write_fenced_v1(text,text,text,text[])', 'EXECUTE') AS reader,
+        has_function_privilege('public', 'sessions.session_brief_write_fenced_v1(text,text,text,text[])', 'EXECUTE') AS everyone,
+        (SELECT array_agg(r ORDER BY r) FROM unnest(ARRAY['service_role','search_consumer_runtime','bulls96_read_api','bulls96_session_ingest']) AS r
+          WHERE has_function_privilege(r, 'sessions.session_brief_write_fenced_v1(text,text,text,text[])', 'EXECUTE')) AS others,
+        has_table_privilege($1, 'sessions.session_erasure_fences', 'SELECT') AS direct,
+        (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = $1) AS privileged`, [RUNTIME]);
+    expect(r.rows[0]).toEqual({ reader: true, everyone: false, others: null, direct: false, privileged: false });
+  });
+
+  test("the runtime role writes a brief with the fence on, and drops one for a fenced session", async () => {
+    const pool = openHoopDb(as(RUNTIME, DB));
+    try {
+      const s = worker(owner as never, pool);
+      const free = keyOf("rt-free"), gone = keyOf("rt-gone");
+      await s.upload(free);
+      expect(await s.tick()).toEqual({ generated: 1 });
+      expect(await residue(owner as never, free)).toMatchObject({ briefs: 1, wakeups: 0, summaries: 1 });
+      await s.upload(gone);
+      s.model.during = () => owner.query("INSERT INTO sessions.session_erasure_fences(org_id,workspace_id,source,session_id) VALUES('org-a','ws-a','claude','rt-gone')");
+      expect(await s.tick()).toEqual({ erased: 1 });
+      expect(await residue(owner as never, gone)).toMatchObject({ briefs: 0, wakeups: 0, summaries: 0 });
+    } finally {
+      await pool.end();
+    }
+  });
+
+  const ON = { SESSION_ERASE_FENCE_ENFORCED: "1" };
+  const disable = () => owner.query("ALTER TABLE sessions.session_briefs DISABLE TRIGGER operator_erase_metadata_guard");
+  const enable = () => owner.query("ALTER TABLE sessions.session_briefs ENABLE TRIGGER operator_erase_metadata_guard");
+  const revoke = () => owner.query(`REVOKE EXECUTE ON FUNCTION sessions.session_brief_write_fenced_v1(text,text,text,text[]) FROM ${RUNTIME}`);
+  const grant = () => owner.query(`GRANT EXECUTE ON FUNCTION sessions.session_brief_write_fenced_v1(text,text,text,text[]) TO ${RUNTIME}`);
+
+  test("flag on: /readyz follows the fence, and while it is closed the worker arms and claims nothing", async () => {
+    const s = await service(ON);
+    await s.becomes(200);
+    for (const [name, breakIt, fixIt] of [["guard", disable, enable], ["reader", revoke, grant]] as const) {
+      await breakIt();
+      try {
+        await s.becomes(503);
+        await upload(`rt-${name}`);
+        expect(await armsWithin(`rt-${name}`, 3_000)).toBe(false);
+      } finally {
+        await fixIt();
+      }
+      await s.becomes(200);
+      expect(await armsWithin(`rt-${name}`, 15_000)).toBe(true);
+    }
+  });
+
+  test("flag on with the fence unreadable at startup: it refuses to start; flag off it starts", async () => {
+    await disable();
+    try {
+      const { code, seen, output } = await (await service(ON)).refused();
+      expect(code).not.toBe(0);
+      expect(seen).not.toContain(200);
+      expect(output).toContain("brief_erase_fence_guard_missing");
+      await (await service()).becomes(200);
+    } finally {
+      await enable();
+    }
   });
 });

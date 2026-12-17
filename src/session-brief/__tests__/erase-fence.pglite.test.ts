@@ -15,7 +15,7 @@ import {
   takeBriefEraseGate,
 } from "../erase-fence.ts";
 import { asRole, database, hoopDb } from "./harness.ts";
-import { SUMMARY_FENCE_READER, keyOf, type Key } from "./erase-fence-support.ts";
+import { GRANT_FENCE_READER, keyOf, type Key } from "./erase-fence-support.ts";
 
 setDefaultTimeout(120_000);
 let db: PGlite;
@@ -156,11 +156,38 @@ describe("fails closed", () => {
     expect(await fault(gate())).toBe("brief_erase_fence_fences_unreadable");
     await db.exec("CREATE ROLE fence_probe; GRANT USAGE ON SCHEMA sessions TO fence_probe; GRANT SELECT ON sessions.session_erasure_fences TO fence_probe");
     expect(await fault(asRole(db, "fence_probe", null, () => briefFencedTransaction(pool, takeBriefEraseGate)))).toBe("brief_erase_fence_fences_unreadable");
-    // With the summary cutover's reader the runtime role can decide.
-    await db.exec(SUMMARY_FENCE_READER);
+    // The migration grants the reader to no ambient role; with the migrator's grant the runtime role can decide.
+    await db.exec(GRANT_FENCE_READER);
     expect(await gate()).toBe("definer");
     await fence(keyOf("definer"));
     expect(await asRole(db, "service_role", null, () => caught(check(keyOf("definer"))))).toBeInstanceOf(BriefSessionErased);
     await asRole(db, "service_role", null, () => check(keyOf("free")));
+  });
+
+  test("the reader (20261217010000) answers only for this exact key, and refuses what it cannot decide", async () => {
+    const ask = async (...args: unknown[]) =>
+      (await db.query<{ f: boolean }>("SELECT sessions.session_brief_write_fenced_v1($1,$2,$3,$4::text[]) AS f", args)).rows[0]!.f;
+    const k = keyOf("reader-gone");
+    await fence(k);
+    expect(await ask(k.orgId, k.workspaceId, k.harness, ["reader-free", k.sessionId])).toBe(true);
+    expect(await ask(k.orgId, k.workspaceId, k.harness, ["reader-free"])).toBe(false);
+    for (const other of [["org-x", k.workspaceId, k.harness], [k.orgId, "ws-x", k.harness], [k.orgId, k.workspaceId, "codex"]])
+      expect(await ask(...other, [k.sessionId])).toBe(false);
+    for (const bad of [[null, k.workspaceId, k.harness, ["a"]], [k.orgId, k.workspaceId, k.harness, null], [k.orgId, k.workspaceId, k.harness, []],
+      [k.orgId, k.workspaceId, k.harness, ["a", null]], [k.orgId, k.workspaceId, k.harness, ["a", "b", "c", "d", "e"]]])
+      expect(await caught(ask(...bad))).toMatchObject({ code: "22023" });
+    await db.exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    try {
+      expect(await caught(ask(k.orgId, k.workspaceId, k.harness, ["a"]))).toMatchObject({ code: "40001" });
+    } finally {
+      await db.exec("ROLLBACK");
+    }
+    // No fence table is an error, never "not erased".
+    await db.exec("BEGIN; ALTER TABLE sessions.session_erasure_fences RENAME TO fences_gone");
+    try {
+      expect(await caught(ask(k.orgId, k.workspaceId, k.harness, ["a"]))).toMatchObject({ code: "42P01" });
+    } finally {
+      await db.exec("ROLLBACK");
+    }
   });
 });
