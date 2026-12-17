@@ -267,6 +267,24 @@ jobs:
             exit 0
           fi
           bun test --timeout 300000 src/session-ingest/__tests__/selfhost-erase-lock.postgres.test.ts
+      # The brief worker against the operator erase: both orders of every write (publication, admission, claim, sweep,
+      # finish, reschedule, both parked re-arms), erase then upload again, lease turnover and lock order; then the
+      # service as a process under the migrator's own runtime role.
+      - name: Prove session briefs and the operator erase serialize, and one claim has one writer
+        env:
+          SESSION_INGEST_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres
+        run: |
+          # pg-proof checks out the PR head; heads predating this step lack the tests. Remove once no open PR predates it.
+          if [ ! -f src/session-brief/__tests__/erase-fence-runtime.postgres.test.ts ]; then
+            echo "::warning title=pg-proof::the session-brief erase fence tests are absent at this head; forward-merge main to run them"
+            exit 0
+          fi
+          set -o pipefail
+          log=brief-erase-fence-pg.log
+          bun test --timeout 300000 src/session-brief/__tests__/erase-fence.postgres.test.ts src/session-brief/__tests__/erase-fence-runtime.postgres.test.ts 2>&1 | tee "$log"
+          # A green run must have executed tests, not skipped them.
+          grep -Eq '^ *[1-9][0-9]* pass$' "$log"
+          if grep -Eq '^ *[1-9][0-9]* skip$' "$log"; then echo "tests were skipped"; exit 1; fi
       # Real concurrent builds and a build held in progress (pg_stat_progress_create_index), which PGlite cannot show.
       - name: Prove the 058000 index prebuild builds CONCURRENTLY, refuses a live build and is adopted by 058000
         env:
