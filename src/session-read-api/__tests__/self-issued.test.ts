@@ -146,9 +146,9 @@ describe("internal secret", () => {
 });
 
 describe("caller role", () => {
-  test("issue and refresh accept an optional owner, admin or member role, and do not echo it", async () => {
+  test("issue and refresh accept an optional owner, admin, member or guest role, and do not echo it", async () => {
     const { post, mem } = api();
-    for (const role of ["owner", "admin", "member"]) {
+    for (const role of ["owner", "admin", "member", "guest"]) {
       const r = await post(ISSUE, { ...issueBody(), role });
       expect(r.status).toBe(201);
       const pair = await json(r);

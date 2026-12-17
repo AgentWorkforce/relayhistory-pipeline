@@ -191,7 +191,7 @@ function labelField(body: Record<string, unknown>): string | null {
   return label;
 }
 
-const MEMBER_ROLES = ["owner", "admin", "member"] as const;
+const MEMBER_ROLES = ["owner", "admin", "member", "guest"] as const;
 
 /**
  * Control may send the caller's org role (SESSION_READ_MINT_INCLUDE_ROLE) so a gateway in front of

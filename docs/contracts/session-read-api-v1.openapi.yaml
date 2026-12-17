@@ -768,7 +768,7 @@ components:
         workspaceId: {type: string}
         role:
           type: string
-          enum: [owner, admin, member]
+          enum: [owner, admin, member, guest]
           description: >-
             Optional. The caller's org role as Control authorized it (Control's
             SESSION_READ_MINT_INCLUDE_ROLE). Validated, then neither stored nor
