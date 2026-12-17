@@ -20,6 +20,9 @@
  * A retryable failure (provider 429/5xx/timeout, a missing chunk) is retried once after a
  * backoff; anything else, or a second failure, records `failed` with its code.
  *
+ * With SESSION_ERASE_FENCE_ENFORCED=1 every write below runs under the operator erase's locks and checks
+ * its fences (erase-fence.ts); an erased session's work is dropped, also when the model answers after it.
+ *
  * Logs carry ids, statuses, counts and controlled error codes only: never transcript
  * text, the model input or output, or a credential.
  */
@@ -32,6 +35,17 @@ import { MODEL_PATTERN, type BriefConfig } from "./config.ts";
 import { buildBriefInput } from "./input.ts";
 import { summarizeSessionInput, type AnalysisModelTransport } from "./engine/model.ts";
 import { SessionAnalysisProviderError } from "./engine/transport.ts";
+import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
+import {
+  BriefFenceUnavailable,
+  BriefSessionErased,
+  assertBriefNotErased,
+  briefClaimHeld,
+  briefFencedTransaction,
+  dropErasedWakeup,
+  dropFencedDueWakeups,
+  gatedBriefQueueWrite,
+} from "./erase-fence.ts";
 import {
   BriefRejected,
   admit,
@@ -99,6 +113,8 @@ export type BriefResult =
   | "failed"
   | "gone"
   | "stale"
+  /** SESSION_ERASE_FENCE_ENFORCED: the session was permanently erased; nothing was written. */
+  | "erased"
   /** SUMMARY_REGEN_TURNS_ENABLED: fewer than N new turns while the session is active; due again after idle. */
   | "deferred";
 
@@ -122,22 +138,48 @@ function failureOf(error: unknown): { code: string; retryable: boolean } {
   return { code: "brief_processing_failed", retryable: true };
 }
 
+/** A wakeup-queue write: under the erase gate when fenced, else directly on the pool as before. */
+const queueWrite = <T>(db: HoopDb, config: BriefConfig, work: (tx: SqlExecutor) => Promise<T>): Promise<T> =>
+  config.eraseFenceEnforced ? gatedBriefQueueWrite(db.pool, work) : work(db);
+
 /** One claimed wakeup, start to finish. Never throws for a session-level failure. */
 export async function briefSession(deps: BriefDeps, w: ClaimedWakeup): Promise<BriefResult> {
+  if (!deps.config.eraseFenceEnforced) return briefClaimed(deps, w);
+  try {
+    return await briefClaimed(deps, w);
+  } catch (error) {
+    if (error instanceof BriefSessionErased) {
+      log.info("session brief dropped", { stage: "session-brief", session_id: w.sessionId, reason: error.code });
+      await dropErasedWakeup(deps.db.pool, w, w.leaseId);
+      return "erased";
+    }
+    // Undecidable for this session: nothing is written, not even a failure, and the lease lapses.
+    if (error instanceof BriefFenceUnavailable) {
+      log.warn("session brief retrying", {
+        stage: "session-brief", session_id: w.sessionId, error_code: error.code, retryable: true, attempt: w.attempts,
+      });
+      return "retrying";
+    }
+    throw error;
+  }
+}
+
+async function briefClaimed(deps: BriefDeps, w: ClaimedWakeup): Promise<BriefResult> {
   const { db, config } = deps;
+  const fence = config.eraseFenceEnforced ? { fence: { leaseId: w.leaseId } } : {};
+  type Reschedule = Parameters<typeof rescheduleWakeup>;
+  const reschedule = (due: Reschedule[2], opts?: Reschedule[3]) => queueWrite(db, config, (tx) => rescheduleWakeup(tx, w, due, opts));
   let canonicalSessionId: string | undefined;
   const publish = (revisions: Record<string, number>, outcome: Parameters<typeof recordBrief>[3], coverage?: BriefCoverageWrite) =>
-    recordBrief(db, w, revisions, outcome, coverage ? { canonicalSessionId, coverage } : { canonicalSessionId });
+    recordBrief(db, w, revisions, outcome, coverage ? { canonicalSessionId, coverage, ...fence } : { canonicalSessionId, ...fence });
   const pointers = await livePointers(db, w);
   if (!pointers.length) {
-    await finishWakeup(db, w, { idleSeconds: config.idleSeconds, maxWaitSeconds: config.maxWaitSeconds });
+    await queueWrite(db, config, (tx) => finishWakeup(tx, w, { idleSeconds: config.idleSeconds, maxWaitSeconds: config.maxWaitSeconds }));
     return "gone";
   }
   const stored = await storedBrief(db, w);
   if (stored && stored.attemptedAgoSeconds < config.throttleSeconds) {
-    await rescheduleWakeup(
-      db,
-      w,
+    await reschedule(
       { seconds: Math.ceil(config.throttleSeconds - stored.attemptedAgoSeconds) },
       { refundAttempt: true },
     );
@@ -150,7 +192,7 @@ export async function briefSession(deps: BriefDeps, w: ClaimedWakeup): Promise<B
   // committed brief (the lease lapses and the wakeup is reclaimed, then reused or throttled).
   const finish = async () => {
     try {
-      await finishWakeup(db, w, window);
+      await queueWrite(db, config, (tx) => finishWakeup(tx, w, window));
     } catch (error) {
       log.warn("session brief wakeup cleanup failed", {
         stage: "session-brief",
@@ -191,7 +233,7 @@ export async function briefSession(deps: BriefDeps, w: ClaimedWakeup): Promise<B
         else {
           const quiet = await briefSessionQuiet(db, w, regen.settings.turns.idleSeconds);
           if (!quiet) {
-            await rescheduleWakeup(db, w, { seconds: regen.settings.turns.idleSeconds }, { refundAttempt: true });
+            await reschedule({ seconds: regen.settings.turns.idleSeconds }, { refundAttempt: true });
             log.info("session brief deferred", { stage: "session-brief", session_id: w.sessionId, count: turnsNow - prior.coveredTurns });
             return "deferred";
           }
@@ -201,11 +243,20 @@ export async function briefSession(deps: BriefDeps, w: ClaimedWakeup): Promise<B
     }
     // Only a real model call is admitted and counted: empty, ineligible and reused
     // outcomes above never spend the per-session cap, the org budget or the global ceiling.
-    const admission = await admit(db, w, {
+    const limits = {
       sessionDailyCap: config.sessionDailyCap,
       budget: config.backgroundDailyBudget,
       globalDailyCap: config.globalDailyCap,
-    });
+    };
+    // Fenced: the last check before the input leaves for the model. The transaction ends here, so no lock
+    // is held during the call; publish checks again.
+    const admission = config.eraseFenceEnforced
+      ? await briefFencedTransaction(db.pool, async (tx) => {
+          await assertBriefNotErased(tx, w, canonicalSessionId);
+          return (await briefClaimHeld(tx, w, w.leaseId)) ? admit(tx, w, limits) : null;
+        })
+      : await admit(db, w, limits);
+    if (!admission) return "stale";
     if (!admission.admitted) {
       const { written } = await publish(built.sourceRevisions, {
         status: "rate_limited",
@@ -219,7 +270,7 @@ export async function briefSession(deps: BriefDeps, w: ClaimedWakeup): Promise<B
       // Canonical mode: a refusal dropped as stale (the pointers moved while the input was
       // built) is not recorded, so no parked-wakeup recovery would match it; retry after the
       // idle window instead of parking it until midnight. A recorded refusal parks as before.
-      await rescheduleWakeup(db, w, !written && deps.canonicalInput ? { seconds: config.idleSeconds } : { nextUtcDay: true },
+      await reschedule(!written && deps.canonicalInput ? { seconds: config.idleSeconds } : { nextUtcDay: true },
         { refundAttempt: true });
       return "rate_limited";
     }
@@ -263,9 +314,10 @@ export async function briefSession(deps: BriefDeps, w: ClaimedWakeup): Promise<B
     });
     return written ? "generated" : "stale";
   } catch (error) {
+    if (error instanceof BriefSessionErased || error instanceof BriefFenceUnavailable) throw error;
     const failure = failureOf(error);
     if (failure.retryable && w.attempts < config.maxAttempts) {
-      await rescheduleWakeup(db, w, { seconds: retryDelaySeconds(w.attempts) }, { error: failure.code });
+      await reschedule({ seconds: retryDelaySeconds(w.attempts) }, { error: failure.code });
       log.warn("session brief retrying", {
         stage: "session-brief",
         session_id: w.sessionId,
@@ -299,16 +351,16 @@ export async function briefSession(deps: BriefDeps, w: ClaimedWakeup): Promise<B
  * line per regeneration (session id hashed) and, with SUMMARY_REGEN_AUDIT_ENABLED and the table
  * present, one batch audit insert. Returns the number armed, as sweepUnbriefed does.
  */
-async function sweepRegen(db: HoopDb, regen: BriefRegen, options: Parameters<typeof sweepUnbriefed>[2]): Promise<number> {
+async function sweepRegen(db: HoopDb, config: BriefConfig, regen: BriefRegen, options: Parameters<typeof sweepUnbriefed>[2]): Promise<number> {
   const { retry, audit } = regen.settings;
-  const rows = await sweepUnbriefedRegen(db, 100, {
+  const rows = await queueWrite(db, config, (tx) => sweepUnbriefedRegen(tx, 100, {
     ...options,
     regen: {
       configHash: regen.configHash, configReset: retry.configReset, retry: retry.enabled, maxAttempts: maxDueAttempts(retry.backoffSeconds),
       // The longest ladder step: a gone or refused row is re-armed and re-audited at most this often.
       holdSeconds: Math.max(...retry.backoffSeconds, 300),
     },
-  });
+  }));
   const entries: RegenAuditEntry[] = [];
   for (const row of rows) {
     if (!row.reason) continue;
@@ -375,12 +427,12 @@ export function briefTick(deps: Omit<BriefDeps, "db">, analytics?: AnalyticsPort
       // the next UTC midnight by a rate_limited refusal (issue #494). Counts only are logged.
       if (canonical) {
         const { config } = deps;
-        const changed = await rearmChangedParked(db, 100, { idleSeconds: config.idleSeconds,
-          maxWaitSeconds: config.maxWaitSeconds, workspaceIds: config.workspaceIds });
+        const changed = await queueWrite(db, config, (tx) => rearmChangedParked(tx, 100, { idleSeconds: config.idleSeconds,
+          maxWaitSeconds: config.maxWaitSeconds, workspaceIds: config.workspaceIds }));
         if (changed) log.info("session brief parked wakeups re-armed", { stage: "session-brief", count: changed, reason: "new_input" });
-        const admissible = await rearmAdmissibleParked(db, config.batch, { sessionDailyCap: config.sessionDailyCap,
+        const admissible = await queueWrite(db, config, (tx) => rearmAdmissibleParked(tx, config.batch, { sessionDailyCap: config.sessionDailyCap,
           budget: config.backgroundDailyBudget, globalDailyCap: config.globalDailyCap,
-          throttleSeconds: config.throttleSeconds, workspaceIds: config.workspaceIds });
+          throttleSeconds: config.throttleSeconds, workspaceIds: config.workspaceIds }));
         if (admissible) log.info("session brief parked wakeups re-armed", { stage: "session-brief", count: admissible, reason: "admission_open" });
       }
     }
@@ -391,14 +443,19 @@ export function briefTick(deps: Omit<BriefDeps, "db">, analytics?: AnalyticsPort
         recoverRateLimited: canonical, workspaceIds: deps.config.workspaceIds };
       const regen = await activeRegen(full);
       const armed = regen
-        ? await sweepRegen(db, regen, sweepOptions)
-        : await sweepUnbriefed(db, 100, sweepOptions);
+        ? await sweepRegen(db, deps.config, regen, sweepOptions)
+        : await queueWrite(db, deps.config, (tx) => sweepUnbriefed(tx, 100, sweepOptions));
       if (armed) log.info("session brief sweep armed", { stage: "session-brief", count: armed });
     }
     if (!deps.transport) return null;
     const started = performance.now();
     const counts = {} as Record<BriefResult, number>;
-    const claimed = await claimWakeups(db, deps.config.batch, deps.config.leaseSeconds, deps.config.workspaceIds);
+    const { batch, leaseSeconds, workspaceIds, eraseFenceEnforced } = deps.config;
+    const claimed = await queueWrite(db, deps.config, async (tx) => {
+      const rows = await claimWakeups(tx, batch, leaseSeconds, workspaceIds);
+      if (eraseFenceEnforced && rows.length < batch) await dropFencedDueWakeups(tx, batch, workspaceIds);
+      return rows;
+    });
     for (const w of claimed) {
       const result = await briefSession(full, w);
       counts[result] = (counts[result] ?? 0) + 1;

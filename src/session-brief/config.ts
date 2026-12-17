@@ -30,10 +30,14 @@
  *                                   The caps are unchanged and still enforced at claim.
  *   SESSION_BRIEF_WORKSPACE_IDS     optional comma-separated explicit workspace ids; required for native
  *                                   canonical input. Restricts sweep, claims and housekeeping.
+ *   SESSION_ERASE_FENCE_ENFORCED    default off. "1" fences every brief write against the operator session
+ *                                   erase (erase-fence.ts), so briefs may run beside it. Unset, "" or "0"
+ *                                   is off; anything else refuses startup, as for every erase component.
  *
  * Values are read once per process; nothing here is logged.
  */
 import { readerMaxRuleset } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
+import { ERASE_FENCE_FLAG, eraseRuntimeFlag } from "../session-erase/flags.ts";
 import {
   assertDestinationUrl,
   destinationPolicy,
@@ -59,6 +63,8 @@ export interface BriefConfig {
   batch: number;
   leaseSeconds: number;
   sweepSeconds: number;
+  /** SESSION_ERASE_FENCE_ENFORCED=1. Absent: no fence statement runs. */
+  eraseFenceEnforced?: true;
 }
 
 function int(
@@ -105,6 +111,7 @@ export function briefConfig(env: NodeJS.ProcessEnv = process.env): BriefConfig {
     // Above a full batch of 20 s model calls, so a claim never lapses mid-tick.
     leaseSeconds: int(env, "SESSION_BRIEF_LEASE_SECONDS", 300, 30, 3_600),
     sweepSeconds: int(env, "SESSION_BRIEF_SWEEP_SECONDS", 0, 0, 86_400),
+    ...(eraseRuntimeFlag(env, ERASE_FENCE_FLAG) ? { eraseFenceEnforced: true as const } : {}),
   };
 }
 

@@ -14,6 +14,7 @@ import {
   type SessionDirectoryKey,
 } from "../hoopdb/session-directory-summary.ts";
 import { SESSION_SUMMARY_STATES, type SessionSummaryState } from "./engine/summary-contract.ts";
+import { BRIEF_FENCED_BEGIN, assertBriefNotErased, briefClaimHeld } from "./erase-fence.ts";
 import type { BriefPointer } from "./input.ts";
 import { SESSION_BRIEF_CANONICAL_ENGINE_VERSION, SESSION_BRIEF_PROMPT_VERSION, SESSION_BRIEF_SOURCE_PREFIX } from "./versions.ts";
 
@@ -31,12 +32,19 @@ export type WakeupAdmission = "background" | "sweep";
 export async function armWakeup(
   db: SqlExecutor,
   key: SessionDirectoryKey,
-  opts: { admission?: WakeupAdmission; idleSeconds: number; maxWaitSeconds: number },
+  opts: { admission?: WakeupAdmission; idleSeconds: number; maxWaitSeconds: number; eraseFenceEnforced?: true },
 ): Promise<void> {
+  // Fenced: the same statement takes the erase gate (shared, to the end of its transaction) before it
+  // writes, so the row cannot straddle an erase; the metadata guard then refuses a fenced session.
+  const values = "$1, $2, $3, $4, $5, now(), now(), now() + make_interval(secs => $6::integer)";
+  const source = opts.eraseFenceEnforced
+    ? `SELECT ${values}
+       FROM (SELECT pg_advisory_xact_lock_shared(961996, 50000)::text AS held OFFSET 0) AS gate WHERE gate.held IS NOT NULL`
+    : `VALUES (${values})`;
   await db.query(
     `INSERT INTO sessions.session_brief_wakeups AS w
        (org_id, workspace_id, harness, session_id, admission, pending_since, evidence_at, due_at)
-     VALUES ($1, $2, $3, $4, $5, now(), now(), now() + make_interval(secs => $6::integer))
+     ${source}
      ON CONFLICT (org_id, workspace_id, harness, session_id) DO UPDATE SET
        admission = CASE WHEN excluded.admission = 'background' THEN 'background' ELSE w.admission END,
        evidence_at = now(),
@@ -368,13 +376,17 @@ export function briefSource(model: string): string {
  * read older revisions than the stored row never overwrites it. Then the brief title is
  * projected into session_directory.title and the description into short_summary (through
  * writeShortSummary, the only short_summary write path).
+ *
+ * With `fence` (SESSION_ERASE_FENCE_ENFORCED) the transaction first takes the eraser's locks and throws
+ * BriefSessionErased for a fenced session (erase-fence.ts), and the write also needs the claim's lease to
+ * be the session's current wakeup. The projection below is inside the same transaction and locks.
  */
 export async function recordBrief(
   db: HoopDb,
   key: SessionDirectoryKey,
   sourceRevisions: Record<string, number>,
   outcome: BriefOutcome,
-  options: { canonicalSessionId?: string; coverage?: BriefCoverageWrite } = {},
+  options: { canonicalSessionId?: string; coverage?: BriefCoverageWrite; fence?: { leaseId: string } } = {},
 ): Promise<{ written: boolean }> {
   const revision = Math.max(0, ...Object.values(sourceRevisions));
   // Summaries regeneration (push A): only with a coverage flag on and the columns present does a
@@ -383,7 +395,8 @@ export async function recordBrief(
   const cov = options.coverage;
   const client = await db.pool.connect();
   try {
-    await client.query("BEGIN");
+    await client.query(options.fence ? BRIEF_FENCED_BEGIN : "BEGIN");
+    if (options.fence) await assertBriefNotErased(client, key, options.canonicalSessionId);
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
       `96bulls:brief:${JSON.stringify(keyParams(key))}`,
     ]);
@@ -421,6 +434,12 @@ export async function recordBrief(
       if (!group.rows.length || group.rows.length >= 64 || group.rows.length !== live.rows.filter(r => r.manifest_key).length || group.rows.some(r => r.session_id !== key.sessionId)) {
         await client.query("ROLLBACK"); return { written: false };
       }
+    }
+    // After the pointer locks: a deletion that beat them also removed this claim's wakeup, even when the
+    // session was uploaded again at the same revisions.
+    if (options.fence && !(await briefClaimHeld(client, key, options.fence.leaseId))) {
+      await client.query("ROLLBACK");
+      return { written: false };
     }
     const revisions = JSON.stringify(sourceRevisions);
     let reusedText: { title: string; description: string; model: string } | null = null;
