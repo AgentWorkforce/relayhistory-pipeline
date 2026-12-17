@@ -23,7 +23,7 @@ import { poolTenantRunner, READ_POOL_CONNECT_MS, READ_POOL_STATEMENT_MS } from "
 import { sqlCanonicalPointers } from "../session-timing-source.ts";
 import { sqlSessionShareCheck, type ShareCheckVerdict } from "../session-share-check.ts";
 import { shareFenced } from "../session-share-fence.ts";
-import { parseVerifiedWorkspaces, plainWords, proveUploads, SHARE_CURSOR_PREFIX, SHARE_RESET_MARGIN_MS, sessionShareTranscript, shareFinalBackstopMs, shareReadSlots, type ShareTranscriptDeps } from "../session-share-transcript.ts";
+import { marksChildSession, parseVerifiedWorkspaces, plainWords, proveUploads, SHARE_CURSOR_PREFIX, SHARE_RESET_MARGIN_MS, sessionShareTranscript, shareFinalBackstopMs, shareReadSlots, type ShareTranscriptDeps } from "../session-share-transcript.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => cleanups.splice(0).forEach((f) => f()));
@@ -103,34 +103,80 @@ describe("what proves an upload", () => {
     expect(w.checks).toEqual(Array(2).fill({ ...TENANT, source: "claude", sessionId: "sess-1" }));
   });
 
-  test("an event says whether it is plain words; reasoning, tool calls and other agents' messages are not", async () => {
-    const kindOf = async (...payloads: Record<string, unknown>[]) => {
-      const w = world();
-      for (const [i, payload] of payloads.entries()) await w.put({ batchId: `batch-${i}`, payload });
-      const r = await w.read(KEY);
-      if (!r.eligible) throw new Error(r.reason);
-      return r.events.map((e) => e.contentKind);
-    };
-    expect(await kindOf({ kind: "text" }, { kind: "text", role: "assistant" }, { kind: "thinking", role: "assistant" }, { kind: "tool_use", role: "assistant" }, {}))
-      .toEqual(["text", "text", "other", "other", "other"]);
-    const text = { role: "user", kind: "text", text: "hi" };
+  const HUMAN = { kind: "text", role: "user", origin_kind: "human" }, AGENT = { kind: "text", role: "assistant" };
+  const kindsOf = async (...payloads: Record<string, unknown>[]) => {
+    const w = world();
+    for (const [i, payload] of payloads.entries()) await w.put({ batchId: `batch-${i}`, payload });
+    const r = await w.read(KEY);
+    if (!r.eligible) throw new Error(r.reason);
+    return r.events.map((e) => e.contentKind);
+  };
+
+  test("an event says whether it is plain words; reasoning, tool calls and messages nobody is known to have typed are not", async () => {
+    expect(await kindsOf(HUMAN, AGENT, { ...AGENT, kind: "thinking" }, { ...AGENT, kind: "tool_use" }, {}, { kind: "text" }, { ...AGENT, is_sidechain: true }))
+      .toEqual(["text", "text", "other", "other", "other", "other", "other"]);
     const is = (payload: unknown, kind = "session_event") => plainWords({ kind, payload });
-    expect([is(text), is({ ...text, origin_kind: "human" }), is({ ...text, role: "assistant" })]).toEqual([true, true, true]);
-    for (const over of [{ kind: "tool_result" }, { kind: "TEXT" }, { kind: undefined }, { role: "tool_result" }, { role: "system" }, { role: undefined },
-      { origin_kind: "peer" }, { origin_kind: "task-notification" }, { origin_kind: "new" }, { control_kind: "command" }, { is_meta: true }, { is_meta: 1 },
-      { is_sidechain: true }, { is_sidechain: true, role: "assistant", agent_id: "a" }, { role: "assistant", subagent_session_id: "s" }])
-      expect([over, is({ ...text, ...over })]).toEqual([over, false]);
-    for (const kind of ["history", "tool_call", "file_edit", "trajectory"]) expect(is(text, kind)).toBe(false);
-    for (const payload of [null, undefined, "text", [text]]) expect(is(payload)).toBe(false);
+    const human = { ...HUMAN, text: "hi" }, agent = { ...AGENT, text: "hi" };
+    expect([is(human), is(agent), is({ ...agent, origin_kind: "human" })]).toEqual(["user", "assistant", "assistant"]);
+    for (const off of [false, 0, "0", "false", "", null]) expect(is({ ...agent, is_sidechain: off, is_meta: off })).toBe("assistant");
+    for (const base of [human, agent])
+      for (const over of [{ kind: "tool_result" }, { kind: "TEXT" }, { kind: undefined }, { role: "tool_result" }, { role: "system" }, { role: undefined },
+        { text: undefined }, { text: ["hi"] }, { origin_kind: "peer" }, { origin_kind: "task-notification" }, { origin_kind: "new" }, { origin_kind: 1 },
+        { control_kind: "command" }, { is_meta: true }, { is_meta: 1 }, { subagent_session_id: "s" },
+        // With and without the agent's id: one adapter sets only the flag.
+        { is_sidechain: true }, { is_sidechain: 1 }, { is_sidechain: "true" }, { is_sidechain: "yes" }, { is_sidechain: true, agent_id: "a" }])
+        expect([over, is({ ...base, ...over })]).toEqual([over, null]);
+    for (const origin_kind of [undefined, null, ""]) expect(is({ ...human, origin_kind })).toBeNull();
+    for (const kind of ["history", "tool_call", "file_edit", "trajectory"]) expect(is(human, kind)).toBeNull();
+    for (const payload of [null, undefined, "text", [human]]) expect(is(payload)).toBeNull();
+  });
+
+  test("text a program put in is not plain words, even under a human origin", () => {
+    const is = (text: string) => plainWords({ kind: "session_event", payload: { ...HUMAN, text } });
+    for (const text of ["This session is being continued from a previous conversation that ran out of context. Summary: x",
+      "Another Claude session sent a message:\n[via Agent Relay \u2014 from @a \u00b7 ref 1]\nhi", "Held peer message from a",
+      "[Agent Relay native input \u2014 from @a]\nhi", "note\n[via Agent Relay \u2014 from @a to @b \u00b7 message 1]\nhi",
+      "<command-name>/x</command-name>", "<local-command-stdout>x</local-command-stdout>", " <system-reminder>x</system-reminder>", "<task-notification>x"])
+      expect([text, is(text)]).toEqual([text, null]);
+    for (const text of ["Continue the previous conversation", "How does Agent Relay deliver a message?", "<div> is not centred"]) expect(is(text)).toBe("user");
+  });
+
+  test("a session without a person's words has none of the assistant's either: it can be a subagent's", async () => {
+    // As a Codex child thread is stored: the parent's prompt and the child's answer, with nothing that says so.
+    expect(await kindsOf({ kind: "text" }, AGENT)).toEqual(["other", "other"]);
+    expect(await kindsOf({ ...HUMAN, origin_kind: "peer" }, AGENT)).toEqual(["other", "other"]);
+    expect(await kindsOf(AGENT, HUMAN)).toEqual(["text", "text"]);
+    // The same answer on every page.
+    const w = world();
+    await w.put({ payload: AGENT });
+    await w.put({ batchId: "batch-2", payload: HUMAN });
+    const first = await w.read({ ...KEY, limit: 1 });
+    if (!first.eligible) throw new Error(first.reason);
+    const second = await w.read({ ...KEY, limit: 1, cursor: first.nextCursor! });
+    expect([first, second].map((r) => r.eligible && r.events.map((e) => e.contentKind))).toEqual([["text"], ["text"]]);
+  });
+
+  test("a catalog record that names a parent or a subagent kind marks the whole session", async () => {
+    const is = (payload: unknown, kind = "session") => marksChildSession({ kind, payload });
+    const facts = (v: unknown) => ({ lifecycle_json: JSON.stringify(v) });
+    for (const payload of [{ session_kind: "subagent" }, facts({ parent_session_id: "p" }), { lifecycle_json: "{" }, { lifecycle_json: "null" }]) expect([payload, is(payload)]).toEqual([payload, true]);
+    for (const payload of [null, "x", {}, { session_kind: null, lifecycle_json: null }, { session_kind: "", ...facts({ pinned: true, forked_from_session_id: "f" }) }]) expect(is(payload)).toBe(false);
+    expect(is({ session_kind: "subagent" }, "session_event")).toBe(false);
+    const w = world();
+    await w.put({ payload: HUMAN });
+    await w.put({ batchId: "batch-2", payload: facts({ parent_session_id: "p" }), stored: (r) => ({ ...r, kind: "session" }) });
+    const r = await w.read(KEY);
+    expect(r.eligible && [...new Set(r.events.map((e) => e.contentKind))]).toEqual(["other"]);
   });
 
   test("an id stored twice is plain words only if both copies are", async () => {
     for (const [first, second] of [["tool_use", "text"], ["text", "tool_use"], ["text", "text"]]) {
       const w = world();
-      await w.put({ payload: { kind: first } });
-      await w.put({ batchId: "batch-2", payload: { kind: second }, stored: (r) => ({ ...r, record_id: "batch-1-0", revision: 2 }) });
+      await w.put({ batchId: "batch-0", payload: HUMAN });
+      await w.put({ payload: { ...AGENT, kind: first } });
+      await w.put({ batchId: "batch-2", payload: { ...AGENT, kind: second }, stored: (r) => ({ ...r, record_id: "batch-1-0", revision: 2 }) });
       const r = await w.read(KEY);
-      expect(r.eligible && [...new Set(r.events.map((e) => e.contentKind))]).toEqual([first === second ? "text" : "other"]);
+      expect(r.eligible && [...new Set(r.events.filter((e) => e.actorRole === "assistant").map((e) => e.contentKind))]).toEqual([first === second ? "text" : "other"]);
     }
   });
 

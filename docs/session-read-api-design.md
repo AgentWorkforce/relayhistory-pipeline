@@ -632,11 +632,19 @@ workspace and user come only from the token.
 Events are oldest first; every name, role, tool and content field can be null. They carry no user, machine, project or file-list field; the text itself is as ingest
 stored it, after the ingest scrub, and can name any of them.
 
-`contentKind` is always there. `text` means plain words between the person and the assistant. Everything else, and anything
-the stored line does not settle, is `other`: reasoning, tool calls and results (stored under the assistant's role, and
-told apart only by the capture client's own `kind`), a subagent's, another agent's or the harness's messages, the prompt
-log, and lines from clients that send no `kind`. A user message from a client that records no origin is still `text`, so
-it can be one that a program typed. A public link uses it to choose what people without an account may see.
+`contentKind` is always there. `text` means plain words between the person and the assistant. A public link uses it to choose
+what people without an account may see, so everything else, and anything the stored lines do not settle, is `other`:
+
+- reasoning, tool calls and results (stored under the assistant's role, told apart only by the capture client's own `kind`),
+  the prompt log, and lines from clients that send no `kind`;
+- a user message without a recorded `human` origin. Today only Claude Code's lines record one;
+- any sidechain line or line with another origin, whatever its role;
+- a compaction summary, a message Agent Relay delivered and a harness's wrapper, recognised by how the text begins (an Agent
+  Relay header anywhere in it), whatever origin was recorded;
+- every event of a session whose catalog record says it is a subagent's, and of a session without a single `text` message of
+  the person. A Codex child thread carries no mark of its own, so the second rule is what covers it.
+
+A `human` origin is what the harness recorded. A program that types into a harness's own input can still get it.
 
 | Answer | When |
 | --- | --- |

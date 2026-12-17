@@ -24,7 +24,6 @@
  * Never used here: the search index, buffered rows, stored titles, summaries or analysis. They are not bound to the
  * proven bytes, so they are stated as not available.
  */
-import { messageOrigin, messageSubagent } from "../../packages/pipeline/src/lib/pipeline/message-origin.ts";
 import { deliveryMachine } from "../../packages/pipeline/src/lib/pipeline/relayhistory-projection.ts";
 import { LEGACY_EXPORT_ORIGIN_ID } from "../shared/legacy-export-machine.ts";
 import { neonDerivedManifest } from "../shared/never-in-neon.ts";
@@ -101,19 +100,48 @@ const sharedEvent = (e: ShapedEvent, contentKind: SharedEvent["contentKind"]): S
   toolName: e.toolName, toolStatus: e.toolStatus, content: e.content, contentTruncated: e.contentTruncated, contentKind,
 });
 
+/** A flag the client left out or stored as false. Any other value counts as set. */
+const unset = (v: unknown) => v === undefined || v === null || v === false || v === 0 || v === "" || v === "0" || v === "false";
+
 /**
- * Is this stored record plain words between the person and the assistant? The capture client stores reasoning, tool calls
- * and tool results as session events too, under the assistant's role, and tells them apart only in its own payload field
- * `kind`, which the projected event does not carry. Nor are a subagent's, another agent's or the harness's own messages
- * the person's words. The prompt log (`history`) names no author, so it is "other" as well.
+ * Text a program put into the conversation, by how it begins, whatever origin was recorded: a compaction summary, which the
+ * client stores as an ordinary user message, a message another session sent, or a harness's wrapper. An Agent Relay header
+ * counts anywhere, because a delivery can have a line in front of it.
  */
-export function plainWords(record: { kind: string; payload?: unknown }): boolean {
+const INJECTED = /^\s*(?:This session is being continued from a previous conversation|Another Claude session sent a message|Held peer message|<(?:command-|local-command-|bash-|system-reminder|task-notification|teammate-message|user-prompt-submit-hook))|\[(?:via Agent Relay|Agent Relay native input)\b/iu;
+
+/**
+ * Whose plain words is this stored record: the person's, the assistant's, or (null) neither, or not known? The capture client
+ * stores reasoning, tool calls and tool results as session events too, under the assistant's role, and tells them apart only
+ * in its own payload field `kind`, which the projected event does not carry. The person's words need a recorded human
+ * origin: most harnesses record none, and then a program may have typed them. A sidechain, or any other origin, is neither's,
+ * whatever the role. The prompt log (`history`) names no author.
+ */
+export function plainWords(record: { kind: string; payload?: unknown }): "user" | "assistant" | null {
   const p = record.payload;
-  if (record.kind !== "session_event" || !p || typeof p !== "object" || Array.isArray(p)) return false;
-  const payload = p as Record<string, unknown>;
-  if (payload.kind !== "text" || (payload.role !== "user" && payload.role !== "assistant")) return false;
-  const origin = messageOrigin(record.kind, payload);
-  return (origin === null || origin === "human" || origin === "agent") && messageSubagent(record.kind, payload) === null;
+  if (record.kind !== "session_event" || !p || typeof p !== "object" || Array.isArray(p)) return null;
+  const { kind, role, text, origin_kind: origin, is_sidechain, is_meta, control_kind, subagent_session_id } = p as Record<string, unknown>;
+  if (kind !== "text" || (role !== "user" && role !== "assistant") || typeof text !== "string" || INJECTED.test(text)) return null;
+  if (![is_sidechain, is_meta, control_kind, subagent_session_id].every(unset)) return null;
+  if (origin === "human") return role;
+  return role === "assistant" && unset(origin) ? role : null;
+}
+
+/**
+ * Does this stored record say that the session is itself a subagent's? Only a catalog record (`session`) can, and not every
+ * child has one: a Codex child thread's own lines look like any session's. So a session without any words of a person is
+ * treated as a child as well.
+ */
+export function marksChildSession(record: { kind: string; payload?: unknown }): boolean {
+  const p = record.payload;
+  if (record.kind !== "session" || !p || typeof p !== "object") return false;
+  const { session_kind, lifecycle_json: facts } = p as Record<string, unknown>;
+  if (typeof session_kind === "string" && /subagent/iu.test(session_kind)) return true;
+  if (unset(facts)) return false;
+  try {
+    const parsed: unknown = JSON.parse(String(facts));
+    return !parsed || typeof parsed !== "object" || !unset((parsed as Record<string, unknown>).parent_session_id);
+  } catch { return true; } // Present and unreadable: not known to be a session of its own.
 }
 
 export type ShareTranscriptResult =
@@ -224,16 +252,19 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
     if (before) return { eligible: false, reason: before };
 
     const uploads = proveUploads(workspaceId, userId, sessionId);
-    const words = new Map<string, boolean>();
+    const words = new Map<string, ReturnType<typeof plainWords>>();
+    let child = false;
     const proof: UploadProof = {
       // The pointer lookup also answers to a session's physical id; the read itself takes only the canonical one.
       pointers(pointers) { if (pointers.some((p) => p.session_id !== sessionId)) throw new NoSuchSession(); uploads.pointers(pointers); },
       parts(parts) {
         uploads.parts(parts);
-        // By event id, as the projection builds it. An id stored more than once is text only if every copy is.
+        // By event id, as the projection builds it. An id stored more than once is text only if every copy is, in one role.
         for (const r of parts.flatMap((p) => p.records)) {
           const id = `${deliveryMachine(workspaceId, r.origin_id)}:${r.record_id}`;
-          words.set(id, words.get(id) !== false && plainWords(r));
+          const role = plainWords(r);
+          words.set(id, words.has(id) && words.get(id) !== role ? null : role);
+          child ||= marksChildSession(r);
         }
         oldestMs = NaN;
         for (const [i, r] of parts.flatMap((p) => p.records).entries()) {
@@ -251,6 +282,7 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
     };
     const attempt = async (mayRetry: boolean) => {
       words.clear();
+      child = false;
       let generation = "", read: CanonicalIdentity | undefined, release: (() => void) | undefined, work: Promise<unknown> = Promise.resolve(), over = false;
       try {
         const page = await canonicalEventPage({
@@ -319,8 +351,10 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
     }
     if (!result.eligible) return result;
     const { page, generation } = result;
+    // The whole session is read for every page, so this does not depend on the page.
+    const personal = !child && [...words.values()].includes("user");
     return {
-      eligible: true, generation, events: page.events.map((e) => sharedEvent(e, words.get(e.eventId) ? "text" : "other")),
+      eligible: true, generation, events: page.events.map((e) => sharedEvent(e, personal && words.get(e.eventId) ? "text" : "other")),
       nextCursor: page.nextCursor === null ? null : SHARE_CURSOR_PREFIX + page.nextCursor.slice(CANONICAL_CURSOR_PREFIX.length),
     };
   };
