@@ -54,6 +54,20 @@ Guard obligations on the pipeline side:
 - **Timeouts.** The migrator sets none. The guard sets `lock_timeout = '5s'` and
   `statement_timeout = '120s'` on the connection before calling `runMigrations`, so
   the advisory-lock acquire is bounded too. The guard takes no second advisory lock.
+- **Deadlock retry is bounded.** The only retry in the migrator is for a role-check
+  or verify step's own transaction that loses a deadlock (`40P01`):
+  `ROLE_CHECK_DEADLOCK_ATTEMPTS = 3` attempts, sleeping 1s and then 2s between them.
+  Each failed attempt rolls the whole transaction back, so nothing is half-applied;
+  a retry happens only for `40P01` after that rollback succeeds, and any other error,
+  or a failed rollback, stops the run.
+  It runs on the same client under the same advisory lock, never re-runs an earlier
+  schema step, `beforeWrite` or the claim, and rethrows after the third attempt. With
+  the guard's timeouts, the worst case for that step is three attempts of at most
+  `statement_timeout` each, plus 3s of sleep.
+- **Connection cleanup.** The guard calls `release()` on its connection. A dedicated
+  `pg.Client` has `end()`, not `release()`, so the adapter wraps it with a `release()`
+  that calls `end()` exactly once on every path, including a refusal before the claim
+  and a failure after it.
 - **No other entry points.** No CLI `--plan`, `inspectMigrations` or manual SQL against
   the clone.
 
@@ -82,7 +96,10 @@ A snapshot restore keeps staging's ownership, so the agreed design is:
   - a clone-bound rotation;
   - removal of inherited auth paths;
   - session isolation;
-  - separate vault, IAM and network policy.
+  - separate vault, IAM and network policy;
+  - the clone database's actual ACL, with no `TEMP` granted to `PUBLIC` (a database
+    created with default privileges grants it, and the runtime-role check then refuses
+    with `runtime_role_unsafe`).
 
   No cross-environment credential tests.
 
