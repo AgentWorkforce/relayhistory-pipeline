@@ -15,7 +15,8 @@
  *   4. The refusals again, then the live pointers once more: still the proven generation. Only then does a byte leave.
  * The refusals also read the S3 ledger's fence, which a deselection or reset reaches before SQL. They do so whatever
  * INGEST_LEDGER says in this process: it cannot see ingest's own setting, and a wrong `sql` must not hide a withdrawal.
- * The promise, per request: no page is served if the withdrawal was recorded before that request's final check.
+ * The promise, per request: no page is served if the withdrawal was recorded before that request's final check looked
+ * for it.
  *
  * What the proof cannot see is how a user signed in when a line was uploaded: that is an operator's finding per
  * workspace, hence READ_API_SHARE_VERIFIED_WORKSPACES, empty by default, with no "all".

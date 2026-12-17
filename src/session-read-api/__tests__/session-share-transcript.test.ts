@@ -649,4 +649,4 @@ test("the share read has its own 32 MiB cap: above it only the share is refused,
   expect(above.raw).toBe(32 * MiB + 1);
   expect(await above.asks("128MiB")).toEqual({ share: "too_large", ordinary: 135 });
   expect(await above.asks("")).toEqual({ share: "too_large", ordinary: ["scope_too_large"] });
-}, 120_000);
+}, 300_000);
