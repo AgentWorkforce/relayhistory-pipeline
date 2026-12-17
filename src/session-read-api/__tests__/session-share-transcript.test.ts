@@ -607,3 +607,46 @@ test("as service-canonical.ts wires it: the read, the generation and the fence a
   await s3Ledger(store, "96bulls").setSessionUploads({ tenant: TENANT, originId: "origin-1", sessions: [["claude", "sess-1"]], enabled: false });
   expect(await read(KEY)).toEqual(refused("not_found"));
 });
+
+test("the share read has its own 32 MiB cap: above it only the share is refused, and a lower operator setting still holds", async () => {
+  const MiB = 1024 * 1024, env = { RELAYHISTORY_SELFHOST_READ_API: "true", LOCKER_PROVIDER: "fs", LOCKER_BUCKET: "b", PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls", READ_API_CANONICAL_DEADLINE_MS: "60000" };
+  /** One session of 135 lines in four uploads, the last line `pad` letters long. Short words, since a long run of one letter is scrubbed; below the 256 KiB a stored line keeps. */
+  const stored = async (pad: number) => {
+    const root = mkdtempSync(join(tmpdir(), "share-cap-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const { store, provider, bucket } = buildLockerStore({ ...env, LOCKER_FS_ROOT: root });
+    let m: Awaited<ReturnType<typeof writeBatchObjects>>["manifests"][number] | undefined;
+    for (const [n, lines] of [33, 34, 34, 34].entries()) {
+      const p = await prepareDelivery(TENANT, await batch(Array.from({ length: lines }, (_, i) => {
+        const r = record({ record_id: `r-${n}-${i}` });
+        return { ...r, payload: { ...(r.payload as object), text: "a b ".repeat(62_500).slice(0, n === 3 && i === 33 ? pad : 250_000) } };
+      })));
+      m = (await writeBatchObjects({ store, keyRoot: "96bulls", sleep: async () => {} }, { ...TENANT, originId: "origin-1", batchDigest: p.batchDigest, records: p.records })).manifests[0]!;
+    }
+    const id = canonicalManifestIdentity(m!.manifest);
+    const row = { org_id: "org-a", workspace_id: "ws-a", harness: "claude", session_id: id.sessionId, machine_id: id.machineId, user_id: "user-1", storage_provider: provider, bucket,
+      manifest_key: m!.key, content_sha256: m!.manifest.raw.content_sha256, raw_format: "ndjson", revision: m!.manifest.revision, deleted_at: null };
+    const asks = async (scopeBytes: string) => {
+      const canonical = (await serviceCanonicalDeps({ ...env, LOCKER_FS_ROOT: root, READ_API_CANONICAL_SCOPE_BYTES: scopeBytes }, async (_o, _w, work) => work({ query: async () => ({ rows: [row] as never[] }) })))!;
+      const share = await sessionShareTranscript({ check: async () => "eligible", fenced: canonical.shareFenced!, verifiedWorkspaces: parseVerifiedWorkspaces("org-a/ws-a"), ...canonical.share })({ ...KEY, limit: 1 });
+      const ordinary = await canonical.events.source({ orgId: "org-a", workspaceId: "ws-a", source: "claude", sessionId: "sess-1" }, new AbortController().signal)
+        .then((r) => r.rows.filter((x) => x.table === "convergence_events").length, (e) => e.details);
+      return { share: share.eligible ? "served" : share.reason, ordinary };
+    };
+    return { raw: m!.manifest.raw.raw_bytes as number, asks };
+  };
+  const exact = 32 * MiB - (await stored(0)).raw;
+  expect(exact).toBeGreaterThan(0);
+  expect(exact).toBeLessThan(250_000);
+
+  const at = await stored(exact);
+  expect(at.raw).toBe(32 * MiB);
+  expect(await at.asks("")).toEqual({ share: "served", ordinary: 135 });
+  expect(await at.asks("128MiB")).toEqual({ share: "served", ordinary: 135 });
+  expect(await at.asks("16MiB")).toEqual({ share: "too_large", ordinary: ["scope_too_large"] });
+
+  const above = await stored(exact + 1);
+  expect(above.raw).toBe(32 * MiB + 1);
+  expect(await above.asks("128MiB")).toEqual({ share: "too_large", ordinary: 135 });
+  expect(await above.asks("")).toEqual({ share: "too_large", ordinary: ["scope_too_large"] });
+}, 300_000);

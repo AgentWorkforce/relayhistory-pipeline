@@ -636,7 +636,7 @@ stored it, after the ingest scrub, and can name any of them.
 | --- | --- |
 | `not_found`, `not_owner`, `multiple_owners` | as share-check, from the same function (basis `objects` with the S3 ledger: every refusal above, and the live pointers' users). Also `not_found`: the caller withdrew the session in the S3 ledger's fence, the id is only an alias of the one the pointer carries (also the cut form of a long id), or a manifest does not name it as the original id ("Names", below) |
 | `unverifiable_origin` | a stored line does not prove that the caller uploaded it: a courier or backfill object, a relay turn, the legacy export, a line from another origin |
-| `too_large` | over `READ_API_CANONICAL_SCOPE_BYTES` or another read bound |
+| `too_large` | over 32 MiB of raw lines, over a lower `READ_API_CANONICAL_SCOPE_BYTES`, or over another read bound |
 | `workspace_not_verified` | the workspace is not in `READ_API_SHARE_VERIFIED_WORKSPACES` |
 | 400 | a malformed cursor, or one from another session or route |
 | 409 `share_generation_changed` | the session changed since the cursor was issued, or twice while its first page was read: start again without a cursor |
@@ -650,8 +650,11 @@ session if one differs. It runs before lines are folded, so a superseded line co
 **The decision point.** The refusals run before the read and again after it. Then the live pointers are read once
 more and must still name the proven generation, so that last check judged exactly the lines on the page. A
 change is a 409. The promise, per request: **no page is served if the withdrawal was recorded before that request's
-final check.** One recorded after it can miss that page, like a response already on its way, and stops the next
-request; several pods, or several readers, can each have one such request in flight. The last refusals and the pointer
+final check looked for it.** Recorded means committed in SQL, or written to the S3 ledger's fence; having been asked
+for, or having begun, is not enough. A page never waits for a withdrawal that is still open, so until it is recorded
+pages can still be served, possibly several: every request whose final check comes first, on any pod and for any
+reader. Once it is recorded, only a request already past that check can still answer with a page, and every later
+check refuses. The last refusals and the pointer
 read share one 3 s limit, then 503 (the read's slot stays taken until those lookups end; a connection that never answers is given up after the sum of all their limits, 30 s by default), so a page cannot leave long after the check that allowed it.
 
 With the S3 ledger a deselection or reset reaches
@@ -711,8 +714,11 @@ session, with eight waiting (three per session), and fails the rest (503). Waiti
 and ends when the reader disconnects; a read past its deadline keeps its slot until its work has ended. The limit is
 per pod, not shared between pods. The first refusals run before a read has its slot; the ones after it, also after a failed read, keep it.
 
+A share read never takes more than 32 MiB of raw lines, also where `READ_API_CANONICAL_SCOPE_BYTES` allows other reads
+more; a larger session is `too_large` here and nowhere else. A lower value of that setting applies to shares too.
+
 Give the pod a memory limit of at least 1.5 GiB with the default `READ_API_CANONICAL_SCOPE_BYTES` (32 MiB), or at least
-1 GiB with 16 MiB. A 512 MiB pod must not serve this route. `/events`, timing and turns use the same bound and have no
+1 GiB with 16 MiB; with a higher value, size it for the other reads. A 512 MiB pod must not serve this route. `/events`, timing and turns use the same bound and have no
 such limit, so a busy service needs more. A remote object store adds its own latency to the 3 s default deadline.
 Set `READ_API_CANONICAL_PIN_LAGGING_POINTER=true`: without it, reads of a session that is still uploading are often a 503.
 
