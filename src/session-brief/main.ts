@@ -9,6 +9,7 @@ import { log } from "../shared/log.ts";
 import { analyticsConfig, analyticsCounterFields, createAnalyticsSink } from "../shared/analytics-config.ts";
 import { briefConfig, modelFetch, modelKey, modelResponsesUrl } from "./config.ts";
 import { createAnalysisTransport } from "./engine/transport.ts";
+import { verifyBriefFence } from "./erase-fence.ts";
 import { briefTick } from "./worker.ts";
 import { canonicalBriefInputFromEnv } from "./canonical-input.ts";
 import { briefCollectorFetch } from "./analytics-transport.ts";
@@ -49,6 +50,8 @@ await runWorker({
   stages: [],
   ownLocker: true,
   handlers: () => ({}),
+  // Fenced: no start, no /readyz 200 and no tick while the operator erase fence cannot be decided.
+  ...(config.eraseFenceEnforced ? { prerequisite: (db) => verifyBriefFence(db.pool) } : {}),
   tick: async (db, now) => {
     await tick(db, now);
   },

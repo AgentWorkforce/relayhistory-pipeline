@@ -74,6 +74,12 @@ export interface WorkerOptions {
   tick?: (db: HoopDb, now: Date, bindings: Record<string, string | undefined>) => Promise<void>;
   /** Runs once after the schema check, before the worker reports ready; a throw refuses startup. */
   startup?: (db: HoopDb) => Promise<void>;
+  /**
+   * A condition this worker needs for every claim. Checked once at startup (a throw refuses startup, as
+   * `startup` does), then with the schema check on every /readyz probe and before every claim (a throw is
+   * not ready, and nothing is claimed until it passes again). Absent: nothing extra runs.
+   */
+  prerequisite?: (db: HoopDb) => Promise<void>;
   /** Bounded best-effort flushes (product analytics) run with the telemetry shutdown, before the exit. */
   onShutdown?: () => Promise<void>;
   /**
@@ -241,7 +247,8 @@ export function traced(
  *                 the last WORKER_UNHEALTHY_AFTER_FAILURES ticks; 503 otherwise.
  *   GET /readyz   200 once HoopDb answers, the schema ledger is complete and the
  *                 Worker role validation is PASS for this image's generation
- *                 (re-read on every probe, so a failed later validation turns it 503).
+ *                 (re-read on every probe, so a failed later validation turns it 503),
+ *                 and the worker's own prerequisite, where it has one, holds.
  *                 A GCS workload (LOCKER_PROVIDER=gcs or WORKER_DATA_PATH_PROBE=1)
  *                 also requires the data-path settings and refuses HMAC keys.
  *   GET /datapathz  the data-path verdict alone. Unarmed on the S3 default.
@@ -417,6 +424,17 @@ export function workerAdapterEntry(
   return { runtime: ["workers"], ...(opts.searchBackends ? { search: opts.searchBackends } : {}) };
 }
 
+/** WorkerOptions.prerequisite as a live check; a failure is logged by code. */
+async function prerequisiteMet(opts: Pick<WorkerOptions, "prerequisite">, db: HoopDb): Promise<boolean> {
+  try {
+    await opts.prerequisite?.(db);
+    return true;
+  } catch (err) {
+    log.warn("worker prerequisite not met", errorFields(err));
+    return false;
+  }
+}
+
 export async function runWorker(opts: WorkerOptions): Promise<never> {
   // Fail closed on a mis-set adapter selection (docs/search-and-runtime-adapters.md).
   // Unset (every current install) resolves to postgres + workers: no change.
@@ -445,9 +463,11 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
   // refusal, e.g. Shared Key disabled or a missing Storage Blob Data Contributor role). No-op on other providers.
   await assertLockerAzureReady(opts.service, "read-write");
   await opts.startup?.(db);
+  await opts.prerequisite?.(db);
   // Live on every /readyz probe and before every claim: ledger, marker AND phase 2 now.
   health.schemaReady = async () =>
-    (await schemaVerdict(expected, (work) => inTransaction(db, work))).ok;
+    (await schemaVerdict(expected, (work) => inTransaction(db, work))).ok &&
+    (await prerequisiteMet(opts, db));
   clearInterval(startupBeat);
   const rawQueue = postgresPipelineQueue(db);
   let current: StageMessage | undefined;
