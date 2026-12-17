@@ -15,7 +15,7 @@ import {
   takeBriefEraseGate,
 } from "../erase-fence.ts";
 import { asRole, database, hoopDb } from "./harness.ts";
-import { SUMMARY_FENCE_READER, keyOf, type Key } from "./erase-fence-support.ts";
+import { keyOf, type Key } from "./erase-fence-support.ts";
 
 setDefaultTimeout(120_000);
 let db: PGlite;
@@ -153,11 +153,13 @@ describe("fails closed", () => {
 
   test("a role that cannot read the fences, or whose reads a row policy would silently empty", async () => {
     const gate = () => asRole(db, "service_role", null, () => briefFencedTransaction(pool, takeBriefEraseGate));
+    const reader = "EXECUTE ON FUNCTION sessions.summary_write_fenced_v1(text,text,text,text[])";
+    await db.exec(`REVOKE ${reader} FROM service_role`);
     expect(await fault(gate())).toBe("brief_erase_fence_fences_unreadable");
     await db.exec("CREATE ROLE fence_probe; GRANT USAGE ON SCHEMA sessions TO fence_probe; GRANT SELECT ON sessions.session_erasure_fences TO fence_probe");
     expect(await fault(asRole(db, "fence_probe", null, () => briefFencedTransaction(pool, takeBriefEraseGate)))).toBe("brief_erase_fence_fences_unreadable");
     // With the summary cutover's reader the runtime role can decide.
-    await db.exec(SUMMARY_FENCE_READER);
+    await db.exec(`GRANT ${reader} TO service_role`);
     expect(await gate()).toBe("definer");
     await fence(keyOf("definer"));
     expect(await asRole(db, "service_role", null, () => caught(check(keyOf("definer"))))).toBeInstanceOf(BriefSessionErased);
