@@ -56,7 +56,11 @@ export function worker(sql: Sql, db: HoopDb) {
     sql.query("UPDATE sessions.session_brief_wakeups SET due_at = now() - interval '1 second' WHERE session_id=$1", [key.sessionId]);
   const tick = (config: Partial<BriefConfig> = { eraseFenceEnforced: true }) =>
     briefTick({ reader: mapReader(manifests), store, transport: model, config: testConfig({ throttleSeconds: 0, ...config }) })(db, new Date());
-  return { model, upload, due, tick };
+  /** The canonical-mode housekeeping alone (the parked re-arms): with no model, nothing is claimed. */
+  const housekeep = (config: Partial<BriefConfig> = {}) =>
+    briefTick({ reader: mapReader(manifests), store, transport: null, canonicalInput: () => Promise.reject(new Error("not used")),
+      config: testConfig({ throttleSeconds: 0, eraseFenceEnforced: true, ...config }) })(db, new Date());
+  return { model, upload, due, tick, housekeep };
 }
 
 const erased = (k: Key) => [k.orgId, k.workspaceId, k.harness, k.sessionId];

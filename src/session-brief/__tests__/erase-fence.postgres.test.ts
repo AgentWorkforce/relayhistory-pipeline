@@ -11,7 +11,8 @@ import { join } from "node:path";
 import type { HoopDb } from "../../shared/db.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
 import { SessionAnalysisProviderError } from "../engine/transport.ts";
-import { armWakeup } from "../store.ts";
+import { gatedBriefQueueWrite } from "../erase-fence.ts";
+import { armWakeup, claimWakeups } from "../store.ts";
 import { NOTHING, SUMMARY_FENCE_READER, WINDOW, eraseBegin, erasePurge, keyOf, residue, worker, type Key } from "./erase-fence-support.ts";
 
 setDefaultTimeout(180_000);
@@ -142,10 +143,10 @@ describe.skipIf(!url)("session brief and operator erase on actual PostgreSQL", (
   const writesBrief = (t: string) => t.includes("INSERT INTO sessions.session_briefs") || t.includes("UPDATE sessions.session_briefs");
 
   /** Publish first: the erase waits for the held commit, then removes what it committed. */
-  async function publishFirst(id: string, prepare: (s: ReturnType<typeof setup>, k: Key) => Promise<void>, outcome: string) {
+  async function publishFirst(id: string, prepare: (s: ReturnType<typeof setup>, k: Key) => Promise<void>, outcome: string, write = writesBrief) {
     const s = setup(), k = keyOf(id);
     await prepare(s, k);
-    const at = holdCommitAfter(writesBrief);
+    const at = holdCommitAfter(write);
     const tick = s.tick();
     await within(at.reached, "publish commit");
     const c = await eraser();
@@ -202,6 +203,20 @@ describe.skipIf(!url)("session brief and operator erase on actual PostgreSQL", (
   test("a reused brief: both orders", async () => {
     await publishFirst("reused-publish", briefed, "reused");
     await eraseFirst("reused-erase", briefed, gateNumber(2), "erased");
+  });
+  const finishes = (t: string) => t.includes("DELETE FROM sessions.session_brief_wakeups") && t.includes("generation = $6");
+  const reschedules = (t: string) => t.includes("last_error = coalesce(");
+  const retryable = async (s: ReturnType<typeof setup>, k: Key) => {
+    await s.upload(k);
+    s.model.next.push(new SessionAnalysisProviderError("model_rate_limited", true));
+  };
+  test("finishing the wakeup: both orders", async () => {
+    await publishFirst("finish-first", fresh, "generated", finishes);
+    await eraseFirst("finish-erase", fresh, gateNumber(4), "generated");
+  });
+  test("rescheduling a retryable failure: both orders", async () => {
+    await publishFirst("retry-first", retryable, "retrying", reschedules);
+    await eraseFirst("retry-erase", retryable, gateNumber(3), "retrying");
   });
   test("admission, erase first: the model is never called", async () => {
     const s = await eraseFirst("admit-erase", fresh, gateNumber(2), "erased");
@@ -346,6 +361,76 @@ describe.skipIf(!url)("session brief and operator erase on actual PostgreSQL", (
     expect(await residue(owner as never, k)).toEqual(NOTHING);
   });
 
+  for (const [name, statement, nthGate, raised] of [
+    ["new input", "generation = w.generation + 1", 1, 1],
+    ["admission open", "SET due_at = now()", 2, 30],
+  ] as const)
+    test(`the parked wakeup re-arm (${name}): both orders`, async () => {
+      const s = setup();
+      const parked = async (id: string) => {
+        const k = keyOf(`${id}-${nthGate}`);
+        await s.upload(k);
+        expect(await s.tick({ eraseFenceEnforced: true, sessionDailyCap: 0 })).toEqual({ rate_limited: 1 });
+        if (nthGate === 1) await s.upload(k, { revision: 2, arm: false });
+        return k;
+      };
+      const state = async (k: Key) => (await owner.query<{ generation: string; soon: boolean }>(
+        "SELECT generation::text AS generation, due_at <= now() + interval '10 minutes' AS soon FROM sessions.session_brief_wakeups WHERE session_id=$1", [k.sessionId])).rows[0];
+      const rearm = () => s.housekeep({ sessionDailyCap: raised, idleSeconds: 60 });
+      const rearms = (t: string) => t.includes("rearmed AS") && t.includes(statement);
+
+      // Alone, it re-arms: the races below are about a real write.
+      const alone = await parked("park-alone");
+      const was = await state(alone);
+      await rearm();
+      expect(await state(alone)).toEqual({ generation: String(Number(was!.generation) + (nthGate === 1 ? 1 : 0)), soon: true });
+      await owner.query("DELETE FROM sessions.session_brief_wakeups WHERE session_id=$1", [alone.sessionId]);
+
+      const first = await parked("park-first");
+      const at = holdCommitAfter(rearms);
+      const run = rearm();
+      await within(at.reached, "re-arm commit");
+      const c = await eraser();
+      const begin = eraseBegin(c, first);
+      await blockedBy(pidOf(c), at.pid());
+      at.release();
+      await begin;
+      await c.query("COMMIT");
+      await run;
+      await purge(c, first);
+      expect(await residue(owner as never, first)).toEqual(NOTHING);
+
+      const second = await parked("park-second");
+      const point = holdAt(gateNumber(nthGate));
+      const late = rearm();
+      await within(point.reached, "re-arm begin");
+      await c.query("BEGIN");
+      await eraseBegin(c, second);
+      point.release();
+      await blockedBy(point.pid(), pidOf(c));
+      await c.query("COMMIT");
+      await late;
+      await purge(c, second);
+      expect(await residue(owner as never, second)).toEqual(NOTHING);
+    });
+
+  test("erased and uploaded again during the model call: nothing is recreated and the answer is dropped", async () => {
+    const s = setup(), k = keyOf("erase-again");
+    await s.upload(k);
+    s.model.during = async () => {
+      const c = await eraser();
+      await eraseBegin(c, k);
+      await c.query("COMMIT");
+      await purge(c, k);
+      await s.upload(k); // refused by the permanent fence, row by row
+      await s.upload(k, { revision: 2 });
+    };
+    expect(await s.tick()).toEqual({ erased: 1 });
+    expect(await residue(owner as never, k)).toEqual(NOTHING);
+    expect(await s.tick({ eraseFenceEnforced: true, sweepSeconds: 60 })).toEqual({});
+    expect(await residue(owner as never, k)).toEqual(NOTHING);
+  });
+
   test("a deletion and re-upload at the same revision, committed during the model call, makes the result stale", async () => {
     const s = setup(), k = keyOf("again");
     await s.upload(k);
@@ -356,5 +441,160 @@ describe.skipIf(!url)("session brief and operator erase on actual PostgreSQL", (
     expect(await s.tick()).toEqual({ stale: 1 });
     expect(await residue(owner as never, k)).toMatchObject({ briefs: 0, wakeups: 1, summaries: 0 });
     expect(await s.tick()).toEqual({ generated: 1 });
+  });
+
+  describe("one claim, one writer", () => {
+    /** A lease that has expired by the time anyone looks, so another worker may take it at any point. */
+    const LAPSED = { eraseFenceEnforced: true as const, leaseSeconds: 0 };
+    const locksClaim = (t: string) => t.startsWith("SELECT 1 FROM sessions.session_brief_wakeups");
+    const nth = (match: (t: string) => boolean, n: number) => {
+      let seen = 0;
+      return (t: string) => match(t) && ++seen === n;
+    };
+    /** What another worker runs to claim. */
+    const claim = () => gatedBriefQueueWrite(workers, (tx) => claimWakeups(tx, 5, 300));
+    const takeOver = async (k: Key) => {
+      const taken = await claim();
+      expect(taken.map((w) => w.sessionId)).toEqual([k.sessionId]);
+      return taken[0]!.leaseId;
+    };
+    const wakeup = async (k: Key) => (await owner.query<{ lease: string; attempts: number; error: string | null }>(
+      "SELECT lease_id::text AS lease, attempts, last_error AS error FROM sessions.session_brief_wakeups WHERE session_id=$1", [k.sessionId])).rows[0];
+    const briefs = async (k: Key) => (await owner.query<{ status: string; revision: string }>(
+      "SELECT status, revision::text AS revision FROM sessions.session_briefs WHERE session_id=$1", [k.sessionId])).rows;
+    const done = (k: Key) => owner.query("DELETE FROM sessions.session_brief_wakeups WHERE session_id=$1", [k.sessionId]);
+
+    for (const [name, prepare, which, outcome, kept] of [
+      ["a generated brief", fresh, 2, "stale", []],
+      ["a late final failure", failing, 2, "failed", []],
+      ["a reused brief", briefed, 1, "stale", [{ status: "ready", revision: "1" }]],
+    ] as const)
+      test(`${name}: taken over just before its ownership check, it writes nothing`, async () => {
+        const s = setup(), k = keyOf(`turnover-${outcome}-${which}`);
+        await prepare(s, k);
+        const point = holdAt(nth(locksClaim, which));
+        const tick = s.tick(LAPSED);
+        await within(point.reached, "ownership check");
+        const lease = await takeOver(k);
+        point.release();
+        expect(await tick).toEqual({ [outcome]: 1 });
+        expect(await briefs(k)).toEqual([...kept]);
+        // Its cleanup did not touch the new claim either.
+        expect(await wakeup(k)).toEqual({ lease, attempts: 2, error: null });
+        await done(k);
+      });
+
+    test("a takeover still committing: the publication waits for it, then writes nothing", async () => {
+      const s = setup(), k = keyOf("turnover-wait");
+      await s.upload(k);
+      const point = holdAt(nth(locksClaim, 2));
+      const tick = s.tick(LAPSED);
+      await within(point.reached, "ownership check");
+      const rival = await workers.connect();
+      await rival.query("BEGIN");
+      const taken = await claimWakeups(rival as never, 5, 300);
+      expect(taken).toHaveLength(1);
+      point.release();
+      await blockedBy(point.pid(), pidOf(rival));
+      await rival.query("COMMIT");
+      rival.release();
+      expect(await tick).toEqual({ stale: 1 });
+      expect(await briefs(k)).toEqual([]);
+      expect(await wakeup(k)).toMatchObject({ lease: taken[0]!.leaseId });
+      await done(k);
+    });
+
+    for (const [name, write, left] of [
+      ["publication", writesBrief, [{ status: "ready", revision: "1" }]],
+      ["admission", (t: string) => t.includes("INSERT INTO sessions.session_brief_attempts"), [{ status: "ready", revision: "1" }]],
+    ] as const)
+      test(`${name} checked and not yet committed: the expired claim cannot be taken`, async () => {
+        const s = setup(), k = keyOf(`turnover-held-${name}`);
+        await s.upload(k);
+        const at = holdCommitAfter(write);
+        const tick = s.tick(LAPSED);
+        await within(at.reached, `${name} commit`);
+        expect(await claim()).toEqual([]);
+        at.release();
+        expect(await tick).toEqual({ generated: 1 });
+        expect(await briefs(k)).toEqual([...left]);
+        expect(await wakeup(k)).toBeUndefined();
+      });
+
+    test("admission: taken over just before its ownership check, it spends nothing and never calls the model", async () => {
+      const s = setup(), k = keyOf("turnover-admit");
+      await s.upload(k);
+      const point = holdAt(nth(locksClaim, 1));
+      const tick = s.tick(LAPSED);
+      await within(point.reached, "ownership check");
+      const lease = await takeOver(k);
+      point.release();
+      expect(await tick).toEqual({ stale: 1 });
+      expect(s.model.requests).toEqual([]);
+      expect(await residue(owner as never, k)).toMatchObject({ briefs: 0, attempts: 0 });
+      expect(await wakeup(k)).toMatchObject({ lease });
+      await done(k);
+    });
+
+    for (const [name, prepare, statement, outcome] of [
+      ["finish", fresh, finishes, "generated"],
+      ["reschedule after a late retryable failure", retryable, reschedules, "retrying"],
+    ] as const)
+      test(`${name}: taken over just before it, the new claim is left alone`, async () => {
+        const s = setup(), k = keyOf(`turnover-${outcome}`);
+        await prepare(s, k);
+        const point = holdAt(statement);
+        const tick = s.tick(LAPSED);
+        await within(point.reached, name);
+        const lease = await takeOver(k);
+        point.release();
+        expect(await tick).toEqual({ [outcome]: 1 });
+        expect(await wakeup(k)).toEqual({ lease, attempts: 2, error: null });
+        await done(k);
+      });
+
+    test("no deadlock with an indexer that holds the directory row and then arms", async () => {
+      const s = setup(), k = keyOf("turnover-indexer");
+      await s.upload(k);
+      const point = holdAt((t) => t.includes("UPDATE sessions.session_directory"));
+      const tick = s.tick();
+      await within(point.reached, "directory write");
+      // Another machine's upload, in the indexer's order: directory, then wakeup.
+      const indexer = await owner.connect();
+      held.push(indexer);
+      await indexer.query(`${BOUNDS}; BEGIN`);
+      await indexer.query("UPDATE sessions.session_directory SET projected_at = now() WHERE session_id=$1", [k.sessionId]);
+      point.release();
+      await blockedBy(point.pid(), pidOf(indexer));
+      await armWakeup(indexer as never, k, WINDOW);
+      await indexer.query("COMMIT");
+      expect(await tick).toEqual({ generated: 1 });
+      // The new evidence keeps its wakeup, unleased.
+      expect(await wakeup(k)).toMatchObject({ lease: null, attempts: 0 });
+      await done(k);
+    });
+
+    test("no deadlock with the eraser and a claim queued behind it", async () => {
+      const s = setup(), k = keyOf("turnover-chain");
+      await s.upload(k);
+      const at = holdCommitAfter(writesBrief);
+      const tick = s.tick(LAPSED);
+      await within(at.reached, "publish commit");
+      const c = await eraser();
+      const begin = eraseBegin(c, k);
+      await blockedBy(pidOf(c), at.pid());
+      const point = holdAt(gateNumber(1));
+      const next = s.tick();
+      await within(point.reached, "second claim");
+      point.release();
+      await blockedBy(point.pid(), pidOf(c));
+      at.release();
+      await begin;
+      await c.query("COMMIT");
+      expect(await tick).toEqual({ generated: 1 });
+      expect(await next).toEqual({});
+      await purge(c, k);
+      expect(await residue(owner as never, k)).toEqual(NOTHING);
+    });
   });
 });

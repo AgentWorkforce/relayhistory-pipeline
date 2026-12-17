@@ -15,6 +15,9 @@
  * Fail closed: a missing fence table, reader or metadata guard, an unreadable fence, a snapshot isolation
  * level or an ambiguous identity is BriefFenceUnavailable, and nothing is written.
  *
+ * A second, separate rule: only the current claim may write. Admission and publication lock the claimed wakeup
+ * row (lockBriefClaim) to their commit; finish, reschedule and drop name the lease id in the write itself.
+ *
  * The claim's lease id is the durable generation of the work. It is a random UUID stored on the wakeup row,
  * and every erase path deletes that row (sessions.session_briefs_forget, the operator purge), so work claimed
  * before a deletion never matches the wakeup of a session recreated at the same revision. The wakeup's
@@ -112,14 +115,19 @@ async function anyFenced(tx: Query, reader: FenceReader, key: Omit<SessionDirect
   return fenced;
 }
 
-/** The physical id, the caller's canonical id and every canonical id its pointers name, in "C" (byte) order. */
+/**
+ * The physical id, the caller's canonical id and every canonical id its pointers name, in "C" (byte) order.
+ * Reads one row past the cap and refuses before merging: the physical id may itself be one of the canonical
+ * ids, and a set cut at the cap would then look complete with an id left unchecked.
+ */
 async function identities(tx: Query, key: SessionDirectoryKey, canonicalSessionId: string | undefined): Promise<string[]> {
   const { rows } = await tx.query<{ id: string }>(
     `SELECT DISTINCT canonical_session_id AS id FROM sessions.session_index
       WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4
-        AND canonical_session_id IS NOT NULL LIMIT ${MAX_IDS}`,
+        AND canonical_session_id IS NOT NULL LIMIT ${MAX_IDS + 1}`,
     [key.orgId, key.workspaceId, key.harness, key.sessionId],
   );
+  if (rows.length > MAX_IDS) throw new BriefFenceUnavailable("identity_ambiguous");
   const ids = new Set([key.sessionId, ...(canonicalSessionId === undefined ? [] : [canonicalSessionId]), ...rows.map((r) => r.id)]);
   if (ids.size > MAX_IDS) throw new BriefFenceUnavailable("identity_ambiguous");
   return [...ids].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
@@ -144,13 +152,19 @@ export async function assertBriefNotErased(tx: Query, key: SessionDirectoryKey, 
 }
 
 /**
- * Is this claim still the session's wakeup? For a publication, ask after the live pointer rows are locked:
- * a deletion tombstones them first and removes the wakeup in the same transaction.
+ * Lock this claim's wakeup to the end of the transaction; false when the claim is gone (the session was
+ * deleted) or another worker took it over (the lease expired). While it is held, a claim skips the row (SKIP
+ * LOCKED) and an arm or a deletion waits, so ownership cannot change between this answer and the commit.
+ *
+ * In a publication this is the LAST lock: the indexer and every deletion lock pointer, directory and brief rows
+ * before the wakeup, and no transaction that locks an existing wakeup then waits for one of those. A deletion that won the
+ * pointer rows removed the wakeup in the same transaction, so asking last misses nothing.
  */
-export async function briefClaimHeld(tx: Query, key: SessionDirectoryKey, leaseId: string): Promise<boolean> {
+export async function lockBriefClaim(tx: Query, key: SessionDirectoryKey, leaseId: string): Promise<boolean> {
   const { rows } = await tx.query(
     `SELECT 1 FROM sessions.session_brief_wakeups
-      WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4 AND lease_id = $5::uuid`,
+      WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4 AND lease_id = $5::uuid
+        FOR UPDATE`,
     [key.orgId, key.workspaceId, key.harness, key.sessionId, leaseId],
   );
   return rows.length === 1;
