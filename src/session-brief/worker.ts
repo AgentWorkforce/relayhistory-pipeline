@@ -40,11 +40,11 @@ import {
   BriefFenceUnavailable,
   BriefSessionErased,
   assertBriefNotErased,
-  briefClaimHeld,
   briefFencedTransaction,
   dropErasedWakeup,
   dropFencedDueWakeups,
   gatedBriefQueueWrite,
+  lockBriefClaim,
 } from "./erase-fence.ts";
 import {
   BriefRejected,
@@ -253,7 +253,7 @@ async function briefClaimed(deps: BriefDeps, w: ClaimedWakeup): Promise<BriefRes
     const admission = config.eraseFenceEnforced
       ? await briefFencedTransaction(db.pool, async (tx) => {
           await assertBriefNotErased(tx, w, canonicalSessionId);
-          return (await briefClaimHeld(tx, w, w.leaseId)) ? admit(tx, w, limits) : null;
+          return (await lockBriefClaim(tx, w, w.leaseId)) ? admit(tx, w, limits) : null;
         })
       : await admit(db, w, limits);
     if (!admission) return "stale";

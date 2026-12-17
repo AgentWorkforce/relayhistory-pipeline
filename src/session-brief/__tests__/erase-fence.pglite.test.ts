@@ -10,8 +10,8 @@ import {
   BriefFenceUnavailable,
   BriefSessionErased,
   assertBriefNotErased,
-  briefClaimHeld,
   briefFencedTransaction,
+  lockBriefClaim,
   takeBriefEraseGate,
 } from "../erase-fence.ts";
 import { asRole, database, hoopDb } from "./harness.ts";
@@ -83,7 +83,7 @@ describe("fence check", () => {
 
   test("the claim must be the current wakeup", async () => {
     const k = keyOf("claimed"), lease = crypto.randomUUID();
-    const held = () => briefClaimHeld(hoopDb(db), k, lease);
+    const held = () => lockBriefClaim(hoopDb(db), k, lease);
     expect(await held()).toBe(false);
     await db.query(`INSERT INTO sessions.session_brief_wakeups(org_id,workspace_id,harness,session_id,admission,due_at,lease_id,lease_expires_at)
       VALUES('org-a','ws-a','claude','claimed','background',now(),$1,now())`, [lease]);
@@ -125,6 +125,23 @@ describe("fails closed", () => {
     const k = keyOf("many");
     for (const i of [1, 2, 3, 4]) await point(k, `many-${i}`, `m-${i}`);
     expect(await fault(check(k))).toBe("brief_erase_fence_identity_ambiguous");
+    // The physical id is its own alias: five canonical ids, of which a read cut at four would merge to four and
+    // leave one unchecked. Each in turn is the fenced one.
+    const self = keyOf("self");
+    for (const [i, id] of ["self", "self-1", "self-2", "self-3", "self-4"].entries()) await point(self, id, `m-${i}`);
+    expect(await fault(check(self))).toBe("brief_erase_fence_identity_ambiguous");
+    for (const id of ["self-1", "self-2", "self-3", "self-4"]) {
+      await fence(keyOf(id));
+      expect(await fault(check(self))).toBe("brief_erase_fence_identity_ambiguous");
+      await db.query("ALTER TABLE sessions.session_erasure_fences DISABLE TRIGGER USER");
+      await db.query("DELETE FROM sessions.session_erasure_fences WHERE session_id = $1", [id]);
+      await db.query("ALTER TABLE sessions.session_erasure_fences ENABLE TRIGGER USER");
+    }
+    // Four identities in all, the physical one among them, are still decided.
+    await db.query("DELETE FROM sessions.session_index WHERE session_id = 'self' AND canonical_session_id = 'self-4'");
+    await check(self);
+    await fence(keyOf("self-3"));
+    expect(await caught(check(self))).toBeInstanceOf(BriefSessionErased);
     const silent = { query: async (t: string, p?: unknown[]) => (t.includes("AS fenced") ? { rows: [] } : hoopDb(db).query(t, p)) };
     await db.exec("BEGIN ISOLATION LEVEL READ COMMITTED");
     try {

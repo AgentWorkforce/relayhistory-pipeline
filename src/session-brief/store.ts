@@ -14,7 +14,7 @@ import {
   type SessionDirectoryKey,
 } from "../hoopdb/session-directory-summary.ts";
 import { SESSION_SUMMARY_STATES, type SessionSummaryState } from "./engine/summary-contract.ts";
-import { BRIEF_FENCED_BEGIN, assertBriefNotErased, briefClaimHeld } from "./erase-fence.ts";
+import { BRIEF_FENCED_BEGIN, assertBriefNotErased, lockBriefClaim } from "./erase-fence.ts";
 import type { BriefPointer } from "./input.ts";
 import { SESSION_BRIEF_CANONICAL_ENGINE_VERSION, SESSION_BRIEF_PROMPT_VERSION, SESSION_BRIEF_SOURCE_PREFIX } from "./versions.ts";
 
@@ -435,12 +435,6 @@ export async function recordBrief(
         await client.query("ROLLBACK"); return { written: false };
       }
     }
-    // After the pointer locks: a deletion that beat them also removed this claim's wakeup, even when the
-    // session was uploaded again at the same revisions.
-    if (options.fence && !(await briefClaimHeld(client, key, options.fence.leaseId))) {
-      await client.query("ROLLBACK");
-      return { written: false };
-    }
     const revisions = JSON.stringify(sourceRevisions);
     let reusedText: { title: string; description: string; model: string } | null = null;
     if (outcome.status === "ready") {
@@ -547,6 +541,12 @@ export async function recordBrief(
       // quarantined generated text stays out of search. Another producer's summary is kept.
       await projectBriefTitle(client, key, null);
       await clearBriefDescription(client, key);
+    }
+    // Last, and held to the commit: a claim lost to a deletion (even one followed by an upload at the same
+    // revisions) or taken over after its lease expired publishes nothing.
+    if (options.fence && !(await lockBriefClaim(client, key, options.fence.leaseId))) {
+      await client.query("ROLLBACK");
+      return { written: false };
     }
     await client.query("COMMIT");
     return { written: true };
