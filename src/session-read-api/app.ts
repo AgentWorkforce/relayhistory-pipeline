@@ -102,6 +102,8 @@ import { timingFromCanonical, type CanonicalRows } from "./session-timing-source
 import { TimingInputError } from "./timing.ts";
 import { EvidenceRequestError, readBabysitterEvidence, type EvidenceDeps } from "./babysitter-evidence.ts";
 import { SESSION_SOURCES_MAX, type SessionSources } from "./session-sources.ts";
+import type { SessionShareCheck } from "./session-share-check.ts";
+import type { SessionShareTranscript } from "./session-share-transcript.ts";
 import { MAX_TURN_HARNESSES, TurnsInputError, mergeTurnRows, metadataResponse, turnRows, turnsResponse, type HarnessState } from "./session-turns-source.ts";
 import { clickhouseOutputBackend, type OutputBackend } from "./output-backend.ts";
 import { clickhouseDigestBackend, type DigestBackend } from "./digest-backend.ts";
@@ -301,6 +303,16 @@ export interface ReadApiDeps {
    * Absent = 501 `sources_not_configured`; nothing else changes.
    */
   sessionSources?: SessionSources;
+  /**
+   * READ_API_SESSION_SHARE_CHECK_ENABLED=true with INGEST_LEDGER=sql (self-host service only):
+   * GET /v1/sessions/:sessionId/share-check. Absent = 501 `share_check_not_configured`.
+   */
+  sessionShareCheck?: SessionShareCheck;
+  /**
+   * READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED=true (self-host service with canonical objects only):
+   * GET /v1/sessions/:sessionId/share-transcript. Absent = 501 `share_transcript_not_configured`.
+   */
+  sessionShareTranscript?: SessionShareTranscript;
   /**
    * MESSAGE_ORIGIN_LABELS_ENABLED=true (exactly "true"): GET /v1/events serves `origin=`
    * (who wrote the event, message-origin.ts). Not true = 501 `param_origin`. A served
@@ -514,6 +526,10 @@ const MAX_AGENT_LENGTH = 200;
 const SUMMARY_SEARCH_PATH = "/v1/sessions/summaries/search";
 /** GET /v1/sessions/:sessionId/sources: fence-checks its own sources (both key forms) after its flag. */
 const SESSION_SOURCES_PATH = /^\/v1\/sessions\/[^/]+\/sources$/u;
+/** share-check and share-transcript: their SQL checks every fence under every id form, after their flags. */
+const SESSION_SHARE_PATH = /^\/v1\/sessions\/[^/]+\/share-(?:check|transcript)$/u;
+const SHARE_CHECK_PARAMS: ReadonlySet<string> = new Set(["workspace", "source"]);
+const SHARE_TRANSCRIPT_PARAMS: ReadonlySet<string> = new Set(["workspace", "source", "limit", "cursor"]);
 const HARNESS_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 /** Session-list parameters the directory cannot answer: event or text questions. */
 /** The only parameters GET /v1/sessions/users reads; any other is not silently ignored (501). */
@@ -881,6 +897,8 @@ export function createReadApi(deps: ReadApiDeps) {
     // (This gate keys the fence on the requested id only: a fence written under another alias of
     // the same session is not seen here. Left as is; the per-session routes it guards take one.)
     if (SESSION_SOURCES_PATH.test(c.req.path)) return next();
+    // A fenced session must answer the share routes' own `not_found`, not this gate's 404.
+    if (SESSION_SHARE_PATH.test(c.req.path)) return next();
     try {
       const identity = c.get("identity");
       attestWorkspace(c, identity);
@@ -2061,6 +2079,81 @@ export function createReadApi(deps: ReadApiDeps) {
       // Counts only, never the session id or a source name.
       log({ route: c.req.routePath, reason: "session_sources_served", count: sources.length, status: 200, correlation_id: c.get("correlationId") });
       return c.json({ sessionId, sources });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
+  /** The share routes' common refusals, after their flag: workspace, canary, parameters, source, id, user. */
+  function shareKey(c: Context, identity: VerifiedIdentity, params: ReadonlySet<string>) {
+    if (!single(c, "workspace")) throw bad("workspace must be given exactly once");
+    attestWorkspace(c, identity);
+    requireCanary(identity, "directory");
+    if (Object.keys(c.req.query()).some((name) => !params.has(name))) throw bad(`only ${[...params].join(", ")} are accepted`);
+    const source = single(c, "source");
+    if (!source || !HARNESS_NAME.test(source)) throw bad("source must be given exactly once and be a harness name");
+    const sessionId = c.req.param("sessionId") ?? "";
+    // The bound and the alphabet of sessions.ingest_identifier: a refusal here is the caller's, not an outage.
+    // eslint-disable-next-line no-control-regex
+    if (!sessionId || new TextEncoder().encode(sessionId).length > 512 || /[\u0000-\u001f\u007f]/u.test(sessionId)) throw bad("sessionId is not valid");
+    if (!identity.userId) throw new HttpError(403, "forbidden", "token carries no user");
+    return { orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId, source, sessionId };
+  }
+
+  /**
+   * GET /v1/sessions/:sessionId/share-check?workspace=&source= (deps.sessionShareCheck): may the
+   * token's user share exactly this session? Answers {"sessionId","source","eligible":true}, or
+   * `eligible:false` with `reason` not_owner | multiple_owners | not_found. Unknown, erased, fenced
+   * and deselected are one indistinguishable not_found. Order: the flag (501), the workspace (403),
+   * the directory canary (501), parameters and id (400), then one read. Identity comes only from the
+   * token; any parameter but the two is a 400. Ownership that cannot be proven is a 503.
+   */
+  app.get("/v1/sessions/:sessionId/share-check", async (c) => {
+    try {
+      const identity = c.get("identity");
+      const check = deps.sessionShareCheck;
+      if (!check) throw unsupported("share_check_not_configured");
+      const key = shareKey(c, identity, SHARE_CHECK_PARAMS);
+      const { sessionId, source } = key;
+      const verdict = await check(key);
+      // The verdict only: never a session, source or user id.
+      log({ route: c.req.routePath, reason: "share_check_served", verdict, status: 200, correlation_id: c.get("correlationId") });
+      return c.json(verdict === "eligible" ? { sessionId, source, eligible: true } : { sessionId, source, eligible: false, reason: verdict });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
+  /**
+   * GET /v1/sessions/:sessionId/share-transcript?workspace=&source=&limit=&cursor= (deps.sessionShareTranscript): one
+   * page of a session's transcript for a public link, with the proof that every stored line behind it is the caller's.
+   * A refusal is a 200 with `eligible:false`; a session that changed under a cursor is a 409 and the reader starts
+   * again; anything that could not be decided is a 503. Title, summaries and analysis are stated as not available.
+   */
+  app.get("/v1/sessions/:sessionId/share-transcript", async (c) => {
+    try {
+      const identity = c.get("identity");
+      const read = deps.sessionShareTranscript;
+      if (!read) throw unsupported("share_transcript_not_configured");
+      const key = shareKey(c, identity, SHARE_TRANSCRIPT_PARAMS);
+      const { sessionId, source } = key;
+      const cursor = single(c, "cursor");
+      if (cursor === "") throw bad("cursor is not valid");
+      const result = await read({ ...key, limit: clampLimit(single(c, "limit"), EVENTS_DEFAULT_LIMIT, EVENTS_MAX_LIMIT), ...(cursor !== undefined ? { cursor } : {}), signal: c.req.raw.signal }).catch((error: unknown) => {
+        const name = (error as Error | undefined)?.name;
+        if (name === "share_cursor_invalid") throw bad("cursor is not valid");
+        if (name === "share_generation_changed") throw new HttpError(409, "share_generation_changed", "the session changed; restart without a cursor", "share_generation_changed");
+        throw error;
+      });
+      log({ route: c.req.routePath, reason: "share_transcript_served", verdict: result.eligible ? "eligible" : result.reason, events: result.eligible ? result.events.length : 0, status: 200, correlation_id: c.get("correlationId") });
+      if (!result.eligible) return c.json({ sessionId, source, eligible: false, reason: result.reason });
+      const none = { status: "not_available" as const };
+      return c.json({
+        sessionId, source, eligible: true, generation: result.generation,
+        // What is stored now. Whether the session is still being uploaded is not known to this read.
+        uploadState: "unknown", title: null,
+        summary: { short: none, long: none }, analysis: none, events: result.events, nextCursor: result.nextCursor,
+      });
     } catch (error) {
       return fail(c, error);
     }

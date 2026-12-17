@@ -292,6 +292,7 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       "20261208011000_work_group_evidence_catch_up.sql",
       "20261208012000_work_group_evidence_bootstrap_activation.sql",
       "20261211001000_owner_session_erase.sql",
+      "20261216060000_session_share_check.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);

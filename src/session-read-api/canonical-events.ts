@@ -20,7 +20,7 @@ export interface CanonicalEventsDeps {
    */
   originLabels?: boolean;
 }
-export async function canonicalEventPage(deps: CanonicalEventsDeps, liveness: Liveness,
+export async function canonicalEventPage(deps: CanonicalEventsDeps, liveness: Pick<Liveness, "erased">,
   input: EventQuery & { sessionId: string; source: string }, rawCursor?: string): Promise<EventPage> {
   let generation: string | undefined;
   if (rawCursor) {

@@ -7,7 +7,12 @@
  * summary search store). No database is touched: pg.Pool is a recorder.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import pg from "pg";
+import { s3Ledger } from "../../session-ingest/ledger-s3.ts";
+import { buildLockerStore } from "../../shared/locker.ts";
 import { TENANT_SETTINGS_SQL } from "../liveness.ts";
 import { createReadApiLambdaHandler, factsBackends, type FunctionUrlEvent, READER_LOGIN_SQL, READER_PG16_SQL, readApiDepsFromSecret, summarySearchBackend } from "../lambda.ts";
 import { parseSummarySearchBackend } from "../config.ts";
@@ -27,7 +32,9 @@ type Recorded = { text: string; params?: unknown[] };
 let sql: Recorded[] = [];
 const RealPool = pg.Pool;
 const isAdmission = (text: string) => text === READER_LOGIN_SQL || text === READER_PG16_SQL;
-const answer = async (text: string) => ({ rows: text === READER_LOGIN_SQL ? [{ ...READER_LOGIN_ROW }] : readerLoginAnswer(text) ?? [] });
+/** What the share function answers; undefined: no row. */
+let shareVerdict: string | undefined;
+const answer = async (text: string) => ({ rows: text.includes("session_share_check_for") && shareVerdict !== undefined ? [{ verdict: shareVerdict }] : text === READER_LOGIN_SQL ? [{ ...READER_LOGIN_ROW }] : readerLoginAnswer(text) ?? [] });
 class RecordingPool {
   constructor(_config: pg.PoolConfig) {}
   on() { return this; }
@@ -39,6 +46,7 @@ class RecordingPool {
 }
 beforeEach(() => {
   sql = [];
+  shareVerdict = undefined;
   pg.Pool = RecordingPool as unknown as typeof pg.Pool;
 });
 afterEach(() => {
@@ -71,6 +79,71 @@ describe("self-host service facts backends", () => {
     } finally {
       await built.close();
     }
+  });
+
+  test("share-check is wired by its flag with INGEST_LEDGER=sql only; a missing or S3 ledger leaves it off and the service up", async () => {
+    for (const [env, wired] of [
+      [{}, false],
+      [{ INGEST_LEDGER: "sql" }, false],
+      [{ READ_API_SESSION_SHARE_CHECK_ENABLED: "true" }, false],
+      [{ READ_API_SESSION_SHARE_CHECK_ENABLED: "true", INGEST_LEDGER: "s3" }, false],
+      [{ READ_API_SESSION_SHARE_CHECK_ENABLED: "true", INGEST_LEDGER: "sql" }, true],
+    ] as const) {
+      const built = await build({ ...ENV, ...env });
+      try { expect([env, built.deps.sessionShareCheck !== undefined]).toEqual([env, wired]); } finally { await built.close(); }
+    }
+  });
+
+  test("share-check is wired to the upload fence wherever the objects are configured: a deletion only the fence knows refuses", async () => {
+    const root = mkdtempSync(join(tmpdir(), "share-check-fence-"));
+    const OBJECTS = { LOCKER_PROVIDER: "fs", LOCKER_BUCKET: "history", LOCKER_FS_ROOT: root, PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" };
+    const tenant = { orgId: "org-a", workspaceId: "ws-a", userId: "u" };
+    try {
+      await s3Ledger(buildLockerStore({ ...ENV, ...OBJECTS }).store, "96bulls").setSessionUploads({ tenant, originId: "o-1", sessions: [["claude", "off"]], enabled: false });
+      shareVerdict = "eligible";
+      for (const [env, off] of [[OBJECTS, "not_found"], [{}, "eligible"], [{ ...OBJECTS, PIPELINE_KEY_PREFIX: "" }, "eligible"]] as Array<[Record<string, string>, string]>) {
+        const built = await build({ ...ENV, ...env, READ_API_SESSION_SHARE_CHECK_ENABLED: "true", INGEST_LEDGER: "sql" });
+        try {
+          const ask = (sessionId: string) => built.deps.sessionShareCheck!({ ...tenant, source: "claude", sessionId });
+          expect([env, await ask("off"), await ask("on")]).toEqual([env, off, "eligible"]);
+        } finally { await built.close(); }
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("share-transcript is wired by its flag, canonical objects and an explicit ledger; nobody is verified by default", async () => {
+    const ON = { READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED: "true" };
+    const root = mkdtempSync(join(tmpdir(), "share-transcript-"));
+    const OBJECTS = { LOCKER_PROVIDER: "fs", LOCKER_BUCKET: "history", LOCKER_FS_ROOT: root, PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" };
+    try {
+      for (const [env, wired] of [
+        [OBJECTS, false], [ON, false], [{ ...OBJECTS, READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED: "1" }, false],
+        [{ ...OBJECTS, ...ON }, false], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "S3" }, false], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "s3", PIPELINE_KEY_PREFIX: "" }, false], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "sql", PIPELINE_KEY_PREFIX: "" }, false],
+        [{ ...OBJECTS, ...ON, INGEST_LEDGER: "s3" }, true], [{ ...OBJECTS, ...ON, INGEST_LEDGER: "sql" }, true],
+      ] as Array<[Record<string, string>, boolean]>) {
+        const built = await build({ ...ENV, ...env });
+        try {
+          const read = built.deps.sessionShareTranscript;
+          expect([env, read !== undefined]).toEqual([env, wired]);
+          sql = [];
+          if (read) expect(await read({ orgId: "org-a", workspaceId: "ws-a", userId: "u", source: "claude", sessionId: "s", limit: 1 })).toEqual({ eligible: false, reason: "workspace_not_verified" });
+          expect(sql).toEqual([]);
+        } finally { await built.close(); }
+      }
+      // A verified workspace reaches the SQL check: with the SQL ledger its ownership proof must hold too.
+      for (const [ledger, basis] of [["s3", "objects"], ["sql", "ledger"]]) {
+      const built = await build({ ...ENV, ...OBJECTS, ...ON, INGEST_LEDGER: ledger, READ_API_SHARE_VERIFIED_WORKSPACES: "org-a/ws-a" });
+      sql = [];
+      try {
+        await expect(built.deps.sessionShareTranscript!({ orgId: "org-a", workspaceId: "ws-a", userId: "u", source: "claude", sessionId: "s", limit: 1 })).rejects.toThrow();
+        expect(sql.find((s) => s.text.includes("session_share_check_for"))?.params).toEqual(["claude", "s", basis, "infinity"]);
+      } finally { await built.close(); }
+      }
+      await expect(build({ ...ENV, ...OBJECTS, ...ON, INGEST_LEDGER: "s3", READ_API_SHARE_VERIFIED_WORKSPACES: "*" })).rejects.toThrow("wildcard");
+      // The hosted Lambda never serves it.
+      const hosted = await readApiDepsFromSecret(JSON.stringify({ supabase_url: PG_URL, clickhouse: { url: "https://ch.invalid", user: "u", password: "p", database: "d" } }), { ...OBJECTS, ...ON, INGEST_LEDGER: "s3", READ_API_COMPLETE_SINCE: "epoch" });
+      try { expect(hosted.deps.sessionShareTranscript).toBeUndefined(); } finally { await hosted.close(); }
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   test("each route is independent: one backend set, or ENABLED other than \"1\", wires only what is asked", async () => {

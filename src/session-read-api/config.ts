@@ -107,6 +107,19 @@ export function parseSummarySearchBackend(env: Record<string, unknown>): Summary
 /** GET /v1/sessions/:sessionId/sources: the live sources of one session id (session-sources.ts). Default off. */
 export const READ_API_SESSION_SOURCES_ENABLED = "READ_API_SESSION_SOURCES_ENABLED";
 /**
+ * Self-host SERVICE only, exactly "true": GET /v1/sessions/:sessionId/share-check (session-share-check.ts). Default
+ * off. Also needs INGEST_LEDGER=sql set explicitly in this process, and migration 20261216060000 applied.
+ */
+export const READ_API_SESSION_SHARE_CHECK_ENABLED = "READ_API_SESSION_SHARE_CHECK_ENABLED";
+/**
+ * Self-host SERVICE only, exactly "true": GET /v1/sessions/:sessionId/share-transcript (session-share-transcript.ts).
+ * Default off. Also needs LOCKER_BUCKET (the canonical objects), PIPELINE_KEY_PREFIX, INGEST_LEDGER set to ingest's
+ * own value, and migration 20261216060000 applied.
+ */
+export const READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED = "READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED";
+/** The `<org id>/<workspace id>` pairs whose past uploads an operator verified (parseVerifiedWorkspaces). Empty = none; "*" refuses startup. */
+export const READ_API_SHARE_VERIFIED_WORKSPACES = "READ_API_SHARE_VERIFIED_WORKSPACES";
+/**
  * Self-host SERVICE only, default off (ReadApiDeps.sessionPartialRetryable): the first page of a session-scoped read
  * (GET /v1/sessions/:sessionId/events, GET /v1/events?session=) of a partial session answers 503
  * `backend_unavailable`, reason `session_partial`, `Retry-After: 60`, instead of 501 `session_partial`. The hosted

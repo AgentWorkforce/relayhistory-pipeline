@@ -189,6 +189,16 @@ const containerEnv = (name: string): NodeJS.ProcessEnv => {
 };
 
 describe("selfhost-local compose: layout", () => {
+  test("share-check: ingest and the read API take one explicit SQL ledger value, and the route is off by default", () => {
+    const problems = (svcs: Record<string, Service>) => ["session-ingest", "session-read-api"].filter((n) => svcs[n]!.environment?.INGEST_LEDGER !== "sql");
+    expect(problems(services)).toEqual([]);
+    expect(problems(mutated((c) => { c["session-ingest"]!.environment!.INGEST_LEDGER = "s3"; }))).toEqual(["session-ingest"]);
+    expect(problems(mutated((c) => { delete c["session-read-api"]!.environment!.INGEST_LEDGER; }))).toEqual(["session-read-api"]);
+    expect(services["session-read-api"]!.environment!.READ_API_SESSION_SHARE_CHECK_ENABLED).toBe("${RH_SESSION_SHARE_CHECK:-false}");
+    expect(services["session-read-api"]!.environment!.READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED).toBe("${RH_SESSION_SHARE_TRANSCRIPT:-false}");
+    expect(services["session-read-api"]!.environment!.READ_API_SHARE_VERIFIED_WORKSPACES).toBe("${RH_SHARE_VERIFIED_WORKSPACES:-}");
+  });
+
   test("exactly the S4 services, each image-selected service runs a SERVICE the image entrypoint knows", () => {
     expect(compose.name).toBe("relayhistory-local");
     expect(Object.keys(services).sort()).toEqual([
@@ -211,7 +221,8 @@ describe("selfhost-local compose: layout", () => {
 
   test("no pgvector, no MinIO, no hosted control plane; third-party images match the pins", () => {
     const code = composeText.split("\n").filter(line => !/^\s*#/.test(line)).join("\n");
-    expect(code).not.toMatch(/vector|minio|relayauth|LOCKER_ENDPOINT|LOCKER_ACCESS_KEY_ID|LOCKER_SECRET_ACCESS_KEY|INGEST_LEDGER|INGEST_S3_|locker-init|SERVICE: (alleyoop|hoopdb-indexer|session-erase-bytes|session-publication)/i);
+    // The SQL ledger may be named (the share-check needs it explicit); no other ledger setting may.
+    expect(code).not.toMatch(/vector|minio|relayauth|LOCKER_ENDPOINT|LOCKER_ACCESS_KEY_ID|LOCKER_SECRET_ACCESS_KEY|INGEST_LEDGER(?!: sql\n)|INGEST_S3_|locker-init|SERVICE: (alleyoop|hoopdb-indexer|session-erase-bytes|session-publication)/i);
     const lock = JSON.parse(readFileSync(join(ROOT, "versions.lock.json"), "utf8")).images;
     const pinned = (key: string) => `${lock[key].ref.replace(/:[^:/]+$/, "")}:${lock[key].ref.split(":").pop()}@${lock[key].digest}`;
     expect(services["local-init"]!.image).toBe(pinned("init"));

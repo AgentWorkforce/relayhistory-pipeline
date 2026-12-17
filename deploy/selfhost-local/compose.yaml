@@ -32,6 +32,9 @@ x-common-env: &common-env
 x-control-env: &control-env
   RELAYCONTROL_INTROSPECT_URL: http://control.local.svc:8090
   RELAYCONTROL_INTROSPECT_SECRET: ${RH_INTROSPECT_SECRET:?}
+# One value for both sides: the read API's share-check trusts SQL ownership only when ingest's ledger is SQL.
+x-ledger-env: &ledger-env
+  INGEST_LEDGER: sql
 x-pg-ca: &pg-ca ${RH_PG_TLS_DIR:?}/ca.crt:/certs/ca.crt:ro
 services:
   db:
@@ -160,7 +163,7 @@ services:
   session-ingest:
     <<: *services-image
     environment:
-      <<: [*common-env, *control-env]
+      <<: [*common-env, *control-env, *ledger-env]
       SERVICE: session-ingest
       RELAYHISTORY_SELFHOST_INGEST: "true"
       RELAYHISTORY_SELFHOST_SESSION_SELECTION: "true"
@@ -198,8 +201,12 @@ services:
   session-read-api:
     <<: *services-image
     environment:
-      <<: [*common-env, *control-env]
+      <<: [*common-env, *control-env, *ledger-env]
       SERVICE: session-read-api
+      # Default off (docs/session-read-api-design.md, "share-check"); needs migration 20261216060000.
+      READ_API_SESSION_SHARE_CHECK_ENABLED: ${RH_SESSION_SHARE_CHECK:-false}
+      READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED: ${RH_SESSION_SHARE_TRANSCRIPT:-false}
+      READ_API_SHARE_VERIFIED_WORKSPACES: ${RH_SHARE_VERIFIED_WORKSPACES:-}
       RELAYHISTORY_SELFHOST_READ_API: "true"
       RELAYHISTORY_READ_API_PORT: "8080"
       RELAYHISTORY_ACCEPT_RELAYCONTROL_TOKENS: "true"

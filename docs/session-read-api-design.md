@@ -547,6 +547,181 @@ then drops a live variable silently (true of every summary input).
 
 **Read transaction isolation (`READ_API_REPEATABLE_READ`, default off).** Every Worker read (timing, turns, babysitter evidence, owner-buffered, liveness, directory, brief titles and the buffered search gate) runs in a tenant-bound read-only transaction opened by `requestTenantRunner`. Unset, `0` or any value other than exactly `1` keeps `BEGIN READ ONLY` at READ COMMITTED, the behaviour before this flag. `1` opens `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`. Read-only REPEATABLE READ transactions never fail serialization. The flag exists because Hyperdrive's handling of it is not yet proven. With the flag off, the two chunks of up to 500 hits in one owner's gate call each see their own snapshot. Each chunk is still one statement judged against one consistent state and still fails closed on that state, so no hit passes a check it failed. But a commit between the chunks (a deletion, reset or fence bump, say) can leave hits of the same owner on one page judged against different states: an earlier chunk may admit a hit that a later chunk would have dropped. With the flag on, both chunks share the transaction's one snapshot, so the page is judged against a single state.
 
+### `GET /v1/sessions/:sessionId/share-check` contract (`READ_API_SESSION_SHARE_CHECK_ENABLED`, default off)
+
+For relaycontrol, when a person creates a link to a session and again on every read of it: is the
+verified caller the only recorded owner of exactly this session, and is it still live? Self-host
+service only (`src/session-read-api/session-share-check.ts`); the Worker and the Lambda never serve it.
+Query: `workspace` and `source`, each required exactly once. Org, workspace and user come only from the
+token.
+
+```json
+{"sessionId":"<the id>","source":"claude","eligible":true}
+{"sessionId":"<the id>","source":"claude","eligible":false,"reason":"not_owner"}
+```
+
+| Answer | When |
+| --- | --- |
+| `eligible: true` | a live pointer for this id and source, nothing below, and every row naming the session under any id form is the caller's |
+| `not_owner` | recorded owners exist and the caller is none of them |
+| `multiple_owners` | the caller is one of several |
+| `not_found` | unknown, another workspace or org, another source, erased, tombstoned, fenced, holding text known to be unscrubbed (`scrub_quarantined`), ever deselected by the caller (also when uploads were turned on again), or the caller reset or is being erased; or a stored name that cannot be traced to the one its deletions are kept under ("Names", below). One answer for all |
+| 503 `backend_unavailable` | not provable: an upload in progress or failed (below), a row without a user, an ambiguous or oversized alias closure, a database or fence error. Never treat as eligible |
+
+Refusals, in order: 401 (and 403 without `rth:read`); flag off 501 `share_check_not_configured`;
+`workspace` missing or repeated 400, not the token's 403; off `READ_API_DIRECTORY_WORKSPACES` 501
+`directory_workspace_not_enabled`; any other parameter, a bad `source` or a bad id 400; a token
+without a user 403. The log line carries the verdict, never an id.
+
+**The decision is SQL's.** `sessions.session_share_check_for(source, session, basis, oldest)` with basis `ledger` (migration
+20261216060000) is read only, has a fixed `search_path`, takes org, workspace and user from
+transaction-local settings bound from the token, returns the verdict only, and is executable by
+`bulls96_read_api` alone. A migration is needed because that role can read neither the ownership nor the
+erase tables, and `session_index.user_id` alone is a weaker rule. Ownership is the owner-only erase's own
+proof (`ingest_owner_erase_proof`, 20261211001000), unchanged. It is stricter than that erase in one way:
+a partly tombstoned, deselected or reset session can still be erased, and cannot be shared.
+
+**Needs the SQL ledger.** With `INGEST_LEDGER=s3` another user's accepted upload never reaches SQL, so a
+sole owner could be named wrongly. The service serves the route only when its own `INGEST_LEDGER` is
+exactly `sql`; unset, `s3` or anything else logs `ledger_unproven` once and stays 501. It cannot see
+ingest's setting: the deployment must feed both from one value. Where the service has `LOCKER_BUCKET` and
+`PIPELINE_KEY_PREFIX`, the route also reads the S3 ledger's fence for deselections, as share-transcript does below, and needs
+the same object access; an unreadable fence is a 503.
+
+**A session that is still uploading.** Eligible between uploads. With `SESSION_ERASE_FENCE_ENFORCED=1` on
+ingest, each upload registers a write obligation for every session in its batch and removes it when the
+object writes and the ledger commit are done; the check is 503 for that time. An upload that fails or
+crashes leaves its obligation, and those sessions stay 503 **until an operator clears it** with
+`supabase/operations/operator_session_erase_recover_writer.sql` (`docs/operator-session-erase-runtime.md`,
+"Failed writes and operator recovery"). No timeout bypasses it. With enforcement off there are no
+obligations, and this check does not see an upload in flight.
+
+**Not covered.** A reset is compared with the time the pointer was last indexed, so a publication still in
+flight when the reset commits can look newer than it.
+
+**Cost.** One transaction, no lock. On a local PostgreSQL 17 with one workspace of 20,000 sessions and 2
+million record rows: about 28 ms per check, growing with the workspace because the shared alias and
+ownership reads have no index led by source and session. With three added there it was about 2 ms:
+`session_index(org_id,workspace_id,harness,canonical_session_id)` and, on `ingest_record_revisions` and
+`ingest_claim_sessions`, `(org_id,workspace_id,source,session_id,user_id)`. They are not in this
+migration: building them on live tables is its own change.
+
+**Enabling.** Migrations 20261211001000 and 20261216060000 applied, an image with this route,
+`INGEST_LEDGER=sql` on ingest and the read API, then `READ_API_SESSION_SHARE_CHECK_ENABLED=true` on the
+read API. Enabled before the migration, every check is a 503.
+
+### `GET /v1/sessions/:sessionId/share-transcript` contract (`READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED`, default off)
+
+One page of a session's transcript for a public link, with the proof that it may be shown, in one read
+(`src/session-read-api/session-share-transcript.ts`). Self-host service only, with canonical objects
+(`LOCKER_BUCKET`) and `INGEST_LEDGER` set here to exactly what ingest uses (unset or anything else logs
+`ledger_unproven` once and stays 501). Ownership is proven from the stored lines. With `sql` the share-check's own
+SQL proof must hold as well; with `s3` SQL has no owners. This process cannot see ingest's setting, so the S3 ledger's
+fence (below) is read with both: a read API that says `sql` beside an ingest on `s3` still sees every withdrawal.
+Query: `workspace` and `source` exactly once, optional `limit` (1 to 1000, default 200) and `cursor`. Org,
+workspace and user come only from the token.
+
+```json
+{"sessionId":"<id>","source":"claude","eligible":true,"generation":"<sha256>","uploadState":"unknown","title":null,
+ "summary":{"short":{"status":"not_available"},"long":{"status":"not_available"}},"analysis":{"status":"not_available"},
+ "events":[{"eventId":"","kind":"","type":"","ts":"","actorName":"","actorRole":"","toolName":"","toolStatus":"","content":"","contentTruncated":false}],
+ "nextCursor":null}
+{"sessionId":"<id>","source":"claude","eligible":false,"reason":"unverifiable_origin"}
+```
+
+Events are oldest first; every name, role, tool and content field can be null. They carry no user, machine, project or file-list field; the text itself is as ingest
+stored it, after the ingest scrub, and can name any of them.
+
+| Answer | When |
+| --- | --- |
+| `not_found`, `not_owner`, `multiple_owners` | as share-check, from the same function (basis `objects` with the S3 ledger: every refusal above, and the live pointers' users). Also `not_found`: the caller withdrew the session in the S3 ledger's fence, the id is only an alias of the one the pointer carries (also the cut form of a long id), or a manifest does not name it as the original id ("Names", below) |
+| `unverifiable_origin` | a stored line does not prove that the caller uploaded it: a courier or backfill object, a relay turn, the legacy export, a line from another origin |
+| `too_large` | over `READ_API_CANONICAL_SCOPE_BYTES` or another read bound |
+| `workspace_not_verified` | the workspace is not in `READ_API_SHARE_VERIFIED_WORKSPACES` |
+| 400 | a malformed cursor, or one from another session or route |
+| 409 `share_generation_changed` | the session changed since the cursor was issued, or twice while its first page was read: start again without a cursor |
+| 503 | not decided: a database, fence or object error, a running reset of the caller's uploads, a read past its deadline, too many reads at once. Never treat as eligible |
+
+**The proof.** Ingest stores each upload under a machine id that is a hash of workspace, upload origin and
+signed-in user. Every page reads all objects the live pointers name (each checked against its pointer and
+digests), recomputes that hash for every stored line from the line's own origin and the caller, and refuses the
+session if one differs. It runs before lines are folded, so a superseded line counts too.
+
+**The decision point.** The refusals run before the read and again after it. Then the live pointers are read once
+more and must still name the proven generation, so that last check judged exactly the lines on the page. A
+change is a 409. The promise, per request: **no page is served if the withdrawal was recorded before that request's
+final check.** One recorded after it can miss that page, like a response already on its way, and stops the next
+request; several pods, or several readers, can each have one such request in flight. The last refusals and the pointer
+read share one 3 s limit, then 503 (the read's slot stays taken until those lookups end; a connection that never answers is given up after the sum of all their limits, 30 s by default), so a page cannot leave long after the check that allowed it.
+
+With the S3 ledger a deselection or reset reaches
+`upload-fences.json` before SQL, or only there if the SQL step fails, so each round of refusals also reads that object
+(whatever `INGEST_LEDGER` says here) for the caller, under `PIPELINE_KEY_PREFIX` (ingest's `INGEST_KEY_ROOT`). The read API's credentials must be able to
+read it, and to learn that it is missing (a missing fence means nothing was ever withdrawn). On a missing key, a store that answers 403 makes every share read a 503.
+
+**A session that was ever deleted stays unshareable, for good.** Deleting one session's uploads (a deselection) leaves its
+lines in the objects, and including it again makes them readable again. So both routes refuse a session that the caller
+ever deselected, also after it was turned on again, with or without new uploads. The sign is the per-session epoch: a row in
+SQL's `ingest_fence_versions`, or `epochs` in the fence. Either is enough, because nothing copies SQL's into the fence. Only a
+deletion of that session raises it: a deselection, or a reset that found the session. An ordinary upload does not, and
+merely not selecting a session in the desktop app sends nothing. The cost, accepted: a session deselected before its first
+upload, or deleted and then uploaded whole again, cannot be shared either.
+
+**Names.** Deletions are kept under the source and id the client sent; a pointer keeps the form that fits an object key. In
+a source, every character outside `A-Za-z0-9._-` becomes `_`, and the original is not kept. An id over 128 characters is
+cut and ends in `-` and 8 hex digits, and its original is kept only up to 255 characters. So both routes answer `not_found`
+for a source that contains `_`, and for a cut id without its original: a deletion could not be seen. It is not a 503, because
+trying again never helps. No known source name contains `_`. An id with another character outside that set is changed too,
+and its original is in the manifest (`canonical_session_id`) only since commit 31c17d70b. So share-transcript also answers
+`not_found` unless every manifest it reads names the asked id there, plain ids included. The next upload writes it.
+
+**After "delete all my uploads".** A reset can miss a session that the ledger does not name, and that session still has its
+old lines in its objects. So one line received before the owner's last reset, or less than 5 minutes after it, in SQL or in the
+fence, makes the whole session `not_found`. The margin is for clocks: a line's time is the ingest host's, a reset's can be the
+database's. The cost, accepted: a session first uploaded within 5 minutes after a reset cannot be shared. An
+unreadable time counts as before the reset. Lines are never filtered out. share-check never reads the lines, so there the
+session's first activity stands in, which can refuse a session that was uploaded whole after the reset. It compares that only
+with SQL's resets: from the fence it uses the deletions, not the reset time.
+
+**`uploadState` is always `unknown`.** A page never has a known gap: a missing or unreadable part is a 503. But this
+read cannot tell whether more of the session is still to be uploaded, so a client must present a share as what was
+stored at that moment, never as a finished session.
+
+**What it cannot prove** is how a user had signed in when a line was uploaded. `READ_API_SHARE_VERIFIED_WORKSPACES`
+(comma-separated `<org id>/<workspace id>` pairs, empty by default, wildcards refused at startup) is the operator's finding that every uploader
+that ever wrote to the workspace authenticated its user. With the S3 ledger it must also record, for that
+organization: `PIPELINE_KEY_PREFIX` and `LOCKER_BUCKET` are the ones ingest writes its fence under; the fence-authority
+marker that admits its uploads is valid and its backfills were verified complete; and withdrawals made before the S3
+ledger took over are still in SQL. With either ledger it must record that no session was deselected before migration
+20261104030000 was applied and turned on again since: `ingest_fence_versions` started empty there, so nothing marks such a
+session. For share-check, which does not read manifests, it must also record that no live
+manifest in this workspace was last written before 31c17d70b, that is, by a session-ingest writer without that commit
+(2026-11-03): those lack `canonical_session_id`, so a changed id cannot be traced ("Names", above). share-transcript
+refuses them itself. The routes do not read the fence-authority marker, and cannot see that history. If any of this is not known, do not list it. A workspace where an admin token could mint another
+user's session is not verified.
+
+**Not served.** The search index, buffered rows, stored titles, summaries and analysis are not bound to the proven
+bytes, so they are never read and are stated as `not_available`.
+
+**Cost and pod memory.** Each page rereads the whole session. Measured on one laptop with a local file store, not in
+a pod: one read of 9 MiB of raw lines about 0.15 s and 95 MiB of memory above idle; 33 MiB 0.6 to 0.7 s and 350 to
+380 MiB. Two different 33 MiB sessions at once: up to 1.6 s and 600 to 700 MiB, so about 880 MiB for the process; two of
+17 MiB: 370 MiB, about 540 MiB for the process. So each service instance runs two share reads at a time, at most one per
+session, with eight waiting (three per session), and fails the rest (503). Waiting counts against the read deadline
+and ends when the reader disconnects; a read past its deadline keeps its slot until its work has ended. The limit is
+per pod, not shared between pods. The first refusals run before a read has its slot; the ones after it, also after a failed read, keep it.
+
+Give the pod a memory limit of at least 1.5 GiB with the default `READ_API_CANONICAL_SCOPE_BYTES` (32 MiB), or at least
+1 GiB with 16 MiB. A 512 MiB pod must not serve this route. `/events`, timing and turns use the same bound and have no
+such limit, so a busy service needs more. A remote object store adds its own latency to the 3 s default deadline.
+Set `READ_API_CANONICAL_PIN_LAGGING_POINTER=true`: without it, reads of a session that is still uploading are often a 503.
+
+The cursor is encoded,
+not encrypted: it holds the session and machine ids, so a public page must not hand it to strangers.
+
+**Enabling.** Migration 20261216060000 applied, an image with this route, `LOCKER_BUCKET`, `PIPELINE_KEY_PREFIX`,
+`INGEST_LEDGER`, the fence read permission above, the flag, and at least one verified workspace.
+
 ### `GET /v1/sessions` list readiness (`READ_API_LIST_READINESS_ENABLED`, default off)
 
 Cloud lists sessions from this API and needs to tell, or filter, the sessions whose search projection is

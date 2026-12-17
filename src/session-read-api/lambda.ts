@@ -91,6 +91,8 @@ import { createClickHouseClient } from "../session-pipeline/vendor/search-index/
 import { createReadApi, parseDirectoryWorkspaces, type ReadApiDeps } from "./app.ts";
 import { sqlDirectory } from "./directory.ts";
 import { sqlSessionSources } from "./session-sources.ts";
+import { fencedSessionShareCheck, shareCheckWiring, sqlSessionShareCheck } from "./session-share-check.ts";
+import { parseVerifiedWorkspaces, sessionShareTranscript } from "./session-share-transcript.ts";
 import { sqlBriefTitles } from "./brief-titles.ts";
 import {
   READ_API_INTROSPECT_POSITIVE_TTL_MS_DEFAULT,
@@ -106,14 +108,14 @@ import {
   coordinationOverlapsEnabled, exactTrueFlag, parseCompleteSince, parseFactsBackend, parseSummarySearchBackend, readApiRouteEnabled,
   type SummarySearchBackendKind,
   READ_API_BRIEF_SUMMARY_ENABLED, READ_API_COORDINATION_ADVISORIES_ENABLED, READ_API_COORDINATION_OVERLAPS_BACKEND, READ_API_COORDINATION_OVERLAPS_ENABLED,
-  READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SOURCES_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED, READ_API_WORK_GROUPS_ENABLED, READ_API_WORK_GROUPS_WORKSPACES,
+  READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SHARE_CHECK_ENABLED, READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED, READ_API_SHARE_VERIFIED_WORKSPACES, READ_API_SESSION_SOURCES_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED, READ_API_WORK_GROUPS_ENABLED, READ_API_WORK_GROUPS_WORKSPACES,
   READ_API_DIGEST_BACKEND, READ_API_OUTPUT_BACKEND, READ_API_ADVISORY_PRIORITY_ENABLED, READ_API_ADVISORY_INSTANCE_ENABLED,
   READ_API_SESSION_PARTIAL_RETRYABLE, sessionPartialRetryableFlag,
 } from "./config.ts";
 import { sqlSessionIntel } from "./session-intel-workspace.ts";
 import { sqlWorkGroups } from "./work-groups.ts";
 import { parseAdvisoryNotifyRows, READ_API_ADVISORY_NOTIFY_ROWS } from "./advisory-priority.ts";
-import { poolTenantRunner, sqlLiveness, sqlOperatorErased, type SqlQuery } from "./liveness.ts";
+import { poolTenantRunner, READ_POOL_CONNECT_MS, READ_POOL_STATEMENT_MS, sqlLiveness, sqlOperatorErased, type SqlQuery } from "./liveness.ts";
 import { ERASE_FENCE_FLAG, eraseRuntimeFlag } from "../session-erase/flags.ts";
 import { createS3Store } from "../shared/vendor.ts";
 import { createAzureBlobStore, type AzureBlobConfig } from "../../packages/object-store/src/azure.ts";
@@ -714,12 +716,12 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     application_name: "96bulls-session-read-api",
     ssl: tls,
     idleTimeoutMillis: 60_000,
-    connectionTimeoutMillis: 2_000,
+    connectionTimeoutMillis: READ_POOL_CONNECT_MS,
     // Covers index queries and tenant completeness/liveness/directory SQL on
     // this pool. Queued work may outlive the HTTP deadline: these are limits
     // on acquisition and each server statement, not AbortSignal cancellation.
-    statement_timeout: 2_000, // Matches the existing reader-role bootstrap bound.
-    options: "-c statement_timeout=2000", // Nonempty: pg otherwise uses PGOPTIONS.
+    statement_timeout: READ_POOL_STATEMENT_MS, // Matches the existing reader-role bootstrap bound.
+    options: `-c statement_timeout=${READ_POOL_STATEMENT_MS}`, // Nonempty: pg otherwise uses PGOPTIONS.
   });
   pool.on("error", (err) => log.error("read api pool error", { error_code: (err as { code?: string }).code ?? "pool_error" }));
   // The admission principal: its own pool, never the read role's.
@@ -756,6 +758,25 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   const liveness = sqlLiveness(poolTenantRunner(pool as never));
   const operatorErased = entry === "service" && eraseRuntimeFlag(env, ERASE_FENCE_FLAG)
     ? sqlOperatorErased(poolTenantRunner(pool as never)) : undefined;
+  // The self-host service only. Enabled without a proven SQL ledger it stays off (501) and says so once.
+  const shareCheck = entry === "service" ? shareCheckWiring(env, READ_API_SESSION_SHARE_CHECK_ENABLED) : "off";
+  if (shareCheck === "ledger_unproven") log.warn("session share-check stays off: it needs INGEST_LEDGER=sql set explicitly", { reason: shareCheck });
+  // The self-host service only, for the ledger ingest uses. sql: the share-check's own SQL ownership proof must hold too.
+  // s3: SQL has no owners, so the stored lines alone prove them. The ledger's fence is read either way: this process
+  // cannot see ingest's setting, and a wrong `sql` here must not hide a withdrawal.
+  const shareLedger = env.INGEST_LEDGER;
+  const shareTranscript = entry !== "service" || !exactTrueFlag(env[READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED]) ? "off"
+    : !canonical?.shareFenced ? "locker_not_configured"
+    : shareLedger === "sql" || shareLedger === "s3" ? "on" : "ledger_unproven";
+  if (shareTranscript !== "off" && shareTranscript !== "on")
+    log.warn("session share-transcript stays off: it needs LOCKER_BUCKET, PIPELINE_KEY_PREFIX and INGEST_LEDGER=sql or s3", { reason: shareTranscript });
+  const shareTranscriptDeps = shareTranscript === "on"
+    ? { sessionShareTranscript: sessionShareTranscript({
+        check: sqlSessionShareCheck(poolTenantRunner(pool as never), shareLedger === "sql" ? "ledger" : "objects"),
+        fenced: canonical!.shareFenced!,
+        verifiedWorkspaces: parseVerifiedWorkspaces(env[READ_API_SHARE_VERIFIED_WORKSPACES]),
+        ...canonical!.share,
+      }) } : {};
   // The self-host service only, READ_API_DIGEST_ENABLED=1 (digest-narrative-selfhost.ts): the
   // narrative cache on this read pool and, with a model, key and READ_API_DIGEST_NARRATIVE_DB_URL,
   // in-process generation through a separate writer pool. Also returned beside `deps`; it serves
@@ -798,6 +819,10 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     ...(summarySearch ? { summarySearch: true } : {}),
     ...(summarySearchPg ? { summarySearchBackend: "postgres" as const } : {}),
     ...(exactTrueFlag(env[READ_API_SESSION_SOURCES_ENABLED]) ? { sessionSources: sqlSessionSources(poolTenantRunner(pool as never)) } : {}),
+    ...(shareCheck === "on" ? { sessionShareCheck: canonical?.shareFenced
+      ? fencedSessionShareCheck(sqlSessionShareCheck(poolTenantRunner(pool as never)), canonical.shareFenced)
+      : sqlSessionShareCheck(poolTenantRunner(pool as never)) } : {}),
+    ...shareTranscriptDeps,
     ...(messageOrigin ? { messageOrigin: true } : {}),
     briefTitles: sqlBriefTitles(poolTenantRunner(pool as never)),
     briefTitleWorkspaces: parseDirectoryWorkspaces(env.READ_API_BRIEF_TITLES_WORKSPACES),

@@ -90,6 +90,8 @@ export interface CanonicalDeps {
    * sequential read, exactly as before.
    */
   fetchConcurrency?: number;
+  /** share-transcript only: the ownership proof over every stored record (SearchIndexDeps.admitParts). */
+  admitParts?: Parameters<typeof readCanonicalScope>[2]["admitParts"];
 }
 export const CANONICAL_SCOPE_BYTES = 16 * 1024 * 1024;
 const MAX_POINTERS = 64; // RPC has LIMIT 64 without a sentinel: refuse the boundary.
@@ -269,6 +271,7 @@ async function snapshotWithLimits(
           : (deps.prefix.PIPELINE_KEY_PREFIX ?? ""),
       decompress: deps.decompress,
       ...(deps.fetchConcurrency !== undefined ? { fetchConcurrency: deps.fetchConcurrency } : {}),
+      ...(deps.admitParts ? { admitParts: deps.admitParts } : {}),
       reader: {
         ...reader,
         async read(key) {
