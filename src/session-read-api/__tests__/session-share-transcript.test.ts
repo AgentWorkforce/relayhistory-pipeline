@@ -23,7 +23,7 @@ import { poolTenantRunner, READ_POOL_CONNECT_MS, READ_POOL_STATEMENT_MS } from "
 import { sqlCanonicalPointers } from "../session-timing-source.ts";
 import { sqlSessionShareCheck, type ShareCheckVerdict } from "../session-share-check.ts";
 import { shareFenced } from "../session-share-fence.ts";
-import { parseVerifiedWorkspaces, proveUploads, SHARE_CURSOR_PREFIX, SHARE_RESET_MARGIN_MS, sessionShareTranscript, shareFinalBackstopMs, shareReadSlots, type ShareTranscriptDeps } from "../session-share-transcript.ts";
+import { parseVerifiedWorkspaces, plainWords, proveUploads, SHARE_CURSOR_PREFIX, SHARE_RESET_MARGIN_MS, sessionShareTranscript, shareFinalBackstopMs, shareReadSlots, type ShareTranscriptDeps } from "../session-share-transcript.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => cleanups.splice(0).forEach((f) => f()));
@@ -97,10 +97,41 @@ describe("what proves an upload", () => {
     expect(r.events.map((e) => e.content)).toEqual(["one", "two"]);
     expect(r.nextCursor).toBeNull();
     expect(r.generation).toMatch(/^[0-9a-f]{64}$/u);
-    for (const e of r.events) expect(Object.keys(e).sort()).toEqual(["actorName", "actorRole", "content", "contentTruncated", "eventId", "kind", "toolName", "toolStatus", "ts", "type"]);
+    for (const e of r.events) expect(Object.keys(e).sort()).toEqual(["actorName", "actorRole", "content", "contentKind", "contentTruncated", "eventId", "kind", "toolName", "toolStatus", "ts", "type"]);
     expect(JSON.stringify(r)).not.toMatch(/user-1|srv_|org-a/u);
     // Before the read and after it.
     expect(w.checks).toEqual(Array(2).fill({ ...TENANT, source: "claude", sessionId: "sess-1" }));
+  });
+
+  test("an event says whether it is plain words; reasoning, tool calls and other agents' messages are not", async () => {
+    const kindOf = async (...payloads: Record<string, unknown>[]) => {
+      const w = world();
+      for (const [i, payload] of payloads.entries()) await w.put({ batchId: `batch-${i}`, payload });
+      const r = await w.read(KEY);
+      if (!r.eligible) throw new Error(r.reason);
+      return r.events.map((e) => e.contentKind);
+    };
+    expect(await kindOf({ kind: "text" }, { kind: "text", role: "assistant" }, { kind: "thinking", role: "assistant" }, { kind: "tool_use", role: "assistant" }, {}))
+      .toEqual(["text", "text", "other", "other", "other"]);
+    const text = { role: "user", kind: "text", text: "hi" };
+    const is = (payload: unknown, kind = "session_event") => plainWords({ kind, payload });
+    expect([is(text), is({ ...text, origin_kind: "human" }), is({ ...text, role: "assistant" })]).toEqual([true, true, true]);
+    for (const over of [{ kind: "tool_result" }, { kind: "TEXT" }, { kind: undefined }, { role: "tool_result" }, { role: "system" }, { role: undefined },
+      { origin_kind: "peer" }, { origin_kind: "task-notification" }, { origin_kind: "new" }, { control_kind: "command" }, { is_meta: true }, { is_meta: 1 },
+      { is_sidechain: true }, { is_sidechain: true, role: "assistant", agent_id: "a" }, { role: "assistant", subagent_session_id: "s" }])
+      expect([over, is({ ...text, ...over })]).toEqual([over, false]);
+    for (const kind of ["history", "tool_call", "file_edit", "trajectory"]) expect(is(text, kind)).toBe(false);
+    for (const payload of [null, undefined, "text", [text]]) expect(is(payload)).toBe(false);
+  });
+
+  test("an id stored twice is plain words only if both copies are", async () => {
+    for (const [first, second] of [["tool_use", "text"], ["text", "tool_use"], ["text", "text"]]) {
+      const w = world();
+      await w.put({ payload: { kind: first } });
+      await w.put({ batchId: "batch-2", payload: { kind: second }, stored: (r) => ({ ...r, record_id: "batch-1-0", revision: 2 }) });
+      const r = await w.read(KEY);
+      expect(r.eligible && [...new Set(r.events.map((e) => e.contentKind))]).toEqual([first === second ? "text" : "other"]);
+    }
   });
 
   test("one user's session from two machines is proven machine by machine", async () => {

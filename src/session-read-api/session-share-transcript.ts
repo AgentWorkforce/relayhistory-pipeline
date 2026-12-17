@@ -24,6 +24,8 @@
  * Never used here: the search index, buffered rows, stored titles, summaries or analysis. They are not bound to the
  * proven bytes, so they are stated as not available.
  */
+import { messageOrigin, messageSubagent } from "../../packages/pipeline/src/lib/pipeline/message-origin.ts";
+import { deliveryMachine } from "../../packages/pipeline/src/lib/pipeline/relayhistory-projection.ts";
 import { LEGACY_EXPORT_ORIGIN_ID } from "../shared/legacy-export-machine.ts";
 import { neonDerivedManifest } from "../shared/never-in-neon.ts";
 import { TURN_ORIGIN_ID } from "../session-ingest/turns.ts";
@@ -90,11 +92,29 @@ export function proveUploads(workspaceId: string, userId: string, sessionId: str
 }
 
 /** What a stranger may see of an event: no user, machine, project or file list. */
-export type SharedEvent = Pick<ShapedEvent, "eventId" | "kind" | "type" | "ts" | "actorName" | "actorRole" | "toolName" | "toolStatus" | "content" | "contentTruncated">;
-const sharedEvent = (e: ShapedEvent): SharedEvent => ({
+export type SharedEvent = Pick<ShapedEvent, "eventId" | "kind" | "type" | "ts" | "actorName" | "actorRole" | "toolName" | "toolStatus" | "content" | "contentTruncated"> & {
+  /** "text": words the person or the assistant addressed to the other. "other": anything else, or not known. */
+  contentKind: "text" | "other";
+};
+const sharedEvent = (e: ShapedEvent, contentKind: SharedEvent["contentKind"]): SharedEvent => ({
   eventId: e.eventId, kind: e.kind, type: e.type, ts: e.ts, actorName: e.actorName, actorRole: e.actorRole,
-  toolName: e.toolName, toolStatus: e.toolStatus, content: e.content, contentTruncated: e.contentTruncated,
+  toolName: e.toolName, toolStatus: e.toolStatus, content: e.content, contentTruncated: e.contentTruncated, contentKind,
 });
+
+/**
+ * Is this stored record plain words between the person and the assistant? The capture client stores reasoning, tool calls
+ * and tool results as session events too, under the assistant's role, and tells them apart only in its own payload field
+ * `kind`, which the projected event does not carry. Nor are a subagent's, another agent's or the harness's own messages
+ * the person's words. The prompt log (`history`) names no author, so it is "other" as well.
+ */
+export function plainWords(record: { kind: string; payload?: unknown }): boolean {
+  const p = record.payload;
+  if (record.kind !== "session_event" || !p || typeof p !== "object" || Array.isArray(p)) return false;
+  const payload = p as Record<string, unknown>;
+  if (payload.kind !== "text" || (payload.role !== "user" && payload.role !== "assistant")) return false;
+  const origin = messageOrigin(record.kind, payload);
+  return (origin === null || origin === "human" || origin === "agent") && messageSubagent(record.kind, payload) === null;
+}
 
 export type ShareTranscriptResult =
   | { eligible: false; reason: ShareRefusal }
@@ -204,11 +224,17 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
     if (before) return { eligible: false, reason: before };
 
     const uploads = proveUploads(workspaceId, userId, sessionId);
+    const words = new Map<string, boolean>();
     const proof: UploadProof = {
       // The pointer lookup also answers to a session's physical id; the read itself takes only the canonical one.
       pointers(pointers) { if (pointers.some((p) => p.session_id !== sessionId)) throw new NoSuchSession(); uploads.pointers(pointers); },
       parts(parts) {
         uploads.parts(parts);
+        // By event id, as the projection builds it. An id stored more than once is text only if every copy is.
+        for (const r of parts.flatMap((p) => p.records)) {
+          const id = `${deliveryMachine(workspaceId, r.origin_id)}:${r.record_id}`;
+          words.set(id, words.get(id) !== false && plainWords(r));
+        }
         oldestMs = NaN;
         for (const [i, r] of parts.flatMap((p) => p.records).entries()) {
           const ms = Date.parse(String(r.received_at));
@@ -224,6 +250,7 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
       return Promise.race([settled(lookups), new Promise<void>((done) => { timer = setTimeout(done, finalBackstopMs); })]).finally(() => clearTimeout(timer));
     };
     const attempt = async (mayRetry: boolean) => {
+      words.clear();
       let generation = "", read: CanonicalIdentity | undefined, release: (() => void) | undefined, work: Promise<unknown> = Promise.resolve(), over = false;
       try {
         const page = await canonicalEventPage({
@@ -293,7 +320,7 @@ export function sessionShareTranscript(deps: ShareTranscriptDeps): SessionShareT
     if (!result.eligible) return result;
     const { page, generation } = result;
     return {
-      eligible: true, generation, events: page.events.map(sharedEvent),
+      eligible: true, generation, events: page.events.map((e) => sharedEvent(e, words.get(e.eventId) ? "text" : "other")),
       nextCursor: page.nextCursor === null ? null : SHARE_CURSOR_PREFIX + page.nextCursor.slice(CANONICAL_CURSOR_PREFIX.length),
     };
   };

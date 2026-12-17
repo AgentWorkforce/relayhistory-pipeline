@@ -624,13 +624,19 @@ workspace and user come only from the token.
 ```json
 {"sessionId":"<id>","source":"claude","eligible":true,"generation":"<sha256>","uploadState":"unknown","title":null,
  "summary":{"short":{"status":"not_available"},"long":{"status":"not_available"}},"analysis":{"status":"not_available"},
- "events":[{"eventId":"","kind":"","type":"","ts":"","actorName":"","actorRole":"","toolName":"","toolStatus":"","content":"","contentTruncated":false}],
+ "events":[{"eventId":"","kind":"","type":"","ts":"","actorName":"","actorRole":"","toolName":"","toolStatus":"","content":"","contentTruncated":false,"contentKind":"text"}],
  "nextCursor":null}
 {"sessionId":"<id>","source":"claude","eligible":false,"reason":"unverifiable_origin"}
 ```
 
 Events are oldest first; every name, role, tool and content field can be null. They carry no user, machine, project or file-list field; the text itself is as ingest
 stored it, after the ingest scrub, and can name any of them.
+
+`contentKind` is always there. `text` means plain words between the person and the assistant. Everything else, and anything
+the stored line does not settle, is `other`: reasoning, tool calls and results (stored under the assistant's role, and
+told apart only by the capture client's own `kind`), a subagent's, another agent's or the harness's messages, the prompt
+log, and lines from clients that send no `kind`. A user message from a client that records no origin is still `text`, so
+it can be one that a program typed. A public link uses it to choose what people without an account may see.
 
 | Answer | When |
 | --- | --- |
