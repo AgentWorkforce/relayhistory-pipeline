@@ -61,13 +61,16 @@ Guard obligations on the pipeline side:
   a retry happens only for `40P01` after that rollback succeeds, and any other error,
   or a failed rollback, stops the run.
   It runs on the same client under the same advisory lock, never re-runs an earlier
-  schema step, `beforeWrite` or the claim, and rethrows after the third attempt. With
-  the guard's timeouts, the worst case for that step is three attempts of at most
-  `statement_timeout` each, plus 3s of sleep.
+  schema step, `beforeWrite` or the claim, and rethrows after the third attempt. These
+  bounds do not give the step a wall-clock deadline: an attempt is several statements
+  (`BEGIN`, the mode binding, the hardening checks, the verifier SQL, the optional
+  marker update, `COMMIT` or `ROLLBACK`), and `statement_timeout` limits each one
+  separately, not the attempt or the transaction.
 - **Connection cleanup.** The guard calls `release()` on its connection. A dedicated
   `pg.Client` has `end()`, not `release()`, so the adapter wraps it with a `release()`
   that calls `end()` exactly once on every path, including a refusal before the claim
-  and a failure after it.
+  and a failure after it. If `connect()` throws before the adapter is returned, the
+  connection factory itself ends the client it allocated.
 - **No other entry points.** No CLI `--plan`, `inspectMigrations` or manual SQL against
   the clone.
 
