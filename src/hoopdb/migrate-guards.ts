@@ -16,6 +16,7 @@ import {
   MIGRATION_SENTINELS,
   RETAINED_BY_ROLLBACK,
 } from "./migration-sentinels.ts";
+import { transcriptRelevance } from "./transcript-relevance-catalog.ts";
 
 export interface GuardClient {
   query<R = Record<string, unknown>>(
@@ -1468,6 +1469,21 @@ async function tablePopulated(client: GuardClient, table: string): Promise<boole
   }
 }
 
+const TRANSCRIPT_RELEVANCE_STEP = "upstream:20261204201052_transcript_search_relevance.sql";
+
+/** null: none of the step's objects exist. []: exactly what the 7ee12610 bootstrap left, on a table with
+ * nothing additional, missing or changed. Otherwise what differs, as the refusal names it: kinds and plain
+ * identifiers only, because the message reaches the migrate log. */
+async function transcriptRelevanceRefusals(client: GuardClient): Promise<string[] | null> {
+  try {
+    const { verdict, differences } = await transcriptRelevance(client);
+    if (verdict === "absent") return null;
+    return differences.map((d) => `${d.what} ${d.kind} ${/^[a-z_][a-z0-9_]*(?:\([a-z0-9_ ,[\]]*\))?$/.test(d.name) ? d.name : "with an unprintable name"}`);
+  } catch {
+    return ["catalog comparison failed"]; // can't look: fail closed
+  }
+}
+
 /**
  * Refuses, before any write, unless the database is either empty of this migration
  * set or exactly a ledgered prefix of each migration lane. Upstream and 96Bulls are
@@ -1552,15 +1568,25 @@ export async function sequencePreflight(
     for (const o of inventoryOf(sql[i]!)) seen.add(key(o));
   }
   const found: string[] = [];
+  const relevanceCompared = new Set<string>();
   for (let i = 0; i < names.length; i++) {
     if (ledger.has(names[i]!)) continue;
+    // The 7ee12610 consumer bootstrap could finish before this migration. It
+    // created the whole relevance set without the migration's comment marker.
+    // Adopt only that exact, committed set; anything else refuses here, by name,
+    // ahead of other steps' objects because the message lists only a few.
+    const relevance = names[i] === TRANSCRIPT_RELEVANCE_STEP ? await transcriptRelevanceRefusals(client) : null;
+    if (relevance) {
+      relevanceCompared.add(names[i]!);
+      found.unshift(...relevance.map((d) => `${d} on search_index.transcript_events (${names[i]})`));
+    }
     const inventory = inventoryOf(sql[i]!);
     for (const o of inventory) {
       const id = key(o);
       if (seen.has(id)) continue;
       seen.add(id);
       // An object this step's own rollback keeps (RETAINED_BY_ROLLBACK): the step re-adopts and re-verifies it.
-      if (RETAINED_BY_ROLLBACK[names[i]!]?.includes(id)) continue;
+      if (RETAINED_BY_ROLLBACK[names[i]!]?.includes(id) || relevance) continue;
       if (
         (await exists(client, o)) &&
         !(o.kind === "index" &&
@@ -1607,7 +1633,7 @@ export async function sequencePreflight(
     const exact = ADOPTABLE_INDEX_STEPS[names[i]!]?.exactBodies;
     if (applied && replacesFunctions && exact?.length && (await exactBodiesLive(client, sql[i]!, exact)))
       applied = false;
-    if (applied) found.push(`sentinel ${sentinel.evidence} (${names[i]})`);
+    if (applied && !relevanceCompared.has(names[i]!)) found.push(`sentinel ${sentinel.evidence} (${names[i]})`);
   }
   if (found.length)
     throw guardError(

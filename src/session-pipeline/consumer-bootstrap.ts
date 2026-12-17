@@ -73,6 +73,10 @@ export interface BootstrapIo {
  * function name is hashtextextended, and a typo fails every run with 42883. */
 export async function bootstrapLock(owner: SqlExecutor): Promise<void> {
   await owner.query("SET LOCAL lock_timeout = '30s'");
+  // The migrator holds this session advisory lock from its read-only preflight
+  // through ledger commit. Serialize the relevance DDL with that preflight so
+  // it can observe either the complete bootstrap or no bootstrap objects.
+  await owner.query("SELECT pg_advisory_xact_lock(961996, 1)");
   await owner.query("SELECT pg_advisory_xact_lock(hashtextextended('search-consumer-bootstrap', 0))");
 }
 
