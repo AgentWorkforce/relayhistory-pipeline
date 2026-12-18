@@ -106,6 +106,26 @@ A snapshot restore keeps staging's ownership, so the agreed design is:
 
   No cross-environment credential tests.
 
+## Search bootstrap objects (read-only gate before dispatch)
+
+Pending step upstream #121, `20261204201052_transcript_search_relevance.sql`, creates
+objects that the consumer's search bootstrap (`ensureSchema`) can also create, without
+a ledger row. At the base commit the migrator then refuses with `unledgered_schema`
+before the claim and before any schema SQL: safe, but the rehearsal stops. A later
+commit on `main` (`f5eb6d0ae`) adopts those objects only on an exact catalog match and
+adds a read-only comparison, `scripts/sql/transcript-relevance-check.sql`. It cannot
+be dropped in under these pins: `main` also adds a later migration, which changes the
+generation, the image and the migrator code.
+
+So, on the isolated clone, before dispatch, the operator runs that comparison
+read-only (or an equivalent query pinned for review) and records the result:
+
+- **Objects absent:** the pins above stand.
+- **Objects present and an exact match:** stop. Re-pin to a reviewed build that
+  contains `f5eb6d0ae` with the later migration held. That needs a new generation,
+  image and review before any dispatch.
+- **Objects present and different:** stop.
+
 ## Claim and failure semantics
 
 - The isolation operator creates the protected clone-identity marker before dispatch.
