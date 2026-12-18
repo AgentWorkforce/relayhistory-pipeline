@@ -219,6 +219,45 @@ function projectedRelationshipEvidence(rows: readonly CatalogProjectionRow[]): M
 }
 
 /**
+ * The tool-use references the session's relationship rows cite (`evidence_kind` "tool_use"
+ * and a private `evidence_ref`), bounded exactly as `directoryCatalogFromProjection` reads them.
+ * Only the canonical readers' private catalog join calls this; the refs never leave it.
+ */
+export function relationshipEvidenceRefs(rows: readonly CatalogProjectionRow[]): Set<string> {
+  const refs = new Set<string>();
+  for (const { table, row } of rows) {
+    if (table !== "session_relationships" || bounded(row.evidence_kind, 64) !== "tool_use") continue;
+    const ref = bounded(row.evidence_ref, 512);
+    if (ref) refs.add(ref);
+  }
+  return refs;
+}
+
+/**
+ * A projected `convergence_events` row reduced to what the relationship evidence join reads
+ * (kind, event id, timestamp and the tool_use_id), or null when it is not a tool call citing one
+ * of `refs`. No tool name, input, output or other payload field is kept, so the result can only
+ * ever reach `directoryCatalogFromProjection`, never a shared or public row. A tombstone (null
+ * payload) or a row without a tool_use_id is not evidence.
+ */
+export function relationshipEvidenceRow(
+  row: Record<string, unknown>,
+  refs: ReadonlySet<string>,
+): CatalogProjectionRow | null {
+  if (refs.size === 0 || row.kind !== "tool_call") return null;
+  const record = row.record;
+  if (!record || typeof record !== "object" || Array.isArray(record)) return null;
+  const payload = (record as Record<string, unknown>).payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const toolUse = bounded((payload as Record<string, unknown>).tool_use_id, 512);
+  if (!toolUse || !refs.has(toolUse)) return null;
+  return {
+    table: "convergence_events",
+    row: { kind: "tool_call", event_id: row.event_id, ts: row.ts, record: { payload: { tool_use_id: toolUse } } },
+  };
+}
+
+/**
  * The catalog of one session from its projection rows. The newest `session` row wins
  * every scalar (rows are in event order, as the live projection keeps them); agent
  * names and models are the union.

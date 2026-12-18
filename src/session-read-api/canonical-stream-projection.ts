@@ -56,6 +56,8 @@ import { parseSessionKey, type ManifestV1, type ObjectStore } from "../../packag
 import { toIndexRow, tsMillis, type IndexRow } from "../session-pipeline/vendor/search-index/rows.ts";
 import {
   directoryCatalogFromProjection,
+  relationshipEvidenceRefs,
+  relationshipEvidenceRow,
   type CatalogProjectionRow,
   type DirectoryCatalog,
 } from "../hoopdb/session-directory-catalog.ts";
@@ -832,6 +834,11 @@ export async function streamCanonicalScope(
   const kinds = new Set<string>();
   const seenKeys = new Set<string>();
   let inWindow = 0;
+  // The private catalog join's tool-call evidence, keyed as the whole read keys its rows (the
+  // last projection of an event wins). Only calls a relationship cites are held, reduced to
+  // kind, event id, ts and tool_use_id; they never reach facts() or any raw output.
+  const evidenceRefs = relationshipEvidenceRefs(projErr.has(D) ? [] : catalogRows);
+  const evidenceByKey = new Map<string, CatalogProjectionRow>();
   try {
     await pass(async () => {
       for await (const p of projected()) {
@@ -843,6 +850,9 @@ export async function streamCanonicalScope(
         const key = streamIndexKey({ machineId: p.indexRow.machine_id, source: p.indexRow.source, kind: p.indexRow.kind, eventId: p.indexRow.event_id });
         if (seenKeys.has(key)) duplicate = true;
         seenKeys.add(key);
+        const evidence = relationshipEvidenceRow(p.row, evidenceRefs);
+        if (evidence) evidenceByKey.set(key, evidence);
+        else evidenceByKey.delete(key);
         if (!builderFailed)
           try {
             builder.add({ ...p.row, _index_fingerprint: p.indexRow.fingerprint }, p.slot);
@@ -891,7 +901,8 @@ export async function streamCanonicalScope(
     } catch {
       reasons.push("directory_event_metadata_invalid");
     }
-  const catalogOut = directoryCatalogFromProjection(projErr.has(D) ? [] : catalogRows);
+  const catalogOut = directoryCatalogFromProjection(projErr.has(D) ? [] : [...catalogRows, ...evidenceByKey.values()]);
+  evidenceByKey.clear();
   const unique = [...new Set(reasons)];
   // Invalid legacy evidence is dropped while valid live canonical rows remain
   // complete, matching readCanonicalScope. The reason is retained for the

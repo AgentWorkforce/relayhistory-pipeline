@@ -8,6 +8,8 @@ import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
 import {
   directoryCatalogFromProjection,
   directoryCatalogWriter,
+  relationshipEvidenceRefs,
+  relationshipEvidenceRow,
   writeDirectoryCatalog,
   writeLegacyDirectoryCatalog,
 } from "../session-directory-catalog.ts";
@@ -263,6 +265,38 @@ test("relationship evidence resolves only to one readable projected tool-call ev
   ]).relationships[0];
   expect(ambiguous).not.toHaveProperty("evidenceEventId");
   expect(ambiguous).not.toHaveProperty("evidenceObservedAt");
+});
+test("the readers' private evidence input keeps only cited tool calls, reduced, and skips tombstones", () => {
+  const rows = [
+    { table: "session_relationships", row: { relationship_uid: "a", evidence_kind: "tool_use", evidence_ref: " toolu-a " } },
+    { table: "session_relationships", row: { relationship_uid: "b", evidence_kind: "file_edit", evidence_ref: "toolu-b" } },
+    { table: "session_relationships", row: { relationship_uid: "c", evidence_kind: "tool_use", evidence_ref: null } },
+    { table: "session_catalog", row: { evidence_kind: "tool_use", evidence_ref: "toolu-d" } },
+  ];
+  const refs = relationshipEvidenceRefs(rows);
+  expect([...refs]).toEqual(["toolu-a"]);
+  const call = {
+    kind: "tool_call", event_id: "machine:call-a", ts: "2026-12-06T11:12:13.456Z", tool_name: "Task", content: "secret prompt",
+    record: { deliveryRecordId: "call-a", payload: { tool_use_id: "toolu-a", name: "Task", input: { prompt: "secret prompt" } } },
+  };
+  // Reduced to what the join reads: no tool name, input, content or other payload field.
+  expect(relationshipEvidenceRow(call, refs)).toEqual({
+    table: "convergence_events",
+    row: { kind: "tool_call", event_id: "machine:call-a", ts: "2026-12-06T11:12:13.456Z", record: { payload: { tool_use_id: "toolu-a" } } },
+  });
+  // A tombstone (null payload), another kind, an uncited ref or no refs at all are not evidence.
+  expect(relationshipEvidenceRow({ ...call, record: { deliveryRecordId: "call-a", payload: null } }, refs)).toBeNull();
+  expect(relationshipEvidenceRow({ ...call, record: null }, refs)).toBeNull();
+  expect(relationshipEvidenceRow({ ...call, kind: "message" }, refs)).toBeNull();
+  expect(relationshipEvidenceRow({ ...call, record: { payload: { tool_use_id: "toolu-b" } } }, refs)).toBeNull();
+  expect(relationshipEvidenceRow(call, new Set())).toBeNull();
+  // A tombstone beside the real call neither resolves nor blocks it.
+  const relationship = { table: "session_relationships", row: { relationship_uid: "a", child_session_id: "child",
+    child_model: null, child_agent_name: null, child_agent_type: null, relationship: "spawn", evidence_kind: "tool_use", evidence_ref: "toolu-a" } };
+  const tombstone = { table: "convergence_events", row: { kind: "tool_call", event_id: "machine:gone", ts: "2026-12-06T11:00:00.000Z", record: { payload: null } } };
+  expect(directoryCatalogFromProjection([relationship, tombstone]).relationships[0]).not.toHaveProperty("evidenceEventId");
+  expect(directoryCatalogFromProjection([relationship, tombstone, relationshipEvidenceRow(call, refs)!]).relationships[0])
+    .toMatchObject({ evidenceEventId: "machine:call-a", evidenceObservedAt: "2026-12-06T11:12:13.456Z" });
 });
 test("projector never calls truncated model or relationship metadata complete", () => {
   const models = directoryCatalogFromProjection([

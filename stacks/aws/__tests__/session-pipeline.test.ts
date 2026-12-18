@@ -262,11 +262,12 @@ describe("session pipeline: inputs", () => {
       expect(sessionPipelineEnv({ stage: STAGE, bucket: t.bucket, names: p, p: pipeline }).SESSION_ANALYSIS_CACHE_ENABLED).toBe("0");
   });
 
-  it("desktopCatalog: true is refused until migration 20261105031000 and its review; false/absent keep working", () => {
+  it("desktopCatalog: true needs searchIndex: true; false/absent keep working", () => {
     expect(() => validate(withPipeline({ desktopCatalog: true }))).toThrow(
-      "desktopCatalog requires the forget/reproject fix (migration 20261105031000) and its review; not wired yet",
+      "transcriptStore.sessionPipeline.desktopCatalog requires searchIndex: true",
     );
-    expect(() => validate(withPipeline({ searchIndex: true, desktopCatalog: true }))).toThrow(/desktopCatalog requires the forget\/reproject fix/);
+    expect(() => validate(withPipeline({ searchIndex: false, desktopCatalog: true }))).toThrow(/desktopCatalog requires searchIndex: true/);
+    expect(() => validate(withPipeline({ searchIndex: true, desktopCatalog: true }))).not.toThrow(/sessionPipeline/);
     expect(() => validate(withPipeline({ desktopCatalog: false }))).not.toThrow(/sessionPipeline/);
     expect(() => validate(withPipeline({ searchIndex: true, desktopCatalog: false }))).not.toThrow(/sessionPipeline/);
     expect(() => validate(withPipeline({}))).not.toThrow(/sessionPipeline/);
@@ -278,6 +279,8 @@ describe("session pipeline: inputs", () => {
     const names = sessionPipelineNames(STAGE, ACCOUNT, REGION);
     for (const sp of [{}, { searchIndex: true }, { searchIndex: true, desktopCatalog: false }, { searchIndex: true, replayPages: false, maxConcurrency: 4, reconcileMinutes: 30, briefs: { enabled: true } }])
       expect(sessionPipelineEnv({ stage: STAGE, bucket: t.bucket, names, p: sp }).SESSION_DESKTOP_CATALOG_ENABLED).toBe("0");
+    // Only the explicit input selects the desktop writer (the work-groups spawn tier's evidence).
+    expect(sessionPipelineEnv({ stage: STAGE, bucket: t.bucket, names, p: { searchIndex: true, desktopCatalog: true } }).SESSION_DESKTOP_CATALOG_ENABLED).toBe("1");
     // Every stage input present in the tree (local captures, which are not committed, and the
     // committed examples) that carries a session pipeline. docs/plans may be absent.
     const root = fileURLToPath(new URL("../../../", import.meta.url));

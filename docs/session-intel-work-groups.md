@@ -32,8 +32,14 @@ complete, singly rooted spawn trees whose relationship reference resolves to one
 Cycles, shared children, ambiguous evidence and truncated reads publish no guessed group. Storage writes go only
 through `sessions.work_groups_publish_v1`; the producer never blocks ingest or the read path. The source relationship
 reference is retained only as ephemeral input to the private catalog/event join and is absent from shared canonical
-rows. The current canonical readers give the resolver catalog rows without projected tool calls, so the spawn tier
-remains fail-closed in this slice: it publishes task-title groups but no spawn tree.
+rows. Both canonical readers (`readCanonicalScope` and the streamed reconcile) hand the resolver, besides the catalog
+rows, each projected tool call that a relationship's `evidence_ref` cites, reduced to kind, event ID, timestamp and
+`tool_use_id`; these reduced rows feed only `directoryCatalogFromProjection` and never a raw read or the facts pass. A
+tool_use_id that names two different events, or a tool call without a payload (a tombstone), gives the edge no
+evidence. The evidence reaches `sessions.session_directory_relationships` only through the desktop catalog writer, so
+spawn trees are published only on a stage deployed with `transcriptStore.sessionPipeline.desktopCatalog: true`
+(docs/session-desktop-catalog.md); elsewhere the spawn tier stays fail-closed and the producer publishes task-title
+groups only.
 
 For a bounded first snapshot, set `WORK_GROUPS_PRODUCER_RUN_ONCE=true` together with
 `WORK_GROUPS_PRODUCER_ENABLED=true` and exactly one `READ_API_DIRECTORY_WORKSPACES` entry. This mode uses the same

@@ -35,6 +35,8 @@ import {
 } from "../session-pipeline/vendor/search-index/rows.ts";
 import {
   directoryCatalogFromProjection,
+  relationshipEvidenceRefs,
+  relationshipEvidenceRow,
   type DirectoryCatalog,
   type CatalogProjectionRow,
 } from "../hoopdb/session-directory-catalog.ts";
@@ -421,6 +423,23 @@ function publicCatalogProjectionRow(input: CatalogProjectionRow): CatalogProject
   return { table: input.table, row };
 }
 
+/** The private catalog join's input: the catalog rows, then each projected tool call
+ * (deduplicated as the read's own rows are) that a relationship's evidence_ref cites,
+ * reduced by relationshipEvidenceRow. Never part of projectionRows. */
+function catalogWithRelationshipEvidence(
+  catalogRows: readonly CatalogProjectionRow[],
+  events: Iterable<Json>,
+): CatalogProjectionRow[] {
+  const refs = relationshipEvidenceRefs(catalogRows);
+  if (refs.size === 0) return [...catalogRows];
+  const evidence: CatalogProjectionRow[] = [];
+  for (const row of events) {
+    const reduced = relationshipEvidenceRow(row, refs);
+    if (reduced) evidence.push(reduced);
+  }
+  return [...catalogRows, ...evidence];
+}
+
 export interface ScopeRead {
   records: RelayhistoryStreamRecord[];
   projectionRows: Array<{ table: string; row: Record<string, unknown> }>;
@@ -759,7 +778,10 @@ export async function readCanonicalScope(
     partial: false,
     revision,
     reasons: [...new Set(reasons)],
-    catalog: directoryCatalogFromProjection(catalogRows),
+    // The private catalog join also reads the tool calls its relationships cite (only kind,
+    // event id, ts and tool_use_id), so a spawn edge can name its evidence event. They are
+    // not projectionRows: nothing here changes what a raw read returns.
+    catalog: directoryCatalogFromProjection(catalogWithRelationshipEvidence(catalogRows, metadataByKey.values())),
     directorySessionId: directoryIds.size === 1 ? [...directoryIds][0]! : null,
     events: metadata,
     displayOmitted,

@@ -157,6 +157,70 @@ test("relationship evidence refs stay private in both whole and streamed raw out
   expect(streamedRelationship?.row).not.toHaveProperty("evidence_ref");
 }, 30_000);
 
+/** A parent session: one spawn relationship citing tool_use_id `ref`, and the tool calls given. */
+function spawnLines(ref: string, calls: Array<{ id: string; ms: number; toolUse: string }>): Line[] {
+  const origin = "capacity:spawn";
+  const machine = deliveryMachine(ID.workspaceId, origin);
+  return [
+    ...calls.map((c, i) => activity(machine, origin, "tool_call", c.id, c.ms, { tool_use_id: c.toolUse, name: "Task", input: { prompt: "synthetic" } }, "1", i + 1)),
+    activity(machine, origin, "relationship", "edge-spawn", T0 + 5000, {
+      relationship_uid: "edge-spawn",
+      child_session_id: "child-spawn",
+      relationship: "spawn",
+      evidence_kind: "tool_use",
+      evidence_ref: ref,
+      spawned_at_ms: T0,
+      updated_ms: T0,
+    }, "1", calls.length + 1),
+  ];
+}
+
+test("a spawn relationship's evidence_ref resolves to its projected tool call in both readers, privately", async () => {
+  const f = await fixture(spawnLines("toolu-spawn-1", [
+    { id: "call-spawn", ms: T0 + 1000, toolUse: "toolu-spawn-1" },
+    { id: "call-other", ms: T0 + 2000, toolUse: "toolu-other" },
+  ]));
+  const { w, s } = await expectParity(f);
+  expect(w.complete).toBe(true);
+  const machine = deliveryMachine(ID.workspaceId, "capacity:spawn");
+  expect(w.catalog.relationships).toEqual([expect.objectContaining({
+    relationshipUid: "edge-spawn",
+    childSessionId: "child-spawn",
+    relationshipKind: "spawn",
+    evidenceKind: "tool_use",
+    evidenceEventId: `${machine}:call-spawn`,
+    evidenceObservedAt: new Date(T0 + 1000).toISOString(),
+  })]);
+  expect(s.catalog).toEqual(w.catalog);
+  // Raw output: the private ref never appears, and the evidence join adds no rows.
+  expect(JSON.stringify(w.projectionRows)).not.toContain("evidence_ref");
+  expect(w.projectionRows.filter((r) => r.table === "convergence_events")).toHaveLength(2);
+  const streamed: Array<{ table: string; row: Record<string, unknown> }> = [];
+  await s.facts(10, async ({ projectionRows }) => { streamed.push(...projectionRows); });
+  expect(JSON.stringify(streamed)).not.toContain("evidence_ref");
+  expect(streamed.filter((r) => r.table === "convergence_events")).toHaveLength(2);
+}, 30_000);
+
+test("one tool_use_id naming two different tool-call events gives the spawn edge no evidence in either reader", async () => {
+  const f = await fixture(spawnLines("toolu-dup", [
+    { id: "call-a", ms: T0 + 1000, toolUse: "toolu-dup" },
+    { id: "call-b", ms: T0 + 2000, toolUse: "toolu-dup" },
+  ]));
+  const { w, s } = await expectParity(f);
+  expect(w.catalog.relationships).toHaveLength(1);
+  expect(w.catalog.relationships[0]).not.toHaveProperty("evidenceEventId");
+  expect(w.catalog.relationships[0]).not.toHaveProperty("evidenceObservedAt");
+  expect(s.catalog).toEqual(w.catalog);
+}, 30_000);
+
+test("an evidence_ref with no matching tool call leaves the edge without evidence", async () => {
+  const f = await fixture(spawnLines("toolu-missing", [{ id: "call-x", ms: T0 + 1000, toolUse: "toolu-x" }]));
+  const { w, s } = await expectParity(f);
+  expect(w.catalog.relationships[0]).toMatchObject({ relationshipKind: "spawn", evidenceKind: "tool_use" });
+  expect(w.catalog.relationships[0]).not.toHaveProperty("evidenceEventId");
+  expect(s.catalog).toEqual(w.catalog);
+}, 30_000);
+
 test("lead note 4: a cross-group (ts, event_id) tie orders by group, not by fold position", async () => {
   // machine:1's manifest owns the earliest direct line, so its group projects
   // first, although machine:0's tied line comes first in fold order.

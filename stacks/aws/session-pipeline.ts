@@ -130,8 +130,11 @@ export interface SessionPipelineInputs {
   /** Explicit provenance for analysis_source_readonly_url. Omit for the legacy source. */
   legacyReadSource?: "frozen-supabase";
   /**
-   * Default off. `true` is refused until the forget/reproject fix (migration 20261105031000)
-   * lands and is reviewed (docs/session-desktop-catalog.md); SESSION_DESKTOP_CATALOG_ENABLED stays "0".
+   * Default off. `true` renders SESSION_DESKTOP_CATALOG_ENABLED="1": the search stage writes the
+   * complete desktop catalog (writeDirectoryCatalog), the only writer that stores relationship_kind and
+   * the evidence_event_id the work-groups spawn tier needs. Needs `searchIndex: true`, and migrations
+   * 20261105022000 and 20261105031000 applied and verified first (docs/session-desktop-catalog.md):
+   * without them every catalog write fails inside the search transaction.
    */
   desktopCatalog?: boolean;
   /**
@@ -459,8 +462,8 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
   if (v.searchDebounceSeconds !== undefined && v.searchIndex !== true) refuse("transcriptStore.sessionPipeline.searchDebounceSeconds requires searchIndex: true");
   if (v.pointerPreRead !== undefined && typeof v.pointerPreRead !== "boolean") refuse("transcriptStore.sessionPipeline.pointerPreRead must be a boolean");
   if (v.pointerSkipOriginBucket !== undefined && typeof v.pointerSkipOriginBucket !== "boolean") refuse("transcriptStore.sessionPipeline.pointerSkipOriginBucket must be a boolean");
-  // SEARCH_INDEX_ENABLED=1 must never activate the desktop catalog writer; its own flag waits on 031000.
-  if (v.desktopCatalog === true) refuse("transcriptStore.sessionPipeline.desktopCatalog requires the forget/reproject fix (migration 20261105031000) and its review; not wired yet");
+  // SEARCH_INDEX_ENABLED=1 must never activate the desktop catalog writer: only desktopCatalog: true does.
+  if (v.desktopCatalog === true && v.searchIndex !== true) refuse("transcriptStore.sessionPipeline.desktopCatalog requires searchIndex: true");
   if (v.maxConcurrency !== undefined && !(Number.isInteger(v.maxConcurrency) && (v.maxConcurrency as number) >= 2 && (v.maxConcurrency as number) <= 20))
     refuse("transcriptStore.sessionPipeline.maxConcurrency must be an integer from 2 to 20");
   if (v.lowPriorityQueue !== undefined) {
@@ -863,8 +866,8 @@ export function sessionPipelineEnv(i: { stage: string; bucket: string; names: Se
     SEARCH_INDEX_ENABLED: i.p.searchIndex ? "1" : "0",
     SESSION_REPLAY_PAGES_ENABLED: i.p.replayPages ? "1" : "0",
     SESSION_ANALYSIS_CACHE_ENABLED:i.p.analysisCache?"1":"0",
-    // Always "0" while desktopCatalog: true is refused; lifting that refusal is a reviewed PR.
-    SESSION_DESKTOP_CATALOG_ENABLED: "0",
+    // Only desktopCatalog: true (with searchIndex) selects the desktop writer; searchIndex alone never does.
+    SESSION_DESKTOP_CATALOG_ENABLED: i.p.desktopCatalog === true ? "1" : "0",
     SESSION_SEMANTIC_COPY_ENABLED:i.p.semanticCopy?.enabled?"1":"0",
     SESSION_SEARCH_FEATURE_SOURCE_ID:i.p.semanticCopy?.sourceId??"",
     ...(i.p.legacyReadSource === "frozen-supabase" ? { SESSION_LEGACY_READ_SOURCE: "frozen-supabase" } : {}),
