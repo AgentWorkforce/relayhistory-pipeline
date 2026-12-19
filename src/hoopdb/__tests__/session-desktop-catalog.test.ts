@@ -420,8 +420,8 @@ test("flag on falls back to the legacy writer when 031000 is absent; the strict 
   await seedLegacy(db);
   await expect(writeDirectoryCatalog(db as never, legacyKey, legacyCatalog(), { expectedEpoch: "0" }))
     .rejects.toMatchObject({ code: "55000", reason: "desktop_catalog_031000_not_applied" });
-  expect(await directoryCatalogWriter(true)(db as never, legacyKey, legacyCatalog(), { expectedEpoch: "0" }))
-    .toEqual({ written: true });
+  await expect(directoryCatalogWriter(true)(db as never, legacyKey, legacyCatalog(), { expectedEpoch: "0" }))
+    .resolves.toEqual({ written: true });
   expect((await db.query(
     "SELECT catalog_projected_at IS NOT NULL AS projected FROM sessions.session_directory WHERE session_id='legacy'",
   )).rows).toEqual([{ projected: true }]);
