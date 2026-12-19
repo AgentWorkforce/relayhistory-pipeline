@@ -22,6 +22,37 @@ export const MAX_DIRECTORY_AGENTS = 64;
 export const MAX_DIRECTORY_MODELS = 64;
 export const MAX_DIRECTORY_RELATIONSHIPS = 500;
 
+export const DESKTOP_CATALOG_SCHEMA_READINESS_SQL = `SELECT
+  to_regclass('sessions.session_desktop_catalog_control') IS NOT NULL
+  AND EXISTS (
+    SELECT 1 FROM pg_attribute
+     WHERE attrelid=to_regclass('sessions.session_directory')
+       AND attname='catalog_forgotten_child_edges' AND NOT attisdropped
+  ) AS ready`;
+
+export class DesktopCatalogSchemaUnavailableError extends Error {
+  readonly code = "55000";
+  readonly reason = "desktop_catalog_031000_not_applied";
+
+  constructor() {
+    super("desktop_catalog_031000_not_applied");
+    this.name = "DesktopCatalogSchemaUnavailableError";
+  }
+}
+
+/** Migration 031000 is ready only when both of its writer-facing sentinels exist. */
+export async function desktopCatalogSchemaReady(db: SqlExecutor): Promise<boolean> {
+  const { rows } = await db.query<{ ready: boolean }>(DESKTOP_CATALOG_SCHEMA_READINESS_SQL);
+  if (rows.length !== 1 || typeof rows[0]?.ready !== "boolean")
+    throw new Error("desktop_catalog_schema_check_invalid");
+  return rows[0].ready;
+}
+
+/** Strict preflight used by the desktop writer; the search-stage selector may fall back instead. */
+export async function requireDesktopCatalogSchema(db: SqlExecutor): Promise<void> {
+  if (!(await desktopCatalogSchemaReady(db))) throw new DesktopCatalogSchemaUnavailableError();
+}
+
 export type DirectoryRelationship = {
   relationshipUid: string;
   childSessionId: string | null;
@@ -455,6 +486,7 @@ export async function writeDirectoryCatalog(
   input: DirectoryCatalog,
   options: { expectedEpoch: string; sourceSessionId?: string },
 ): Promise<{ written: boolean; staleEpoch?: true }> {
+  await requireDesktopCatalogSchema(db);
   const expectedEpoch = options?.expectedEpoch;
   if (typeof expectedEpoch !== "string" || !/^(0|[1-9][0-9]{0,18})$/.test(expectedEpoch))
     throw new Error("directory_catalog_epoch_invalid");
@@ -856,5 +888,24 @@ export async function writeLegacyDirectoryCatalog(
  * SEARCH_INDEX_ENABLED alone never selects the desktop writer.
  */
 export function directoryCatalogWriter(desktopCatalog: boolean): typeof writeDirectoryCatalog {
-  return desktopCatalog === true ? writeDirectoryCatalog : writeLegacyDirectoryCatalog;
+  return desktopCatalog === true ? writeRuntimeDirectoryCatalog : writeLegacyDirectoryCatalog;
+}
+
+/**
+ * Runtime search-stage writer. A stage may render the desktop flag before migration 031000 is
+ * applied; in that state keep the search pass available by using the byte-compatible legacy
+ * writer. Other database failures are never swallowed.
+ */
+export async function writeRuntimeDirectoryCatalog(
+  db: SqlExecutor,
+  key: SessionDirectoryKey,
+  input: DirectoryCatalog,
+  options: { expectedEpoch: string; sourceSessionId?: string },
+): Promise<{ written: boolean; staleEpoch?: true }> {
+  try {
+    return await writeDirectoryCatalog(db, key, input, options);
+  } catch (error) {
+    if (!(error instanceof DesktopCatalogSchemaUnavailableError)) throw error;
+    return writeLegacyDirectoryCatalog(db, key, input, options);
+  }
 }

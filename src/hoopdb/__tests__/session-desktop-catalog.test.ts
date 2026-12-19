@@ -12,6 +12,7 @@ import {
   relationshipEvidenceRow,
   writeDirectoryCatalog,
   writeLegacyDirectoryCatalog,
+  writeRuntimeDirectoryCatalog,
 } from "../session-directory-catalog.ts";
 const root = join(import.meta.dir, "../../.."),
   read = (p: string) => readFileSync(join(root, p), "utf8"),
@@ -369,7 +370,18 @@ async function seedLegacy(db: PGlite) {
 }
 test("flag off selects the pre-#182 writer, flag on the 20261105022000 writer", () => {
   expect(directoryCatalogWriter(false)).toBe(writeLegacyDirectoryCatalog);
-  expect(directoryCatalogWriter(true)).toBe(writeDirectoryCatalog);
+  expect(directoryCatalogWriter(true)).toBe(writeRuntimeDirectoryCatalog);
+});
+test("flag on falls back to the legacy writer when 031000 is absent; the strict writer refuses clearly", async () => {
+  const db = await database("20261105031000");
+  await seedLegacy(db);
+  await expect(writeDirectoryCatalog(db as never, legacyKey, legacyCatalog(), { expectedEpoch: "0" }))
+    .rejects.toMatchObject({ code: "55000", reason: "desktop_catalog_031000_not_applied" });
+  expect(await directoryCatalogWriter(true)(db as never, legacyKey, legacyCatalog(), { expectedEpoch: "0" }))
+    .toEqual({ written: true });
+  expect((await db.query(
+    "SELECT catalog_projected_at IS NOT NULL AS projected FROM sessions.session_directory WHERE session_id='legacy'",
+  )).rows).toEqual([{ projected: true }]);
 });
 test("pre-#182 writer runs on a schema without 20261105022000; the #182 writer cannot", async () => {
   const db = await database("20261105022000");
