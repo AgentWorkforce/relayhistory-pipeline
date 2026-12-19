@@ -44,6 +44,7 @@ import type { SearchProjectionState } from "../search-adapter.ts";
 import { postgresOutputFactsStore, type OutputFactsStore } from "../output-facts-store.ts";
 import { lockerProvider } from "../../shared/locker-selection.ts";
 import { requeueBody } from "../s3-events.ts";
+import { DESKTOP_CATALOG_SCHEMA_READINESS_SQL } from "../../hoopdb/session-directory-catalog.ts";
 
 const TRACE = "019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18";
 const NOW = new Date("2026-11-01T12:00:00.000Z");
@@ -1141,7 +1142,12 @@ describe("SQS consumer", () => {
 
   // SEARCH_INDEX_ENABLED=1 and SESSION_DESKTOP_CATALOG_ENABLED as lambda.ts wires them into the search deps.
   // Every statement the search stage sends is captured raw (SQL text and parameters).
-  function searchOnConsumer(ch: ClickHouseClient, live: () => string[], desktopCatalogEnv: string | undefined) {
+  function searchOnConsumer(
+    ch: ClickHouseClient,
+    live: () => string[],
+    desktopCatalogEnv: string | undefined,
+    desktopCatalogSchemaReady = true,
+  ) {
     const { deps, sb } = consumer(ch, live);
     const env = lambdaEnv({
       AWS_REGION: "us-east-1", PIPELINE_RAW_S3_BUCKET: "bucket", PIPELINE_KEY_PREFIX: "96bulls", PIPELINE_ORG_FROM_PREFIX: "true",
@@ -1151,7 +1157,14 @@ describe("SQS consumer", () => {
     expect(env.searchEnabled).toBe(true);
     const raw: { text: string; params: unknown[] }[] = [];
     const transact: SearchIndexDeps["transact"] = (work) =>
-      sb.transact((tx) => work({ query: (text: string, params?: unknown[]) => (raw.push({ text, params: params ?? [] }), tx.query(text, params)) } as SqlExecutor));
+      sb.transact((tx) => work({
+        async query<R>(text: string, params?: unknown[]) {
+          raw.push({ text, params: params ?? [] });
+          if (text === DESKTOP_CATALOG_SCHEMA_READINESS_SQL)
+            return { rows: [{ ready: desktopCatalogSchemaReady }] as R[] };
+          return tx.query<R>(text, params);
+        },
+      }));
     deps.search = { ...deps.search!, transact, ...(env.desktopCatalogEnabled ? { desktopCatalog: true as const } : {}) };
     return { deps, sb, raw };
   }
@@ -1228,6 +1241,23 @@ describe("SQS consumer", () => {
     expect(events).toHaveLength(1);
     expect(w.params.slice(17)).toEqual([[], [], [], [], [], [], [], 1, true, true, events[0]!.params[23], null, null]);
     expect(w.sql).toContain("d.event_projection_epoch = $28::bigint");
+  });
+
+  test("desktop catalog on: absent 031000 falls back to the pre-#182 writer without failing the batch", async () => {
+    const key = await writeSession("srv_bb", catalogSession());
+    const ch = fakeClickHouse();
+    const { deps, raw } = searchOnConsumer(ch.ch, () => [key], "1", false);
+    expect(deps.search!.desktopCatalog).toBe(true);
+    expect((await processBatch([{ messageId: "m1", body: s3Put(key, "01") }], deps)).batchItemFailures).toEqual([]);
+    expect(ch.final().map((r) => r.content)).toEqual(["hello"]);
+    expect(raw.filter((q) => q.text === DESKTOP_CATALOG_SCHEMA_READINESS_SQL)).toHaveLength(1);
+    const w = catalogWrite(raw);
+    expect(w.directory).toEqual(PRE_182_DIRECTORY_COLUMNS);
+    expect(w.agents).toEqual(PRE_182_AGENT_COLUMNS);
+    expect(w.relationships).toEqual(PRE_182_RELATIONSHIP_COLUMNS);
+    expect(w.sql).toContain("DO UPDATE SET child_session_id = excluded.child_session_id\n");
+    for (const column of [...MIGRATION_022000_DIRECTORY_COLUMNS, ...MIGRATION_022000_RELATIONSHIP_COLUMNS, ...WORK_GROUP_RELATIONSHIP_COLUMNS, ...MIGRATION_031000_DIRECTORY_COLUMNS])
+      expect(w.sql).not.toContain(column);
   });
 
   test("a manifest put upserts the pointer, then indexes its session; duplicates in a batch collapse", async () => {
