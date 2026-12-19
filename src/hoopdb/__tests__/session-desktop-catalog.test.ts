@@ -6,6 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
 import {
+  DESKTOP_CATALOG_SCHEMA_READINESS_SQL,
   directoryCatalogFromProjection,
   directoryCatalogWriter,
   normalizeRelationshipEvidence,
@@ -424,6 +425,31 @@ test("flag on falls back to the legacy writer when 031000 is absent; the strict 
   expect((await db.query(
     "SELECT catalog_projected_at IS NOT NULL AS projected FROM sessions.session_directory WHERE session_id='legacy'",
   )).rows).toEqual([{ projected: true }]);
+});
+test("flag on never falls back on a denied or malformed 031000 readiness check", async () => {
+  const deniedCalls: string[] = [];
+  const denied = {
+    query: async (sql: string) => {
+      deniedCalls.push(sql);
+      throw Object.assign(new Error("fixture denial"), { code: "42501" });
+    },
+  };
+  await expect(writeRuntimeDirectoryCatalog(
+    denied as never, legacyKey, legacyCatalog(), { expectedEpoch: "0" },
+  )).rejects.toMatchObject({ code: "42501" });
+  expect(deniedCalls).toEqual([DESKTOP_CATALOG_SCHEMA_READINESS_SQL]);
+
+  const malformedCalls: string[] = [];
+  const malformed = {
+    query: async (sql: string) => {
+      malformedCalls.push(sql);
+      return { rows: [] };
+    },
+  };
+  await expect(writeRuntimeDirectoryCatalog(
+    malformed as never, legacyKey, legacyCatalog(), { expectedEpoch: "0" },
+  )).rejects.toThrow("desktop_catalog_schema_check_invalid");
+  expect(malformedCalls).toEqual([DESKTOP_CATALOG_SCHEMA_READINESS_SQL]);
 });
 test("pre-#182 writer runs on a schema without 20261105022000; the #182 writer cannot", async () => {
   const db = await database("20261105022000");
