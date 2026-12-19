@@ -8,6 +8,7 @@ import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
 import {
   directoryCatalogFromProjection,
   directoryCatalogWriter,
+  normalizeRelationshipEvidence,
   relationshipEvidenceRefs,
   relationshipEvidenceRow,
   writeDirectoryCatalog,
@@ -19,6 +20,31 @@ const root = join(import.meta.dir, "../../.."),
   opened: PGlite[] = [];
 afterEach(async () => {
   for (const db of opened.splice(0)) await db.close();
+});
+
+test.each([
+  ["claude_subagent_meta", "tool_use_id", "tool_use", true],
+  ["claude_sidechain_records", "tool_use_id", "tool_use", true],
+  ["codex_session_meta", "parent_thread_id", "codex_session_meta", false],
+  ["codex_sqlite_item", "item_id", "codex_sqlite_item", false],
+  ["codex_thread_spawn_edge", "opaque", "codex_thread_spawn_edge", false],
+  ["opencode_parent_id", "child_session_id", "opencode_parent_id", false],
+  ["muse_subagent_log", "task_id", "muse_subagent_log", false],
+  ["grok_subagent_dir", "none", "grok_subagent_dir", false],
+  ["transcript-entry", "item_id", "transcript-entry", false],
+] as const)("normalizes delegated %s evidence without relabelling its reference", (kind, referenceKind, evidenceKind, resolvesToolCall) => {
+  expect(normalizeRelationshipEvidence("delegated", kind)).toEqual({
+    relationshipKind: "subagent", evidenceKind, referenceKind, resolvesToolCall,
+  });
+});
+
+test("unknown relationship evidence remains opaque and byte-for-byte named", () => {
+  expect(normalizeRelationshipEvidence("future_relation", "future_evidence")).toEqual({
+    relationshipKind: "future_relation",
+    evidenceKind: "future_evidence",
+    referenceKind: "opaque",
+    resolvesToolCall: false,
+  });
 });
 async function database(before?: string) {
   const db = new PGlite({ extensions: { btree_gin, pg_trgm } });
@@ -254,6 +280,21 @@ test("relationship evidence resolves only to one readable projected tool-call ev
     evidenceEventId: "delivery:machine:record-1",
     evidenceObservedAt: "2026-12-06T11:12:13.456Z",
   }]);
+  const claude = { ...relationship, row: {
+    ...relationship.row, relationship: "delegated", evidence_kind: "claude_subagent_meta",
+  } };
+  expect(directoryCatalogFromProjection([claude, event]).relationships[0]).toMatchObject({
+    relationshipKind: "subagent",
+    evidenceKind: "tool_use",
+    evidenceEventId: "delivery:machine:record-1",
+  });
+  const codex = { ...relationship, row: {
+    ...relationship.row, relationship: "delegated", evidence_kind: "codex_session_meta",
+  } };
+  expect(directoryCatalogFromProjection([codex, event]).relationships[0]).toEqual(expect.objectContaining({
+    relationshipKind: "subagent", evidenceKind: "codex_session_meta",
+  }));
+  expect(directoryCatalogFromProjection([codex, event]).relationships[0]).not.toHaveProperty("evidenceEventId");
 
   // No matching event, the wrong event kind, or two different events for one ref never fabricates evidence.
   expect(directoryCatalogFromProjection([relationship]).relationships[0]).not.toHaveProperty("evidenceEventId");
@@ -270,12 +311,13 @@ test("relationship evidence resolves only to one readable projected tool-call ev
 test("the readers' private evidence input keeps only cited tool calls, reduced, and skips tombstones", () => {
   const rows = [
     { table: "session_relationships", row: { relationship_uid: "a", evidence_kind: "tool_use", evidence_ref: " toolu-a " } },
+    { table: "session_relationships", row: { relationship_uid: "claude", evidence_kind: "claude_sidechain_records", evidence_ref: "toolu-claude" } },
     { table: "session_relationships", row: { relationship_uid: "b", evidence_kind: "file_edit", evidence_ref: "toolu-b" } },
     { table: "session_relationships", row: { relationship_uid: "c", evidence_kind: "tool_use", evidence_ref: null } },
     { table: "session_catalog", row: { evidence_kind: "tool_use", evidence_ref: "toolu-d" } },
   ];
   const refs = relationshipEvidenceRefs(rows);
-  expect([...refs]).toEqual(["toolu-a"]);
+  expect([...refs]).toEqual(["toolu-a", "toolu-claude"]);
   const call = {
     kind: "tool_call", event_id: "machine:call-a", ts: "2026-12-06T11:12:13.456Z", tool_name: "Task", content: "secret prompt",
     record: { deliveryRecordId: "call-a", payload: { tool_use_id: "toolu-a", name: "Task", input: { prompt: "secret prompt" } } },

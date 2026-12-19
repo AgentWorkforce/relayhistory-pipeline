@@ -48,8 +48,8 @@ async function parentRead() {
   const x = await exportStreamScope([
     activity(MACHINE, ORIGIN, "tool_call", "call-spawn", T0 + 1000, { tool_use_id: "toolu-spawn", name: "Task", input: { prompt: "synthetic" } }, "1", 1),
     activity(MACHINE, ORIGIN, "relationship", "edge-spawn", T0 + 2000, {
-      relationship_uid: "edge-spawn", child_session_id: CHILD, relationship: "spawn",
-      evidence_kind: "tool_use", evidence_ref: "toolu-spawn", spawned_at_ms: T0, updated_ms: T0,
+      relationship_uid: "edge-spawn", child_session_id: CHILD, relationship: "delegated",
+      evidence_kind: "claude_subagent_meta", evidence_ref: "toolu-spawn", spawned_at_ms: T0, updated_ms: T0,
     }, "1", 2),
   ]);
   cleanup.push(x.dispose);
@@ -91,7 +91,7 @@ test("a resolved spawn relationship publishes one singly rooted spawn group", as
   const w = await parentRead();
   const parent = w.directorySessionId!;
   expect(w.catalog.relationships).toEqual([expect.objectContaining({
-    relationshipUid: "edge-spawn", childSessionId: CHILD, relationshipKind: "spawn", evidenceKind: "tool_use",
+    relationshipUid: "edge-spawn", childSessionId: CHILD, relationshipKind: "subagent", evidenceKind: "tool_use",
     evidenceEventId: `${MACHINE}:call-spawn`, evidenceObservedAt: new Date(T0 + 1000).toISOString(),
   })]);
   await seedDirectory(parent);
@@ -99,7 +99,7 @@ test("a resolved spawn relationship publishes one singly rooted spawn group", as
   expect(await writeDirectoryCatalog(db as never, key, w.catalog, { expectedEpoch: "1" })).toEqual({ written: true });
   expect((await db.query(
     "SELECT relationship_kind,evidence_kind,evidence_event_id FROM sessions.session_directory_relationships WHERE relationship_uid='edge-spawn'",
-  )).rows).toEqual([{ relationship_kind: "spawn", evidence_kind: "tool_use", evidence_event_id: `${MACHINE}:call-spawn` }]);
+  )).rows).toEqual([{ relationship_kind: "subagent", evidence_kind: "tool_use", evidence_event_id: `${MACHINE}:call-spawn` }]);
 
   const { stats, pages } = await produce();
   expect(stats).toMatchObject({ workspaces: 1, published: 1, groups: 1, failed: 0 });

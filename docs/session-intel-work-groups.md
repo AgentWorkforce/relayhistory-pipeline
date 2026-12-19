@@ -41,6 +41,20 @@ spawn trees are published only on a stage deployed with `transcriptStore.session
 (docs/session-desktop-catalog.md); elsewhere the spawn tier stays fail-closed and the producer publishes task-title
 groups only.
 
+Provider relationship normalization is keyed by relayhistory's `evidence_kind` at the audited upstream pin
+`80b762b2d250eb18621ad6a8dd88bbdc4b9ea85b`. Its relationship value is `delegated`; known provider kinds become the
+canonical `subagent` relation. Only `claude_subagent_meta` and `claude_sidechain_records` treat `evidence_ref` as a
+tool-use ID and normalize their evidence kind to `tool_use`. Codex refs are parent-thread/item/provider values,
+OpenCode names the child session, Muse may name a task, Grok has no ref, and the transcript-entry ref is an item ID;
+none is joined to a tool call. Unknown evidence kinds and their relationship names remain opaque and unchanged.
+
+The spawn-row reader requires the parent's projection to have recorded complete relationships. It does not inspect
+the owner-only `session_desktop_catalog_reproject` queue: after a forgotten child is restored, an already-published
+parent can therefore omit that child until the pending parent is reprojected. This is a bounded stale omission, not a
+guessed membership or cross-tenant read. The repair path must drain the queue before producer qualification. Gating
+the reader itself on the queue would require a separately reviewed definer-function/migration change; this slice does
+not alter a landed migration or grant the producer direct queue access.
+
 For a bounded first snapshot, set `WORK_GROUPS_PRODUCER_RUN_ONCE=true` together with
 `WORK_GROUPS_PRODUCER_ENABLED=true` and exactly one `READ_API_DIRECTORY_WORKSPACES` entry. This mode uses the same
 schema/readiness/live gate and workspace control as the continuous producer, refuses `*`, empty or multi-workspace

@@ -67,6 +67,64 @@ export type DirectoryRelationship = {
   evidenceObservedAt?: string;
 };
 
+export type RelationshipEvidenceReferenceKind =
+  | "tool_use_id"
+  | "parent_thread_id"
+  | "item_id"
+  | "child_session_id"
+  | "task_id"
+  | "none"
+  | "opaque";
+
+type RelationshipEvidenceRule = Readonly<{
+  referenceKind: RelationshipEvidenceReferenceKind;
+  resolvesToolCall: boolean;
+}>;
+
+/**
+ * relayhistory 80b762b2 provider evidence. Only Claude's two kinds name a tool-use id;
+ * the other refs are provider identities and must never be joined to a tool call.
+ */
+export const RELATIONSHIP_EVIDENCE_RULES: Readonly<Record<string, RelationshipEvidenceRule>> = Object.freeze({
+  claude_subagent_meta: { referenceKind: "tool_use_id", resolvesToolCall: true },
+  claude_sidechain_records: { referenceKind: "tool_use_id", resolvesToolCall: true },
+  codex_session_meta: { referenceKind: "parent_thread_id", resolvesToolCall: false },
+  codex_sqlite_item: { referenceKind: "item_id", resolvesToolCall: false },
+  // Upstream currently records the spawn-edge status here. Keep it opaque rather than inventing an id type.
+  codex_thread_spawn_edge: { referenceKind: "opaque", resolvesToolCall: false },
+  opencode_parent_id: { referenceKind: "child_session_id", resolvesToolCall: false },
+  muse_subagent_log: { referenceKind: "task_id", resolvesToolCall: false },
+  grok_subagent_dir: { referenceKind: "none", resolvesToolCall: false },
+  "transcript-entry": { referenceKind: "item_id", resolvesToolCall: false },
+  // Pipeline-native fixtures and already-normalized rows retain the canonical tool-use kind.
+  tool_use: { referenceKind: "tool_use_id", resolvesToolCall: true },
+});
+
+export type NormalizedRelationshipEvidence = Readonly<{
+  relationshipKind: string | null;
+  evidenceKind: string | null;
+  referenceKind: RelationshipEvidenceReferenceKind;
+  resolvesToolCall: boolean;
+}>;
+
+/** Known delegated-provider rows become canonical subagent edges; unknown kinds stay opaque. */
+export function normalizeRelationshipEvidence(
+  relationshipKind: string | null,
+  evidenceKind: string | null,
+): NormalizedRelationshipEvidence {
+  if (evidenceKind === null)
+    return { relationshipKind, evidenceKind, referenceKind: "none", resolvesToolCall: false };
+  const rule = RELATIONSHIP_EVIDENCE_RULES[evidenceKind];
+  if (!rule)
+    return { relationshipKind, evidenceKind, referenceKind: "opaque", resolvesToolCall: false };
+  return {
+    relationshipKind: relationshipKind === "delegated" ? "subagent" : relationshipKind,
+    evidenceKind: rule.resolvesToolCall ? "tool_use" : evidenceKind,
+    referenceKind: rule.referenceKind,
+    resolvesToolCall: rule.resolvesToolCall,
+  };
+}
+
 /** Why a derived catalog is not complete (metadata only; never a value from the source). */
 export type DirectoryCatalogIncompleteReason =
   | "models_not_array"
@@ -250,14 +308,19 @@ function projectedRelationshipEvidence(rows: readonly CatalogProjectionRow[]): M
 }
 
 /**
- * The tool-use references the session's relationship rows cite (`evidence_kind` "tool_use"
- * and a private `evidence_ref`), bounded exactly as `directoryCatalogFromProjection` reads them.
+ * The tool-use references the session's relationship rows cite (a Claude or canonical tool-use
+ * evidence kind and a private `evidence_ref`), bounded exactly as `directoryCatalogFromProjection` reads them.
  * Only the canonical readers' private catalog join calls this; the refs never leave it.
  */
 export function relationshipEvidenceRefs(rows: readonly CatalogProjectionRow[]): Set<string> {
   const refs = new Set<string>();
   for (const { table, row } of rows) {
-    if (table !== "session_relationships" || bounded(row.evidence_kind, 64) !== "tool_use") continue;
+    if (table !== "session_relationships") continue;
+    const normalized = normalizeRelationshipEvidence(
+      row.relationship === null ? null : bounded(row.relationship, 64),
+      row.evidence_kind === null ? null : bounded(row.evidence_kind, 64),
+    );
+    if (!normalized.resolvesToolCall) continue;
     const ref = bounded(row.evidence_ref, 512);
     if (ref) refs.add(ref);
   }
@@ -412,12 +475,20 @@ export function directoryCatalogFromProjection(
           }
         } else relationshipsIncomplete("relationship_metadata_missing");
       }
-      if (Object.hasOwn(row, "relationship"))
-        edge.relationshipKind = row.relationship === null ? null : bounded(row.relationship, 64);
-      if (Object.hasOwn(row, "evidence_kind"))
-        edge.evidenceKind = row.evidence_kind === null ? null : bounded(row.evidence_kind, 64);
+      const rawRelationshipKind = Object.hasOwn(row, "relationship")
+        ? row.relationship === null ? null : bounded(row.relationship, 64)
+        : undefined;
+      const rawEvidenceKind = Object.hasOwn(row, "evidence_kind")
+        ? row.evidence_kind === null ? null : bounded(row.evidence_kind, 64)
+        : undefined;
+      const normalizedEvidence = normalizeRelationshipEvidence(
+        rawRelationshipKind ?? null,
+        rawEvidenceKind ?? null,
+      );
+      if (rawRelationshipKind !== undefined) edge.relationshipKind = normalizedEvidence.relationshipKind;
+      if (rawEvidenceKind !== undefined) edge.evidenceKind = normalizedEvidence.evidenceKind;
       const evidenceRef = bounded(row.evidence_ref, 512);
-      const evidence = edge.evidenceKind === "tool_use" && evidenceRef
+      const evidence = normalizedEvidence.resolvesToolCall && evidenceRef
         ? relationshipEvidence.get(evidenceRef)
         : undefined;
       if (evidence) {
