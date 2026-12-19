@@ -9,7 +9,12 @@ import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
 import { database, hoopDb, KEY, pointer, read, root } from "../../session-brief/__tests__/harness.ts";
 import { recordBrief, type BriefText } from "../../session-brief/store.ts";
 import { projectSessionDirectory } from "../session-directory-projector.ts";
-import { directoryCatalogFromProjection, writeDirectoryCatalog, writeLegacyDirectoryCatalog } from "../session-directory-catalog.ts";
+import {
+  DESKTOP_CATALOG_SCHEMA_READINESS_SQL,
+  directoryCatalogFromProjection,
+  writeDirectoryCatalog,
+  writeLegacyDirectoryCatalog,
+} from "../session-directory-catalog.ts";
 
 const opened: PGlite[] = [];
 afterEach(async () => { for (const db of opened.splice(0)) await db.close(); });
@@ -196,9 +201,9 @@ test("schema metadata denial/malformed result refuses before catalog writes",asy
  const denied={query:async(sql:string)=>{deniedCalls.push(sql);throw Object.assign(new Error("fixture denial"),{code:"42501"});}};
  await expect(writeDirectoryCatalog(denied as never,KEY,input("Recorded"),{expectedEpoch:"0"})).rejects.toMatchObject({code:"42501"});
  expect(deniedCalls).toHaveLength(1);
- expect(deniedCalls[0]).toMatch(/^SELECT /);
- const malformed={query:async(sql:string)=>{if(!sql.startsWith("SELECT EXISTS"))writes++;return{rows:[]};}};
- await expect(writeDirectoryCatalog(malformed as never,KEY,input("Recorded"),{expectedEpoch:"0"})).rejects.toThrow("directory_catalog_schema_unavailable");
+ expect(deniedCalls[0]).toBe(DESKTOP_CATALOG_SCHEMA_READINESS_SQL);
+ const malformed={query:async(sql:string)=>{if(sql!==DESKTOP_CATALOG_SCHEMA_READINESS_SQL)writes++;return{rows:[]};}};
+ await expect(writeDirectoryCatalog(malformed as never,KEY,input("Recorded"),{expectedEpoch:"0"})).rejects.toThrow("desktop_catalog_schema_check_invalid");
  expect(writes).toBe(0);
 });
 

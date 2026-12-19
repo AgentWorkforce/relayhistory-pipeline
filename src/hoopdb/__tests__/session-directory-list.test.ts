@@ -13,6 +13,7 @@ import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { SESSION_DIRECTORY_SEARCH_RPC } from "../search-index-contract.ts";
 import {
+  DESKTOP_CATALOG_SCHEMA_READINESS_SQL,
   directoryCatalogFromProjection,
   writeDirectoryCatalog,
   writeLegacyDirectoryCatalog,
@@ -810,9 +811,14 @@ describe("catalog writer and projector", () => {
     ]);
     // Capability discovery reads only catalogs. Publication remains one statement,
     // atomic on any executor, with its live directory row locked FOR UPDATE.
-    let statements = 0, metadataReads = 0;
+    let statements = 0, metadataReads = 0, readinessReads = 0;
     const counting = {
       query: (text: string, params?: unknown[]) => {
+        if (text === DESKTOP_CATALOG_SCHEMA_READINESS_SQL) {
+          readinessReads++;
+          expect(text).not.toMatch(/FOR UPDATE/);
+          return db.query(text, params);
+        }
         if (text.includes("pg_catalog.pg_attribute") &&
             (text.includes("recorded_catalog_title") || text.includes("registration_ref") ||
              text.includes("work_group_spawn_evidence_version"))) {
@@ -830,6 +836,7 @@ describe("catalog writer and projector", () => {
     expect((await writeDirectoryCatalog(counting as never, dirKey("p"), write, await at(db, "p"))).written).toBe(true);
     expect(statements).toBe(1);
     expect(metadataReads).toBe(3);
+    expect(readinessReads).toBe(1);
     // Tombstone after the write: its triggers remove the agents and edges.
     await db.exec("UPDATE sessions.session_directory SET deleted_at = now() WHERE session_id = 'p'");
     const left = async () =>
