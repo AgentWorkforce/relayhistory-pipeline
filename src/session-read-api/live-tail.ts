@@ -67,6 +67,20 @@ export class LiveBusy extends Error {
   constructor() { super("live_busy"); this.name = "LiveBusy"; }
 }
 const READ_CONCURRENCY = 16;
+/**
+ * A manifest body costs about this many times its stored size once parsed with its chain: an entry is about 400
+ * stored bytes and LIVE_MANIFEST_ENTRY_BYTES in memory (1.6), rounded up.
+ */
+export const LIVE_MANIFEST_PARSE_FACTOR = 2;
+/** Manifest bodies read and parsed at once, per process or isolate, whatever the number of streams. */
+export const LIVE_MANIFEST_LOADS = 4;
+let loadsRunning = 0;
+const loadsWaiting: Array<() => void> = [];
+async function oneLoad<T>(load: () => Promise<T>): Promise<T> {
+  while (loadsRunning >= LIVE_MANIFEST_LOADS) await new Promise<void>((resolve) => loadsWaiting.push(resolve));
+  loadsRunning++;
+  try { return await load(); } finally { loadsRunning--; loadsWaiting.shift()?.(); }
+}
 const digest = (value: string) => value.replace(/^\\x/u, "").toLowerCase();
 const keyTag = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 16);
 
@@ -91,7 +105,14 @@ interface Evidence { revision: bigint; deleted: boolean }
  * `from`: the first chunk this stream ever held for the source. Records before it were never seen here, so a
  * later revision of one of them cannot be placed; `evidence` remembers every record trimmed since.
  */
-interface Source { key: string; manifest: ManifestV1; position: Position; window: Windowed[]; from: number; evidence: Map<string, Evidence> }
+/**
+ * `unseen`: the latest acceptance (accepted_seq) among this source's records the stream does not hold, those
+ * before its window and those trimmed from it: -1 when it holds them all, UNSEEN_UNKNOWN when it cannot tell.
+ * Seats come from one allocator and a machine's chunks are stored in acceptance order, so the chunk just before
+ * the window holds the latest of them.
+ */
+interface Source { key: string; manifest: ManifestV1; position: Position; window: Windowed[]; from: number; evidence: Map<string, Evidence>; unseen: bigint }
+const UNSEEN_UNKNOWN = 1n << 64n;
 interface Head { manifest: ManifestV1; chain: string[]; storedAtMs: number }
 
 export interface LiveTailDeps {
@@ -109,7 +130,11 @@ export class SharedManifests {
   constructor(private readonly store: ObjectStore, private readonly reader: ManifestReader, private readonly freshMs = 100,
     private readonly timeoutMs = 3000, private readonly now: () => number = Date.now) {}
 
-  async head(key: string): Promise<Head | null> {
+  /**
+   * `admit` is asked, with the body's estimated parsed size, before a manifest body is read; false refuses the read
+   * (LiveBusy). A caller that joins another's pending read is not asked: its tail charges the manifest it keeps.
+   */
+  async head(key: string, admit: (bytes: number) => boolean = () => true): Promise<Head | null> {
     const at = this.now();
     const entry = this.entries.get(key);
     if (entry?.pending) return entry.pending;
@@ -117,22 +142,27 @@ export class SharedManifests {
     for (const [k, e] of this.entries) if (!e.pending && at - e.at > 10_000) this.entries.delete(k);
     const next = entry ?? { at, etag: "" };
     this.entries.set(key, next);
-    const pending = this.load(key, next).finally(() => { next.pending = undefined; });
+    const pending = this.load(key, next, admit).finally(() => { next.pending = undefined; });
     next.pending = pending;
     return pending;
   }
 
-  private async load(key: string, entry: { at: number; etag: string; head?: Head }): Promise<Head | null> {
+  private async load(key: string, entry: { at: number; etag: string; head?: Head }, admit: (bytes: number) => boolean): Promise<Head | null> {
     const signal = AbortSignal.timeout(this.timeoutMs);
     const meta = await this.store.head(objectKey(key), { signal });
     if (!meta) { this.entries.delete(key); return null; }
     const tag = `${meta.version.eTag ?? ""}:${meta.version.version ?? ""}`;
     if (!entry.head || tag === ":" || tag !== entry.etag) {
-      const read = await this.reader.read(key, { signal });
-      if (!read) { this.entries.delete(key); return null; }
-      const chain: string[] = [];
-      for await (const step of contentSha256Chain(read.manifest.raw.chunks)) chain.push(step);
-      entry.head = { manifest: read.manifest, chain, storedAtMs: meta.lastModified.getTime() };
+      if (!admit(Math.ceil(meta.size * LIVE_MANIFEST_PARSE_FACTOR))) throw new LiveBusy();
+      const loaded = await oneLoad(async () => {
+        const read = await this.reader.read(key, { signal });
+        if (!read) return null;
+        const chain: string[] = [];
+        for await (const step of contentSha256Chain(read.manifest.raw.chunks)) chain.push(step);
+        return { manifest: read.manifest, chain };
+      });
+      if (!loaded) { this.entries.delete(key); return null; }
+      entry.head = { ...loaded, storedAtMs: meta.lastModified.getTime() };
       // The HEAD's tag: a body newer than it only costs one more GET on the next look.
       entry.etag = tag;
     }
@@ -159,11 +189,15 @@ export class LiveTail {
   private skipped = false;
   /** The window's projection, kept until the window changes: it costs as much as the window is large. */
   private projected?: Projected;
+  /** Window records an opening leaves to /events: [origin, record, revision]. */
+  private readonly hidden = new Set<string>();
   /**
    * Asked before the tail reads or keeps anything more, with the total it would then hold (heldBytes after the
    * change); false refuses the read. The route wires it to its stream slot. Default: no limit.
    */
   reserve: (bytes: number) => boolean = () => true;
+  /** The batch the last open or advance returned, held until the stream says it was sent (delivered). */
+  private inFlight = 0;
 
   constructor(private readonly deps: LiveTailDeps, private readonly identity: CanonicalIdentity, private readonly maxContent?: number) {}
 
@@ -198,6 +232,7 @@ export class LiveTail {
       for (const tag of resume.keys()) if (!tags.has(tag)) throw new LiveResync("source_removed");
     }
     const plans: Array<{ key: string; head: Head; start: number; end: number; bytes: number }> = [];
+    const indexedOf = new Map<string, number>();
     for (const { key, head } of heads) {
       const chunks = head.manifest.raw.chunks;
       const at = resume?.get(keyTag(key));
@@ -215,6 +250,7 @@ export class LiveTail {
         // to it, or what was stored in between would come from neither; past the catch-up caps the client waits.
         const pointer = this.pointers.find((p) => p.manifest_key === key)!;
         const indexed = head.chain.indexOf(digest(pointer.content_sha256)) + 1;
+        indexedOf.set(key, indexed);
         if (indexed < start) {
           const gap = chunks.slice(indexed, end);
           if (gap.length > LIVE_CATCHUP_CHUNKS || gap.reduce((n, c) => n + size(c), 0) > LIVE_CATCHUP_BYTES) throw new LiveResync("index_behind");
@@ -222,21 +258,39 @@ export class LiveTail {
         }
       }
       if (start > 0) complete = false;
-      plans.push({ key, head, start, end, bytes: chunks.slice(start, end).reduce((n, c) => n + size(c), 0) + chunks.length * LIVE_MANIFEST_ENTRY_BYTES });
+      // Twice the chunks: the window it keeps and the batch it returns (held until sent), at most the same bytes;
+      // plus the chunk before the window, read once for its acceptance order.
+      plans.push({ key, head, start, end, bytes: 2 * chunks.slice(start, end).reduce((n, c) => n + size(c), 0) + chunks.length * LIVE_MANIFEST_ENTRY_BYTES
+        + (start > 0 ? size(chunks[start - 1]!) : 0) });
     }
-    // Every source's opening is charged before any of it is read, so concurrent opens cannot overrun the budget.
+    // Every source's opening is charged at its peak before any of it is read, so concurrent opens cannot overrun the budget.
     if (!this.reserve(plans.reduce((n, p) => n + p.bytes, 0))) throw new LiveBusy();
     for (const { key, head, start, end } of plans)
-      this.sources.set(key, { key, manifest: head.manifest, position: position(head, end), window: await this.read(head.manifest, start, end, signal), from: start, evidence: new Map() });
+      this.sources.set(key, { key, manifest: head.manifest, position: position(head, end), window: await this.read(head.manifest, start, end, signal), from: start, evidence: new Map(),
+        unseen: start > 0 ? await this.latestBefore(head.manifest, start, signal) : -1n });
     this.complete = resume === undefined && complete && !this.skipped;
     if (resume) return this.advance(signal);
+    // A copy another machine's unseen history may outrank: /events (which folds the whole session) shows the winner
+    // if it reaches the copy's chunk; otherwise the client waits for the index, as when it is behind.
+    for (const source of this.sources.values()) {
+      const indexed = indexedOf.get(source.key) ?? 0;
+      source.window.forEach((w, i) => {
+        for (const r of w.records) {
+          if (!this.unproven(r, source.key)) continue;
+          if (source.from + i >= indexed) throw new LiveResync("index_behind");
+          this.hidden.add(hiddenKey(r));
+        }
+      });
+    }
     const now = this.project();
     // A window stretched back to the pointer is shown once, then kept only as large as following needs.
     let trimmed = false;
     if (stretched) for (const source of this.sources.values()) trimmed = trim(source) || trimmed;
     this.projected = trimmed ? undefined : now;
-    this.reserve(this.heldBytes()); // smaller or equal: always fits
-    return { events: [...now.values()].map((e) => e.event), removed: [], storedAtMs: newest(heads) };
+    const events = [...now.values()].map((e) => e.event);
+    // A stretched opening is trimmed now, but its batch stays charged until it has been sent.
+    this.hold(events, 0, true);
+    return { events, removed: [], storedAtMs: newest(heads) };
   }
 
   /** Whatever was stored since the last call, or null. Reads one HEAD per manifest when nothing changed. */
@@ -247,12 +301,23 @@ export class LiveTail {
     return this.advance(signal, heads);
   }
 
-  /** About what this tail holds in memory: its windows and the parsed manifests (with chains) they came from. */
+  /** The returned batch is sent: its charge goes back. Called by the stream after its last frame of an advance. */
+  delivered(): void {
+    this.inFlight = 0;
+    this.reserve(this.heldBytes());
+  }
+
+  private hold(events: ShapedEvent[], removed = 0, opening = false): void {
+    this.inFlight = events.reduce((n, e) => n + JSON.stringify(e).length, 0) + removed * 256;
+    if (!this.reserve(this.heldBytes())) throw opening ? new LiveBusy() : new LiveResync("live_busy");
+  }
+
+  /** About what this tail holds in memory: its windows, the parsed manifests (with chains), and the batch in flight. */
   heldBytes(): number {
-    let bytes = 0;
+    let bytes = this.inFlight;
     for (const s of this.sources.values())
       bytes += s.window.reduce((n, w) => n + w.bytes, 0) + s.manifest.raw.chunks.length * LIVE_MANIFEST_ENTRY_BYTES + s.evidence.size * LIVE_EVIDENCE_BYTES;
-    return bytes;
+    return bytes + this.hidden.size * LIVE_EVIDENCE_BYTES;
   }
 
   cursor(): string {
@@ -280,7 +345,7 @@ export class LiveTail {
       count += to - from;
       if (bytes > LIVE_CATCHUP_BYTES || count > LIVE_CATCHUP_CHUNKS) throw new LiveResync("too_far_behind");
       // Charged before it is read: the new chunks and the manifest's growth, on top of what is held now.
-      const grows = head.manifest.raw.chunks.slice(from).reduce((n, c) => n + size(c), 0) + (to - (known?.manifest.raw.chunks.length ?? 0)) * LIVE_MANIFEST_ENTRY_BYTES;
+      const grows = 2 * head.manifest.raw.chunks.slice(from).reduce((n, c) => n + size(c), 0) + (to - (known?.manifest.raw.chunks.length ?? 0)) * LIVE_MANIFEST_ENTRY_BYTES;
       if (!this.reserve(this.heldBytes() + grows)) throw new LiveResync("live_busy");
       const skipped = this.skipped;
       this.skipped = false;
@@ -302,19 +367,10 @@ export class LiveTail {
           seen.add(k);
         }
       }
-      // Another machine's copy of a record whose newer revision here has aged out: which copy wins across machines
-      // is not decided from evidence alone, so it is a resync. (Within one machine, ingest never stores a revision
-      // at or below one it already stored: deliver.ts, the stale rule.)
-      for (const [otherKey, other] of this.sources) {
-        if (otherKey === key || other.evidence.size === 0) continue;
-        const byId = new Map<string, bigint>();
-        for (const [k, e] of other.evidence) { const id = JSON.parse(k)[1] as string; if ((byId.get(id) ?? -1n) < e.revision) byId.set(id, e.revision); }
-        for (const r of added.flatMap((w) => w.records)) {
-          const newer = byId.get(r.record_id);
-          if (newer !== undefined && newer >= BigInt(r.revision)) throw new LiveResync("stale_contender");
-        }
-      }
-      this.sources.set(key, { key, manifest: head.manifest, position: position(head, to), window: [...(known?.window ?? []), ...added], from: from0, evidence: known?.evidence ?? new Map() });
+      // A copy another machine's unseen history may outrank (it was accepted no later than a record that machine
+      // stored before the window, or trimmed from it): which copy wins is not guessed.
+      for (const r of added.flatMap((w) => w.records)) if (this.unproven(r, key)) throw new LiveResync("acceptance_without_history");
+      this.sources.set(key, { key, manifest: head.manifest, position: position(head, to), window: [...(known?.window ?? []), ...added], from: from0, evidence: known?.evidence ?? new Map(), unseen: known?.unseen ?? -1n });
       storedAtMs = Math.max(storedAtMs ?? 0, head.storedAtMs);
     }
     const after = this.project();
@@ -323,18 +379,47 @@ export class LiveTail {
     let trimmed = false;
     for (const source of this.sources.values()) trimmed = trim(source) || trimmed;
     this.projected = trimmed ? undefined : after;
-    this.reserve(this.heldBytes());
+    this.hold(events, removed.length);
     return { events, removed, storedAtMs };
   }
 
+  /**
+   * Whether a delivery record's copy could lose, across machines, to one the stream does not hold. A copy without a
+   * seat never loses that way: the session's fold refuses a contended record without seats (lastAccepted), so
+   * /events has no winner to differ from.
+   */
+  private unproven(r: RelayhistoryStreamRecord, key: string): boolean {
+    if (r.kind === CONVERGENCE_EVENT_KIND || r.accepted_seq === undefined) return false;
+    const seat = BigInt(r.accepted_seq);
+    for (const other of this.sources.values()) if (other.key !== key && seat <= other.unseen) return true;
+    return false;
+  }
+
+  /** The latest acceptance in the chunk before `start` (see Source.unseen). */
+  private async latestBefore(manifest: ManifestV1, start: number, signal: AbortSignal): Promise<bigint> {
+    const skipped = this.skipped;
+    const [chunk] = await this.read(manifest, start - 1, start, signal);
+    this.skipped = skipped; // migrated evidence before the window is /events' to show
+    // A chunk of convergence events only says nothing about the seats before it.
+    return chunk!.records.some((r) => r.kind !== CONVERGENCE_EVENT_KIND) ? latestSeat(chunk!.records) : UNSEEN_UNKNOWN;
+  }
+
+  /** Each manifest body this reads is admitted against the budget first, on top of what the tail holds. */
   private async heads(): Promise<Array<{ key: string; head: Head }>> {
     const canonical = this.deps.canonical(new AbortController().signal);
-    return Promise.all(this.pointers.map(async (p) => {
-      const head = await this.deps.manifests.head(p.manifest_key);
+    const out: Array<{ key: string; head: Head }> = [];
+    let loading = 0;
+    for (const p of this.pointers) {
+      const head = await this.deps.manifests.head(p.manifest_key, (bytes) => {
+        if (!this.reserve(this.heldBytes() + loading + bytes)) return false;
+        loading += bytes;
+        return true;
+      });
       if (!head) throw new LiveResync("source_removed");
       assertPointerOwns(p, head, this.identity, canonical.prefix);
-      return { key: p.manifest_key, head };
-    }));
+      out.push({ key: p.manifest_key, head });
+    }
+    return out;
   }
 
   private async read(manifest: ManifestV1, from: number, to: number, signal: AbortSignal): Promise<Windowed[]> {
@@ -377,6 +462,7 @@ export class LiveTail {
       // A record whose newer revision, or delete, has aged out of the window is stale: it stays hidden.
       const aged = s.evidence.get(relayhistoryRecordKey(r));
       if (aged && (aged.revision > BigInt(r.revision) || (aged.deleted && aged.revision === BigInt(r.revision)))) continue;
+      if (this.hidden.size && this.hidden.has(hiddenKey(r))) continue;
       all.push(r);
       const k = JSON.stringify([r.origin_id, r.record_id]);
       if (!owner.has(k)) owner.set(k, s);
@@ -417,6 +503,18 @@ export class LiveTail {
   }
 }
 
+const hiddenKey = (r: RelayhistoryStreamRecord) => JSON.stringify([r.origin_id, r.record_id, String(r.revision)]);
+/** The latest seat among seated delivery records, -1 with none (an unseated copy never outranks: see unproven). */
+function latestSeat(records: RelayhistoryStreamRecord[]): bigint {
+  let latest = -1n;
+  for (const r of records) {
+    if (r.kind === CONVERGENCE_EVENT_KIND || r.accepted_seq === undefined) continue;
+    const seat = BigInt(r.accepted_seq);
+    if (seat > latest) latest = seat;
+  }
+  return latest;
+}
+
 function trim(source: Source): boolean {
   const had = source.window.length;
   let bytes = source.window.reduce((n, w) => n + w.bytes, 0);
@@ -425,6 +523,8 @@ function trim(source: Source): boolean {
     const gone = source.window.shift()!;
     bytes -= gone.bytes;
     // What a trimmed record proves is kept, so a stale copy that arrives later is not shown as new.
+    const latest = latestSeat(gone.records);
+    if (latest > source.unseen) source.unseen = latest;
     for (const r of gone.records) {
       const k = relayhistoryRecordKey(r), revision = BigInt(r.revision), prev = source.evidence.get(k);
       if (!prev || revision > prev.revision) source.evidence.set(k, { revision, deleted: r.operation === "delete" });

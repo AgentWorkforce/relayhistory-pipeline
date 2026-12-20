@@ -18,7 +18,7 @@
  */
 import type { CanonicalIdentity } from "./canonical.ts";
 import { CanonicalReadError } from "./canonical.ts";
-import { LiveResync, LiveTail, type LiveAdvance } from "./live-tail.ts";
+import { LiveBusy, LiveResync, LiveTail, type LiveAdvance } from "./live-tail.ts";
 
 export const LIVE_MAX_MS = 30_000;
 /** A client that stopped reading never reaches the end frame: its slot is taken back this long after opening. */
@@ -101,6 +101,7 @@ export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance
       yield next;
     }
     given = cursor;
+    tail.delivered();
     return true;
   };
   const renew = () => { stats.reason = "renew"; return frame("end", { reason: "renew", ...(given === undefined ? {} : { cursor: given }) }); };
@@ -128,8 +129,10 @@ export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance
       }
     }
     stats.reason = "closed";
-  } catch (error) {
+  } catch (caught) {
     if (signal.aborted) { stats.reason = "closed"; return; }
+    // Over budget while following: the client reloads, as with any other change it cannot be shown exactly.
+    const error = caught instanceof LiveBusy ? new LiveResync("live_busy") : caught;
     stats.reason = error instanceof LiveResync || error instanceof CanonicalReadError ? error.reason : "unavailable";
     // Nothing was sent past the last cursor, so a failed read is resumable; a resync is not.
     if (error instanceof LiveResync || error instanceof CanonicalReadError) yield frame("resync", { reason: stats.reason });
@@ -143,29 +146,31 @@ export type LiveBody = ReadableStream<Uint8Array> & { stop(): void };
 /**
  * Pulled one frame at a time: a slow reader stops the tail instead of filling memory. A reader that never pulls
  * again is ended with `stop`: the body errors, so the adapter in front (node:http or the Worker runtime) drops the
- * response, and the generator returns, so nothing keeps the tail.
+ * response; `abort` cuts short any read the generator is waiting on; and `close` (which gives the slot back) runs
+ * only once the generator has settled, so nothing outlives the slot. `close` runs exactly once on every path.
  */
-export function liveBody(generator: AsyncGenerator<string>, close: () => void): LiveBody {
+export function liveBody(generator: AsyncGenerator<string>, close: () => void, abort: () => void = () => {}): LiveBody {
   const encoder = new TextEncoder();
-  let control: ReadableStreamDefaultController<Uint8Array> | undefined, ended = false;
-  const end = () => { ended = true; void generator.return(undefined).catch(() => {}); };
+  let control: ReadableStreamDefaultController<Uint8Array> | undefined, ended = false, closed = false;
+  const closeOnce = () => { if (!closed) { closed = true; close(); } };
+  const settle = () => { abort(); void generator.return(undefined).catch(() => {}).finally(closeOnce); };
   const stream = new ReadableStream<Uint8Array>({
     start(controller) { control = controller; },
     async pull(controller) {
       try {
         const next = await generator.next();
         if (ended) return;
-        if (next.done) { ended = true; close(); controller.close(); } else controller.enqueue(encoder.encode(next.value));
-      } catch (error) { ended = true; close(); controller.error(error); }
+        if (next.done) { ended = true; closeOnce(); controller.close(); } else controller.enqueue(encoder.encode(next.value));
+      } catch (error) { if (ended) return; ended = true; closeOnce(); controller.error(error); }
     },
-    cancel() { close(); end(); },
+    cancel() { if (ended) return; ended = true; settle(); },
   }, { highWaterMark: 0 });
   return Object.assign(stream, {
     stop() {
       if (ended) return;
-      end();
+      ended = true;
       try { control?.error(new Error("live_stalled")); } catch { /* already closed */ }
-      close();
+      settle();
     },
   });
 }

@@ -17,6 +17,7 @@ import { objectKey, readAll, type ManifestV1, type ObjectStore } from "../../sha
 import { prepareDelivery } from "../../session-ingest/vendor/delivery/prepare.ts";
 import { writeBatchObjects } from "../../session-ingest/writer.ts";
 import { TENANT, batch, record, scratchStore } from "../../session-ingest/__tests__/support.ts";
+import { ID as SF_ID, T0 as SF_T0, USER, activity, decompress as sfDecompress, exportStreamScope, type Line } from "./stream-fixture.ts";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => cleanup.splice(0).forEach((f) => f()));
@@ -137,6 +138,48 @@ describe("LiveTail", () => {
     expect(texts((await opened(f)).first.events).length).toBe(LIVE_WINDOW_CHUNKS);
   }, 60_000);
 
+  test("a stretched opening stays charged for its whole batch until the stream has sent it", async () => {
+    const f = await fixture();
+    await f.put("r0", "indexed"); await f.index();
+    for (let i = 1; i <= LIVE_WINDOW_CHUNKS + 40; i++) await f.put(`r${i}`, `t${i} ${"x".repeat(2000)}`);
+    const charged: number[] = [];
+    const tail = f.tail(); tail.reserve = (b) => { charged.push(b); return true; };
+    expect(await tail.refresh(signal)).toBe(true);
+    const first = await tail.open(signal);
+    expect(first.events.length).toBe(LIVE_WINDOW_CHUNKS + 40); // more than the window it keeps
+    const batch = first.events.reduce((n, e) => n + JSON.stringify(e).length, 0);
+    const held = tail.heldBytes();
+    expect(held).toBeGreaterThanOrEqual(batch); // a stream that stalls now still has its batch charged
+    expect(charged.at(-1)).toBe(held);
+    tail.delivered();
+    expect(charged.at(-1)!).toBeLessThanOrEqual(held - batch);
+  }, 60_000);
+
+  test("manifest bodies are charged before they are read, and at most four are read at once", async () => {
+    const f = await fixture();
+    for (let i = 0; i < 5; i++) await f.put(`r${i}`, `t${i}`);
+    await f.index();
+    const cold = () => new LiveTail({ canonical: () => f.canonical, manifests: sharedManifests(f.canonical, 0) }, ID);
+    const refused = cold(); refused.reserve = () => false;
+    expect(await refused.refresh(signal)).toBe(true);
+    f.reads.gets = 0;
+    await expect(refused.open(signal)).rejects.toBeInstanceOf(LiveBusy);
+    expect(f.reads.gets).toBe(0); // the manifest was only HEADed
+    const store = f.canonical.store, original = store.getObject.bind(store);
+    let running = 0, most = 0;
+    store.getObject = (async (key: Parameters<typeof original>[0], opts?: Parameters<typeof original>[1]) => {
+      const manifest = String(key).endsWith("manifest.json");
+      if (manifest) { running++; most = Math.max(most, running); await Bun.sleep(20); }
+      try { return await original(key, opts); } finally { if (manifest) running--; }
+    }) as typeof store.getObject;
+    try {
+      const tails = Array.from({ length: 12 }, cold);
+      await Promise.all(tails.map(async (t) => { expect(await t.refresh(signal)).toBe(true); await t.open(signal); }));
+    } finally { store.getObject = original; }
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThanOrEqual(4);
+  }, 60_000);
+
   const BIG = "lorem ipsum dolor ".repeat(3000); // about 54 KB: ten of them make the window trim
   test("a record whose newer revision or delete aged out of the window is not shown again", async () => {
     const f = await fixture();
@@ -180,7 +223,8 @@ describe("LiveTail", () => {
     for (let i = 0; i < 6; i++) await f.put(`r${i}`, `t${i} ${BIG}`);
     await f.index();
     const probe = await opened(f);
-    const slots = new LiveSlots(10, 10, Date.now, Math.ceil(probe.tail.heldBytes() * 1.5));
+    const peak = probe.tail.heldBytes(); probe.tail.delivered();
+    const slots = new LiveSlots(10, 10, Date.now, Math.ceil(peak * 1.5));
     const tails = [f.tail(), f.tail()];
     f.reads.gets = 0;
     const results = await Promise.allSettled(tails.map(async (t) => {
@@ -207,6 +251,88 @@ describe("LiveTail", () => {
     await expect(tail.poll(signal)).rejects.toThrow("live_busy");
     expect(f.reads.gets).toBe(1); // the manifest only, not the chunk
   });
+
+  // Machine A's copy of record x was accepted last (seat 20), before the window; machine B holds an older copy
+  // (seat 5). The session (/events) shows A's; the stream must never show B's. Seated lines need the buffered
+  // publication path, so these sessions are exported (stream-fixture.ts), and which machines are visible is set
+  // through their pointers.
+  async function seated(b: Line[], a: "upsert" | "delete" = "upsert") {
+    const at = (i: number) => SF_T0 + i * 1000;
+    const say = (machine: string, id: string, i: number, text: string, seq: number) =>
+      activity(machine, `capacity:${machine}`, "session_event", id, at(i), { role: "assistant", text }, "1", seq);
+    const linesA: Line[] = a === "upsert" ? [say("a", "x", 0, "x from A", 20)]
+      : [say("a", "x", 0, "x from A", 18), { machine: "a", record: { ...say("a", "x", 1, "", 20).record, revision: "2", operation: "delete", payload: null } }];
+    for (let i = 0; i < 24; i++) linesA.push(say("a", `big${i}`, 2 + i, `b${i} ${BIG}`, 21 + i));
+    const x = await exportStreamScope([...linesA, ...b], 1500);
+    cleanup.push(() => void x.dispose());
+    const all = await Promise.all(x.keys.map(async (key) => {
+      const m = (await x.reader.read(key))!.manifest;
+      return { org_id: SF_ID.orgId, workspace_id: SF_ID.workspaceId, harness: m.session.harness, session_id: canonicalManifestIdentity(m).sessionId,
+        machine_id: m.session.machine_id, user_id: USER, storage_provider: "s3", bucket: "stream-parity", manifest_key: key,
+        content_sha256: m.raw.content_sha256, raw_format: "ndjson", revision: m.revision, deleted_at: null } as CanonicalPointer;
+    }));
+    const state = { pointers: all };
+    const canonical: CanonicalDeps = {
+      pointers: async () => state.pointers, store: x.store, provider: "s3", bucket: "stream-parity",
+      prefix: { PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" }, decompress: sfDecompress,
+    };
+    const manifests = sharedManifests(canonical, 0);
+    const only = (machine: string) => all.filter((p) => p.machine_id === machine);
+    const open = async (cursor?: string) => {
+      const tail = new LiveTail({ canonical: () => canonical, manifests }, SF_ID);
+      expect(await tail.refresh(signal)).toBe(true);
+      return { tail, first: await tail.open(signal, cursor) };
+    };
+    return { state, all, only, open, manifests, say };
+  }
+  for (const winner of ["upsert", "delete"] as const) {
+    test(`after a reconnect, another machine's older copy of a record whose ${winner} is before the window is a resync`, async () => {
+      const f = await seated([], winner);
+      const g = await seated([{ ...f.say("b", "x", 30, "x from B", 5) }], winner);
+      g.state.pointers = g.only("a");
+      const cursor = (await g.open()).tail.cursor();
+      g.state.pointers = g.all; // B becomes visible
+      await expect(g.open(cursor)).rejects.toThrow("acceptance_without_history");
+    }, 60_000);
+  }
+  test("a fresh stream leaves another machine's unproven copy to /events once indexed, and waits for the index before", async () => {
+    const probe = await seated([]);
+    const pad = " ".repeat(2000); // one chunk each
+    const f = await seated([probe.say("b", "y", 30, `y from B${pad}`, 4), probe.say("b", "x", 31, `x from B${pad}`, 5)]);
+    const { first } = await f.open();
+    expect(texts(first.events).filter((t) => t?.includes("from B"))).toEqual([]); // y is unproven too: /events decides both
+    expect(texts(first.events)).toContain(`b23 ${BIG}`);
+    const b = f.all.find((p) => p.machine_id === "b")!;
+    const head = (await f.manifests.head(b.manifest_key))!;
+    expect(head.chain.length).toBe(2);
+    f.state.pointers = [...f.only("a"), { ...b, content_sha256: head.chain[0]! }]; // the index has B's first chunk only
+    await expect(f.open()).rejects.toThrow("index_behind");
+  }, 60_000);
+  test("another machine's copy accepted after everything a machine has not shown is live", async () => {
+    const probe = await seated([]);
+    const f = await seated([probe.say("b", "z", 30, "z from B", 1000)]);
+    f.state.pointers = f.only("a");
+    const { tail } = await f.open();
+    f.state.pointers = f.all;
+    expect(await tail.refresh(signal)).toBe(true);
+    expect(texts((await tail.poll(signal))!.events)).toEqual(["z from B"]);
+    const g = await seated([probe.say("b", "z", 30, "z from B", 1000)]);
+    expect(texts((await g.open()).first.events)).toContain("z from B");
+  }, 60_000);
+
+  test("without seats (the live writer stores none), a second machine stays live after the first one's window moved on", async () => {
+    const f = await fixture();
+    for (let i = 0; i < 24; i++) await f.put(`big${i}`, `b${i} ${BIG}`);
+    await f.index();
+    const { tail } = await opened(f);
+    expect([...(tail as unknown as { sources: Map<string, { from: number }> }).sources.values()][0]!.from).toBeGreaterThan(0);
+    await f.put("r1", "from B", {}, {}, "origin-2"); await f.index();
+    expect(await tail.refresh(signal)).toBe(true);
+    expect(texts((await tail.poll(signal))!.events)).toEqual(["from B"]);
+    await f.put("r2", "more from B", {}, {}, "origin-2");
+    expect(texts((await tail.poll(signal))!.events)).toEqual(["more from B"]);
+    expect(texts((await opened(f)).first.events)).toContain("more from B");
+  }, 60_000);
 
   test("a second machine that joins while nobody was connected is sent in full; one that leaves is a resync", async () => {
     const f = await fixture();
@@ -383,12 +509,34 @@ describe("liveFrames", () => {
     const { tail, first } = await opened(f);
     const stop = new AbortController();
     const stats: LiveStats = { frames: 0, events: 0, lagMs: [], reason: "open" };
-    const reader = liveBody(liveFrames({ tail, identity: ID, allowed: async () => true, signal: stop.signal, pollMs: () => 10_000 }, first, stats), () => stop.abort()).getReader();
+    let closes = 0, closedWhileAborted = false;
+    const reader = liveBody(liveFrames({ tail, identity: ID, allowed: async () => true, signal: stop.signal, pollMs: () => 10_000 }, first, stats),
+      () => { closes++; closedWhileAborted = stop.signal.aborted; }, () => stop.abort()).getReader();
     await reader.read(); await reader.read();
-    const waiting = reader.read();
+    const waiting = reader.read(); // the generator is now blocked in its 10 s wait
     await reader.cancel();
     expect((await waiting).done).toBe(true);
     expect(stop.signal.aborted).toBe(true);
+    await Bun.sleep(20);
+    expect(closes).toBe(1); // released once, after the blocked generator settled
+    expect(closedWhileAborted).toBe(true);
+  });
+  test("a stalled body releases its slot only once its blocked generator has settled, exactly once", async () => {
+    let release!: () => void, closes = 0, settled = false;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    async function* frames() { try { yield "event: ready\ndata: {}\n\n"; await gate; yield "event: x\ndata: {}\n\n"; } finally { settled = true; } }
+    const body = liveBody(frames(), () => { closes++; }, () => release());
+    const reader = body.getReader();
+    await reader.read();
+    const blocked = reader.read(); // next() is pending on the gate
+    await Bun.sleep(5);
+    body.stop(); body.stop();
+    await expect(blocked).rejects.toThrow("live_stalled");
+    await Bun.sleep(5);
+    expect(settled).toBe(true);
+    expect(closes).toBe(1);
+    await reader.cancel().catch(() => {});
+    expect(closes).toBe(1);
   });
 
   test("looks often while a session moves and less once it is quiet", () => {

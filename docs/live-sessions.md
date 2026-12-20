@@ -19,9 +19,17 @@ can only show what is durably stored.
 
 Anything that cannot be answered exactly this way ends in a `resync`, never in a guess. A record that ages out
 of the window leaves its newest revision (or delete) behind, so a stale copy that arrives later stays hidden; a
-later revision of a record from before anything the stream held (after a reconnect, say), a delete of one, or
-another machine's copy of a record whose newer revision has aged out, is a `resync`. Within one machine, ingest
-never stores a revision at or below one it already stored.
+later revision of a record from before anything the stream held (after a reconnect, say), or a delete of one,
+is a `resync`. Within one machine, ingest never stores a revision at or below one it already stored.
+
+Across machines the session keeps, for each record, the copy accepted last (`accepted_seq`, from one seat
+allocator), and a machine's chunks are stored in acceptance order. So each machine the stream reads knows the
+latest seat it has not shown: that of the chunk just before its window (read once), or of what it trimmed. A
+seated copy from another machine accepted no later than that may lose to a copy the stream never read: while
+following, or after a reconnect, it is a `resync` (`acceptance_without_history`); in an opening it is left to
+`/events`, which folds the whole session, when `/events` reaches its chunk, and is `index_behind` until then.
+A copy without a seat (the live writer stores none) never wins that way: the fold refuses a contended record
+without seats, so there is no winner to differ from.
 
 ## `GET /v1/sessions/:sessionId/live`
 
@@ -68,7 +76,8 @@ idle time above 10 seconds.
 
 A stream lasts at most 30 seconds, and a reconnect runs every check again. A client that stops reading
 without leaving is ended after 60 seconds: its body errors (so node:http and the Worker runtime drop the
-response) and the stream's generator returns, before its slot is given back. Separately, node:http closes any
+response; the Worker's wrapper sees the failure even if nothing pulls again, and closes the tenant client once),
+any read the stream is waiting on is aborted, and its slot is given back only once the generator has settled. Separately, node:http closes any
 response that makes no progress for 65 seconds. While it is open, the live
 pointer of every machine the content came from, the erasure fences and the operator fence are read again
 right before each frame with content, and every 5 seconds in between. If any of them changed, the frame
@@ -84,8 +93,10 @@ yet. A resume or an advance that is more than 512 uploads or 8 MiB behind is a `
 
 Each open stream holds its window and the parsed manifest of every machine it reads, about 640 bytes per
 upload (some 6 MiB for a session at the manifest limit), plus about 200 bytes per record that aged out of its
-window. A stream reserves that before it reads anything: its whole opening, and each advance with the
-manifest's growth. One that would take the total past the budget (128 MiB per self-host process, 48 MiB per hosted isolate, where
+window, plus the batch it last returned until that has been sent. A stream reserves that before it reads
+anything: each manifest body before it is fetched and parsed (about twice its stored size; at most four are
+fetched and parsed at once per process or isolate), its whole opening at its peak (window and batch, a stretched
+opening included), and each advance with the manifest's growth. One that would take the total past the budget (128 MiB per self-host process, 48 MiB per hosted isolate, where
 each stream reads its manifests for itself) is refused with `live_busy` (503) when it opens, and ends with a `resync` (reason `live_busy`) while it follows.
 
 ## New sessions

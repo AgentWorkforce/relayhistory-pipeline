@@ -930,17 +930,29 @@ export function liveDeps(env: Env, run: Parameters<typeof sqlCanonicalPointers>[
   };
 }
 
-/** `body` unchanged, with `done` called once when it ends, fails or its reader leaves. */
+/**
+ * `body` unchanged, with `done` called exactly once when it ends, fails or its reader leaves. A body that fails from
+ * its own side (a live stream stopped for stalling) is seen at once through `reader.closed`, even if nothing pulls
+ * again: the failure goes on to the response and the tenant client is closed.
+ */
 export function whenBodyEnds(body: ReadableStream<Uint8Array>, done: () => void): ReadableStream<Uint8Array> {
   const reader = body.getReader();
+  let finished = false;
+  const once = () => { if (!finished) { finished = true; done(); } };
   return new ReadableStream<Uint8Array>({
+    start(controller) {
+      reader.closed.then(() => {}, (error: unknown) => {
+        once();
+        try { controller.error(error); } catch { /* already closed */ }
+      });
+    },
     async pull(controller) {
       try {
         const next = await reader.read();
-        if (next.done) { done(); controller.close(); } else controller.enqueue(next.value);
-      } catch (error) { done(); controller.error(error); }
+        if (next.done) { once(); controller.close(); } else controller.enqueue(next.value);
+      } catch (error) { once(); try { controller.error(error); } catch { /* already errored */ } }
     },
-    async cancel(reason) { try { await reader.cancel(reason); } finally { done(); } },
+    async cancel(reason) { try { await reader.cancel(reason); } finally { once(); } },
   }, { highWaterMark: 0 });
 }
 

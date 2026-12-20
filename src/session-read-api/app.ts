@@ -1321,6 +1321,10 @@ export function createReadApi(deps: ReadApiDeps) {
           c.header("Retry-After", "5");
           return c.json({ error: { code: "live_busy", message: "too many live streams are open" }, correlationId: c.get("correlationId") }, 503);
         }
+        if (error instanceof LiveResync && error.reason === "live_busy") {
+          c.header("Retry-After", "5");
+          return c.json({ error: { code: "live_busy", message: "too many live streams are open" }, correlationId: c.get("correlationId") }, 503);
+        }
         if (error instanceof LiveResync) {
           // The index is too far behind for the window to meet it: the same request works once it catches up.
           if (error.reason === "index_behind") c.header("Retry-After", "2");
@@ -1343,7 +1347,7 @@ export function createReadApi(deps: ReadApiDeps) {
         log({ route: "/v1/sessions/:sessionId/live", reason: `live_${stats.reason}`, duration_ms: Date.now() - opened, frames: stats.frames, events: stats.events,
           ...(lag.length ? { live_lag_p50_ms: lag[Math.floor((lag.length - 1) / 2)], live_lag_max_ms: lag[lag.length - 1] } : {}), correlation_id: correlationId });
       };
-      const body = liveBody(liveFrames({ tail, identity: key, cursor, allowed, signal: closed.signal }, first, stats), close);
+      const body = liveBody(liveFrames({ tail, identity: key, cursor, allowed, signal: closed.signal }, first, stats), close, () => closed.abort());
       return c.body(body, 200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         // Proxies must not collect frames before passing them on.
