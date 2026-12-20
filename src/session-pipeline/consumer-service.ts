@@ -47,6 +47,7 @@ import {
   prefixOrgResolver,
 } from "../shared/vendor.ts";
 import { postgresConnectionString, postgresTlsOptions } from "../shared/postgres-tls.ts";
+import { HintSeal } from "../shared/hint-seal.ts";
 import { AdvanceLane, listenManifestAdvanced } from "../shared/manifest-advance.ts";
 import { createOpenSearchSearchComposition } from "../shared/opensearch-composition.ts";
 import {
@@ -1283,6 +1284,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
   const searchLane = new AdvanceLane((key) => pass(key, { pointer, search }), { gapMs: 1_000, duty: 10, restMs: 60_000 });
   const pointerLane = new AdvanceLane(async (key) => { await pass(key, { pointer }); searchLane.hint(key); }, { gapMs: 250, duty: 4, restMs: 5_000 });
   const advances = listenManifestAdvanced({ connectionString: postgresConnectionString(config.secret.hoopdb_url), ssl: tls, application_name: "96bulls-manifest-advance" },
+    new HintSeal(raw.store, config.keyPrefix),
     (key) => { if (key.startsWith(`${config.keyPrefix}/`)) pointerLane.hint(key); });
   // Bounded: a pass cut off by the exit rolls back, and the next tick runs it again.
   const stopAdvances = () => Promise.race([

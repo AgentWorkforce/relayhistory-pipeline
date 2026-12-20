@@ -92,13 +92,11 @@ export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance
     stats.frames++; stats.events += advance.events.length;
     if (advance.storedAtMs !== null && stats.lagMs.length < 256) stats.lagMs.push(Math.max(0, now() - advance.storedAtMs));
     const cursor = tail.cursor();
-    let first = true;
     for (const next of frames(advance, cursor)) {
-      // Pulled one at a time, so a slow reader can ask for a frame long after it was read.
-      if (!first && now() - opened >= maxMs) return false;
-      first = false;
+      // Pulled one at a time, so a slow reader can ask for a frame long after it was read. The age is taken after
+      // the check, right before the frame leaves: no content goes out on a stream that has run its time.
       await recheck();
-      if (signal.aborted) return false;
+      if (signal.aborted || now() - opened >= maxMs) return false;
       yield next;
     }
     given = cursor;

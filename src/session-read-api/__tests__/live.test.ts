@@ -196,7 +196,7 @@ describe("LiveTail", () => {
 
 describe("liveFrames", () => {
   const collect = async (f: Awaited<ReturnType<typeof fixture>>, step: (n: number) => Promise<void> | void, allowed = async () => true,
-    over: { maxMs?: number; refreshMs?: number; cursor?: string } = {}) => {
+    over: { maxMs?: number; refreshMs?: number; cursor?: string; now?: () => number } = {}) => {
     const { tail, first } = await opened(f, over.cursor);
     const stats: LiveStats = { frames: 0, events: 0, lagMs: [], reason: "closed" };
     const out: string[] = [];
@@ -264,6 +264,27 @@ describe("liveFrames", () => {
     expect(resumed.out[2]).toBe(`event: end\ndata: ${JSON.stringify({ reason: "renew", cursor })}\n\n`);
     expect(texts((await opened(f, cursor)).first.events)).toHaveLength(3); // nothing of the cut advance is lost
     expect((await collect(f, slow, async () => true, { maxMs: 60 })).out.at(-1)).toBe(`event: end\ndata: {"reason":"renew"}\n\n`);
+  });
+
+  test("no content leaves once the time is up, whether it ran out after ready, after a frame or inside the last check", async () => {
+    const f = await fixture();
+    await f.put("r0", "start"); await f.index();
+    const cursor = (await opened(f)).tail.cursor();
+    await f.put("r1", "unseen");
+    for (const when of ["after ready", "in the check"]) {
+      let clock = 0;
+      const { out } = await collect(f, (n) => { if (n === 1 && when === "after ready") clock = 100; }, async () => { if (when === "in the check") clock = 100; return true; }, { maxMs: 100, now: () => clock, cursor });
+      expect(out.map((x) => x.split("\n")[0]), when).toEqual(["event: ready", "event: end"]);
+      expect(out[1], when).toBe(`event: end\ndata: ${JSON.stringify({ reason: "renew", cursor })}\n\n`);
+    }
+    // After the opening frame: the next advance is read, then the check of it outlives the stream.
+    let clock = 0, checks = 0;
+    const { out } = await collect(f, async (n) => { if (n === 2) await f.put("r2", "too late"); }, async () => { if (++checks === 2) clock = 100; return true; }, { maxMs: 100, refreshMs: 1e9, now: () => clock, cursor });
+    expect(out.map((x) => x.split("\n")[0])).toEqual(["event: ready", "event: events", "event: end"]);
+    expect(out.join("")).not.toContain("too late");
+    const given = (text: string) => (JSON.parse(text.split("data: ")[1]!) as { cursor: string }).cursor;
+    expect(given(out[2]!)).toBe(given(out[1]!));
+    expect(texts((await opened(f, given(out[2]!))).first.events)).toEqual(["too late"]);
   });
 
   test("cancelling the body stops the tail", async () => {

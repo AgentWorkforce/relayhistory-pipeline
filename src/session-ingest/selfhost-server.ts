@@ -91,6 +91,7 @@ import { promoteUpload } from "./upload-admission.ts";
 import { assertWithinBudget, type DeliverDeps } from "./deliver.ts";
 import { selfhostAdmissionConsumer, type SelfhostAdmissionConsumer, type SelfhostAdmissionOptions, type SelfhostAdmissionStatus } from "./selfhost-admission.ts";
 import { sqlLedger } from "./ledger-sql.ts";
+import { HintSeal } from "../shared/hint-seal.ts";
 import { manifestAdvancedNotifier } from "../shared/manifest-advance.ts";
 import { s3Ledger, serverLedgerParallel, withSqlControlMirror } from "./ledger-s3.ts";
 import { tenantLimiter, type TenantLimiter } from "./tenant-limiter.ts";
@@ -309,7 +310,7 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
     ledger,
     // Every admission mode delivers through these deps, so the indexer hears of each stored session at once.
     // After the commit and never awaited: on the S3 ledger too, no admission depends on SQL.
-    advanced: manifestAdvancedNotifier(parts.run),
+    advanced: manifestAdvancedNotifier(parts.run, new HintSeal(parts.store, settings.keyRoot)),
     ...(withSessionWrites ? { withSessionWrites } : {}),
     acceptanceMode: "canonical",
     // SCRUB_ENGINE=wasm-bindgen: the sealer bound to the verified instance; otherwise {} (unchanged).

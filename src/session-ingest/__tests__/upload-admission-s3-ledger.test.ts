@@ -266,6 +266,7 @@ describe("self-host (ingest-edge) with INGEST_LEDGER=s3: the consumer admits thr
     expect(await exists(store, next.key)).toBe(false);
     expect(await manifests()).toBe(2);
     expect(await json(store, s3LedgerKeys(ROOT, TENANT).batch("origin-1", "batch-selfhost-2"))).toMatchObject({ state: "committed" });
+    for (let i = 0; i < 200 && runCalls.length === 0; i++) await Bun.sleep(5); // sealed first, off the request path
     expect(runCalls).toEqual([MANIFEST_ADVANCED_SQL]); // after batch-selfhost's commit; batch-selfhost-2 stored nothing
     expect(sqlCalls).toEqual([]);
     await runtime.close();

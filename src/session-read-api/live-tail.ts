@@ -44,7 +44,8 @@ import { manifestUserId, projectEventRows, streamManifestRecords } from "./canon
 import { eventRowFromIndex } from "./owner-buffered.ts";
 import { shapeRow, type ShapedEvent } from "./page.ts";
 
-export const LIVE_CURSOR_PREFIX = "b96l1:";
+/** `b96l1:` is taken: Cloud wraps events cursors in it. */
+export const LIVE_CURSOR_PREFIX = "b96s1:";
 /** The recent records a stream opens with: enough for an opening screen, and all of most sessions. */
 export const LIVE_WINDOW_BYTES = 1024 * 1024;
 /**

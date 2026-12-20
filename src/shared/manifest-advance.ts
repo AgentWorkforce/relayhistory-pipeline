@@ -2,14 +2,14 @@
  * "This session's manifest moved": a Postgres NOTIFY from ingest to the self-host indexer, so a
  * session is indexed as it is stored instead of at the next scheduled scan.
  *
- * It is a hint, never the record. The payload is only a manifest key; the indexer re-reads that
+ * It is a hint, never the record. The payload is only a sealed manifest key; the indexer re-reads that
  * manifest under its session lock like any other event, so a lost, repeated or forged
  * notification can cost a little work but cannot change what is indexed. The scheduled scan
  * stays the authority and finds whatever a hint missed. No table, grant or migration.
  *
- * Postgres cannot restrict who listens: any role that can log in to this database sees the keys, so
- * the org, machine and session ids of every workspace in the install, never content. Only the
- * self-host services send them; the hosted path does not use this.
+ * Postgres cannot restrict who listens: any role that can log in to this database can. So the keys,
+ * which name orgs, machines and sessions, go out sealed (hint-seal.ts), and only a service that can
+ * read the install's bucket can open one. Only the self-host services send them.
  *
  * With INGEST_LEDGER=s3 this is the only statement an admission sends to Postgres. It goes out
  * after the commit and nothing waits for it, so uploads are accepted the same with Postgres down.
@@ -19,8 +19,8 @@ import { log, errorFields } from "./log.ts";
 
 export const MANIFEST_ADVANCED_CHANNEL = "sessions_manifest_advanced";
 export const MANIFEST_ADVANCED_SQL = "SELECT pg_notify($1, k) FROM unnest($2::text[]) AS k";
-/** NOTIFY refuses payloads of 8000 bytes or more. */
-const MAX_PAYLOAD_BYTES = 7_900;
+/** NOTIFY refuses payloads of 8000 bytes or more, and a sealed key is a third longer. */
+const MAX_KEY_BYTES = 5_800;
 const MAX_WAITING = 1_000;
 
 /** Longer than the pool's own connect and statement limits, so only a connection that stopped answering meets it. */
@@ -28,20 +28,22 @@ const SEND_MS = 8_000;
 /** Statements given up on but not settled. At this many, hints are dropped until one settles: never a third connection. */
 const MAX_STUCK = 2;
 
+/** hint-seal.ts; `open` answers null for what this install did not seal. */
+export interface Seal { seal(key: string): Promise<string>; open(payload: string): Promise<string | null> }
 type Run = (text: string, params: unknown[]) => Promise<unknown>;
 
 /**
  * Sends after the commit, off the request path: one statement in flight, keys that repeat meanwhile sent once.
  * A statement that never answers is given up on after `sendMs`, so the hints after it still go out.
  */
-export function manifestAdvancedNotifier(run: Run, sendMs = SEND_MS): (keys: readonly string[]) => void {
+export function manifestAdvancedNotifier(run: Run, seal: Pick<Seal, "seal">, sendMs = SEND_MS): (keys: readonly string[]) => void {
   const waiting = new Set<string>();
   let sending = false, stuck = 0;
   const send = (keys: string[]) => new Promise<void>((resolve, reject) => {
     let late = false;
     const timer = setTimeout(() => { late = true; stuck++; reject(new Error("manifest advance hint timed out")); }, sendMs);
     const settle = (done: () => void) => { clearTimeout(timer); if (late) stuck--; else done(); };
-    run(MANIFEST_ADVANCED_SQL, [MANIFEST_ADVANCED_CHANNEL, keys]).then(() => settle(resolve), (error: unknown) => settle(() => reject(error)));
+    Promise.all(keys.map((key) => seal.seal(key))).then((sealed) => run(MANIFEST_ADVANCED_SQL, [MANIFEST_ADVANCED_CHANNEL, sealed])).then(() => settle(resolve), (error: unknown) => settle(() => reject(error)));
   });
   const drain = async () => {
     sending = true;
@@ -49,7 +51,7 @@ export function manifestAdvancedNotifier(run: Run, sendMs = SEND_MS): (keys: rea
       while (waiting.size > 0) {
         const keys = [...waiting].slice(0, 100);
         for (const key of keys) waiting.delete(key);
-        if (stuck >= MAX_STUCK) { log.warn("manifest advance hint not sent", { count: keys.length, reason: "postgres_not_answering" }); continue; }
+        if (stuck >= MAX_STUCK) { log.warn("manifest advance hint not sent", { count: keys.length, reason: "not_answering" }); continue; }
         try { await send(keys); }
         catch (error) { log.warn("manifest advance hint not sent", { count: keys.length, ...errorFields(error) }); }
       }
@@ -57,7 +59,7 @@ export function manifestAdvancedNotifier(run: Run, sendMs = SEND_MS): (keys: rea
   };
   return (keys) => {
     for (const key of keys)
-      if (waiting.size < MAX_WAITING && Buffer.byteLength(key) <= MAX_PAYLOAD_BYTES) waiting.add(key);
+      if (waiting.size < MAX_WAITING && Buffer.byteLength(key) <= MAX_KEY_BYTES) waiting.add(key);
     if (!sending && waiting.size > 0) void drain();
   };
 }
@@ -65,7 +67,7 @@ export function manifestAdvancedNotifier(run: Run, sendMs = SEND_MS): (keys: rea
 export interface AdvanceListener { close(): Promise<void> }
 
 /** Holds one connection on the channel and reopens it when it drops. `onKey` must not throw. */
-export function listenManifestAdvanced(config: ClientConfig, onKey: (key: string) => void, retryMs = 5_000): AdvanceListener {
+export function listenManifestAdvanced(config: ClientConfig, seal: Pick<Seal, "open">, onKey: (key: string) => void, retryMs = 5_000): AdvanceListener {
   let client: pg.Client | undefined, timer: ReturnType<typeof setTimeout> | undefined, closed = false;
   const again = (failed: pg.Client, error?: unknown) => {
     if (client !== failed) return;
@@ -80,7 +82,11 @@ export function listenManifestAdvanced(config: ClientConfig, onKey: (key: string
     client = next;
     next.on("error", (error) => again(next, error));
     next.on("end", () => again(next));
-    next.on("notification", (m) => { if (m.channel === MANIFEST_ADVANCED_CHANNEL && m.payload) onKey(m.payload); });
+    next.on("notification", (m) => {
+      if (m.channel !== MANIFEST_ADVANCED_CHANNEL || !m.payload) return;
+      // One that does not open was forged, or sealed with a key not read yet: the scan finds the session.
+      seal.open(m.payload).then((key) => { if (key !== null) onKey(key); }, (error: unknown) => log.warn("manifest advance hint not opened", errorFields(error)));
+    });
     try {
       await next.connect();
       await next.query(`LISTEN ${MANIFEST_ADVANCED_CHANNEL}`);

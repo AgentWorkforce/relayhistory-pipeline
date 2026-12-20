@@ -74,14 +74,17 @@ once a minute. So after each commit ingest sends the advanced manifest keys on t
 - **search lane:** indexes the content for search. It reads the session again, so each session rests
   for ten times as long as its last pass took (1 to 60 seconds).
 
-The message is a hint and holds only a manifest key. The indexer reads the manifest itself, under the
+The message is a hint and holds only a sealed manifest key. The indexer reads the manifest itself, under the
 session's lock, so a lost, repeated or forged message cannot change what is indexed. The scheduled
 scan stays the authority, with its retries and dead letters, and covers a dropped listener and
 batches large enough to be staged. There is no new table, grant or migration.
 
-Postgres cannot restrict who listens on a channel. Any role that can log in to the database can see the
-keys, so the org, machine and session ids of every workspace in the install, but no content. Only the
-self-host services use the channel.
+Postgres cannot restrict who listens on a channel, and a manifest key names an org, a machine and a
+session. So ingest seals each key (AES-256-GCM) with a random key kept in the install's own bucket at
+`<root>/.live/v1/hint-key.json`. A database role that listens learns only that something was stored; opening
+a message takes the bucket access that reads the sessions themselves. Whichever service needs the object
+first creates it. Ingest needs to read and create it and the indexer to read it; without that the hints
+stop, with a warning, and the scan covers them. Deleting the object rotates the key once ingest restarts.
 
 With `INGEST_LEDGER=s3` this is the only statement an admission sends to Postgres. It goes out after the
 commit and nothing waits for it, so uploads are accepted the same when Postgres is slow or down. A

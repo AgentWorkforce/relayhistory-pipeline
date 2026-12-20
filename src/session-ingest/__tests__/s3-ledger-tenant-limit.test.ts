@@ -132,6 +132,7 @@ describe("INGEST_LEDGER=s3, synchronous POST /v1/delivery/batches at the tenant 
     await writeAuthority(e.base);
     for (const n of [1, 2, 3]) expect((await e.post(`batch-${n}`, `r${n}`)).status).toBe(200);
     expect(await json(e.base, s3LedgerKeys(ROOT, TENANT).batch("origin-1", "batch-3"))).toMatchObject({ state: "committed" });
+    await until(() => e.hints() > 0, "the hint to be sent");
     expect(e.hints()).toBe(1); // one statement in flight, never one per upload
     expect(e.sql).toEqual([]);
   });
