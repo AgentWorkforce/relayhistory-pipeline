@@ -107,6 +107,7 @@ export function decideOriginalClaim(value: unknown): OriginalClaimDecision {
 
   const membership = record(input?.membership);
   if (!membership || membership.state !== "verified" || !original(membership) ||
+      !id(membership.grantId) || !id(membership.objectKey) ||
       !id(membership.objectVersionId))
     return { status: "unresolved", reason: "membership" };
 
@@ -124,7 +125,7 @@ export function decideOriginalClaim(value: unknown): OriginalClaimDecision {
       !same(grant, object,
         ["grantId", "tenantId", "workspaceId", "objectKey", "encodedSha256", "encodedBytes"]) ||
       !same(request, membership, ORIGINAL) ||
-      membership.objectVersionId !== object.objectVersionId ||
+      !same(object, membership, ["grantId", "objectKey", "objectVersionId"]) ||
       !same(request, supersession,
         ["tenantId", "workspaceId", "originalId", "canonicalRevision"]))
     return { status: "unresolved", reason: "identity_conflict" };

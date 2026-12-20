@@ -57,6 +57,8 @@
     },
     "membership": {
       "state": "verified",
+      "grantId": "grant-a",
+      "objectKey": "object-a",
       "objectVersionId": "version-a",
       "tenantId": "tenant-a",
       "workspaceId": "workspace-a",
@@ -191,6 +193,25 @@
       "name": "different object version cannot satisfy A",
       "patch": { "membership": { "objectVersionId": "version-b" } },
       "expected": { "status": "unresolved", "reason": "identity_conflict" }
+    },
+    {
+      "name": "different key with the same version label cannot supply A membership",
+      "patch": {
+        "grant": { "grantId": "grant-b", "objectKey": "object-b" },
+        "reservation": { "grantId": "grant-b", "objectKey": "object-b" },
+        "object": { "grantId": "grant-b", "objectKey": "object-b" }
+      },
+      "expected": { "status": "unresolved", "reason": "identity_conflict" }
+    },
+    {
+      "name": "membership without the original object key is unresolved",
+      "patch": { "membership": { "objectKey": null } },
+      "expected": { "status": "unresolved", "reason": "membership" }
+    },
+    {
+      "name": "membership without the original grant is unresolved",
+      "patch": { "membership": { "grantId": null } },
+      "expected": { "status": "unresolved", "reason": "membership" }
     },
     {
       "name": "other workspace membership cannot satisfy A",
