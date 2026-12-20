@@ -7,6 +7,7 @@ import type { SqlQuery, TenantRunner } from "./liveness.ts";
 
 export const SESSION_VISIBILITY_MAX_REFS = 3_000;
 export const SESSION_VISIBILITY_BODY_MAX_BYTES = 2 * 1024 * 1024;
+export const SESSION_VISIBILITY_PATH = "/v1/sessions/visibility";
 export const SESSION_VISIBILITY_READER_SIGNATURE = "sessions.session_visibility_v1(text,text,text,jsonb)";
 
 export interface SessionVisibilityRef {

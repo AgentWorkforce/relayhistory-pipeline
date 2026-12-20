@@ -8,7 +8,7 @@ DO $guard$ DECLARE v_sha text;BEGIN
  LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261220150000_session_visibility.sql') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session visibility: later migration applied';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261220150000_session_visibility.sql' FOR UPDATE;
- IF v_sha IS DISTINCT FROM '50957bc7e2d2533ca09ba12b988058e9d7f1a98433d11cec4b7c6f47f906a2c4' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session visibility: own applied checksum required';END IF;
+ IF v_sha IS DISTINCT FROM '83afbe94f0a425fa66f273a34de98bbd31dd801fa12cedd885f295a5d651dfaa' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session visibility: own applied checksum required';END IF;
 END $guard$;
 DROP FUNCTION sessions.session_visibility_v1(text,text,text,jsonb);
 DELETE FROM sessions.__96bulls_migrations WHERE name='upstream:20261220150000_session_visibility.sql';

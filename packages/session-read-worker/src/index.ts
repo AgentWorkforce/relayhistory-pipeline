@@ -140,7 +140,7 @@ import type { WorkspaceKeyring } from "../../../src/bob-costas/summary-objects.t
 import { sqlRelayfacts } from "../../../src/session-read-api/relayfacts.ts";
 import { sqlSessionIntel } from "../../../src/session-read-api/session-intel-workspace.ts";
 import { sqlWorkGroups } from "../../../src/session-read-api/work-groups.ts";
-import { sqlSessionVisibility } from "../../../src/session-read-api/session-visibility.ts";
+import { SESSION_VISIBILITY_PATH, sqlSessionVisibility } from "../../../src/session-read-api/session-visibility.ts";
 import { parseAdvisoryNotifyRows } from "../../../src/session-read-api/advisory-priority.ts";
 import { perRequestAdmitPool, sqlAnalysisSource, type AdmitPool } from "../../../src/session-read-api/analysis-source.ts";
 import type { AnalysisDeps } from "../../../src/session-read-api/app.ts";
@@ -518,7 +518,7 @@ const json = (status: number, code: string, message: string, extra: Record<strin
 
 /** The one non-GET route this Worker serves (with READ_API_ANALYSIS_ENABLED=true): the analysis admission. */
 export const ANALYSIS_POST_PATH = /^\/v1\/sessions\/[^/]+\/analysis$/;
-export const SESSION_VISIBILITY_POST_PATH = "/v1/sessions/visibility";
+export const SESSION_VISIBILITY_POST_PATH = SESSION_VISIBILITY_PATH;
 
 /** GET always; POST on the exact visibility route, or analysis with its flag on. */
 export function methodAllowed(method: string, pathname: string, env: Pick<Env, "READ_API_ANALYSIS_ENABLED">): boolean {

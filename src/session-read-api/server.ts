@@ -33,7 +33,7 @@ import { ADVISORY_ACK_PATH } from "./app.ts";
 import { exactTrueFlag, parseCompleteSince, READ_API_COORDINATION_ADVISORIES_ENABLED } from "./config.ts";
 import { readApiAuthMode, readApiCorsOrigins, readAppFromSecret, serviceSearchBackend } from "./lambda.ts";
 import { TOKEN_ROUTE_PATHS } from "./self-issued.ts";
-import { SESSION_VISIBILITY_BODY_MAX_BYTES } from "./session-visibility.ts";
+import { SESSION_VISIBILITY_BODY_MAX_BYTES, SESSION_VISIBILITY_PATH } from "./session-visibility.ts";
 import { readApiServiceConfig, SEARCH_BACKEND_ID_VAR } from "./service-config.ts";
 import { assertLockerAzureReady } from "../shared/locker.ts";
 
@@ -67,7 +67,6 @@ const errorJson = (code: string, message: string) => ({ error: { code, message }
 
 /** The only non-GET route the service lets through (exact path match, POST only). */
 const LOGIN_PATH = "/v1/cli/login";
-const SESSION_VISIBILITY_PATH = "/v1/sessions/visibility";
 /** Mirrors the app's bodyLimit on POST /v1/cli/login (8 KiB); the entry enforces it before the app runs. */
 const LOGIN_BODY_CAP_BYTES = 8 * 1024;
 

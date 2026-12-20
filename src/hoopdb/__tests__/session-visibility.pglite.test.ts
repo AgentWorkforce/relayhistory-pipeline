@@ -59,6 +59,12 @@ describe("20261220150000 session visibility", () => {
     await directory("org-a", "ws-a", "codex", "visible"); await member("org-a", "ws-a", "codex", "visible", "person-a");
     await directory("org-a", "ws-a", "codex", "other-person"); await member("org-a", "ws-a", "codex", "other-person", "person-b");
     await directory("org-a", "ws-a", "codex", "deleted", true); await member("org-a", "ws-a", "codex", "deleted", "person-a");
+    await directory("org-a", "ws-a", "codex", "fenced"); await member("org-a", "ws-a", "codex", "fenced", "person-a");
+    await directory("org-a", "ws-a", "codex", "fenced-alias"); await member("org-a", "ws-a", "codex", "fenced-alias", "person-a");
+    await db.query(
+      "INSERT INTO sessions.session_erasure_fences(org_id,workspace_id,source,session_id) VALUES('org-a','ws-a','codex',$1),('org-a','ws-a','codex',$2)",
+      ["fenced", "fenced-alias"],
+    );
     await directory("org-a", "ws-b", "codex", "same-key"); await member("org-a", "ws-b", "codex", "same-key", "person-a");
     await directory("org-b", "ws-a", "codex", "same-key"); await member("org-b", "ws-a", "codex", "same-key", "person-a");
   });
@@ -90,6 +96,14 @@ describe("20261220150000 session visibility", () => {
     expect(await visible("org-a", "ws-a", "person-a", requested)).toEqual([{ source: "codex", session_id: "visible" }]);
     expect(await visible("org-a", "ws-a", "person-b", requested)).toEqual([{ source: "codex", session_id: "other-person" }]);
     expect(await visible("org-a", "ws-a", "person-c", requested)).toEqual([]);
+  });
+
+  test("an erasure fence hides both the requested key and every separately fenced alias while directory rows remain live", async () => {
+    expect(await visible("org-a", "ws-a", "person-a", [
+      { source: "codex", sessionId: "fenced" },
+      { source: "codex", sessionId: "fenced-alias" },
+      { source: "codex", sessionId: "visible" },
+    ])).toEqual([{ source: "codex", session_id: "visible" }]);
   });
 
   test("tenant mismatch is 42501 and invalid viewer/body/cap are 22023", async () => {

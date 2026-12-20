@@ -59,6 +59,11 @@ BEGIN
       ON u.org_id = d.org_id AND u.workspace_id = d.workspace_id
      AND u.harness = d.harness AND u.session_id = d.session_id
      AND u.user_id = p_viewer
+   WHERE NOT EXISTS (
+     SELECT 1 FROM sessions.session_erasure_fences AS f
+      WHERE f.org_id = p_org_id AND f.workspace_id = p_workspace_id
+        AND f.source = r.source AND f.session_id = r.session_id
+   )
    ORDER BY r.ordinality;
 END
 $visibility$;
