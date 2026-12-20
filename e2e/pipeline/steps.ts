@@ -389,8 +389,14 @@ export const STEPS: readonly Step[] = [
       must(missing.length === 0, `${missing.length} event(s) in the ordinary read never reached the stream`);
       fromSend.sort((a, b) => a - b); fromAck.sort((a, b) => a - b);
       must(pct(fromSend, 0.5) < 5_000, `median upload to viewer ${pct(fromSend, 0.5)}ms`);
-      return `new session live ${newSessionMs}ms after its first upload; ${UPLOADS} uploads, sent to seen p50=${pct(fromSend, 0.5)}ms p95=${pct(fromSend, 0.95)}ms max=${pct(fromSend, 1)}ms; `
-        + `stored to seen p50=${pct(fromAck, 0.5)}ms p95=${pct(fromAck, 0.95)}ms; renewals=${renewals}; anonymous=401 other_tenant=404`;
+      // What this measures: an upload request leaving the test to its events frame arriving over SSE, and the upload's
+      // 200 to that frame. Desktop capture before the upload and a viewer rendering after the frame are not in it;
+      // those are measured on staging with a real Desktop and viewer.
+      const firstContentMs = Math.round(seen.get(`${FIXTURES.live.marker} assistant answer`)! - first.acked);
+      return `new session: stream open ${newSessionMs}ms and first content ${firstContentMs}ms after its first upload's 200; `
+        + `${UPLOADS} uploads, upload sent to SSE frame p50=${pct(fromSend, 0.5)}ms p95=${pct(fromSend, 0.95)}ms max=${pct(fromSend, 1)}ms; `
+        + `upload 200 to SSE frame p50=${pct(fromAck, 0.5)}ms p95=${pct(fromAck, 0.95)}ms; renewals=${renewals}; anonymous=401 other_tenant=404 `
+        + `(capture and render not measured here)`;
     },
   },
   {

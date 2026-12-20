@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { createReadApi, type ReadApiDeps } from "../app.ts";
 import type { CanonicalDeps, CanonicalIdentity, CanonicalPointer } from "../canonical.ts";
 import { LiveSlots, liveBody, liveFrames, livePollMs, type LiveStats } from "../live-stream.ts";
-import { LIVE_CATCHUP_CHUNKS, LIVE_CURSOR_PREFIX, LIVE_FOLLOW_BYTES, LIVE_WINDOW_CHUNKS, LiveResync, LiveTail, sharedManifests } from "../live-tail.ts";
+import { LIVE_CATCHUP_CHUNKS, LIVE_CURSOR_PREFIX, LIVE_FOLLOW_BYTES, LIVE_WINDOW_CHUNKS, LiveBusy, LiveResync, LiveTail, sharedManifests } from "../live-tail.ts";
 import { readApiHttpServer, writeBody } from "../server.ts";
 import { EventEmitter } from "node:events";
 import type { ServerResponse } from "node:http";
@@ -136,6 +136,77 @@ describe("LiveTail", () => {
     await f.index();
     expect(texts((await opened(f)).first.events).length).toBe(LIVE_WINDOW_CHUNKS);
   }, 60_000);
+
+  const BIG = "lorem ipsum dolor ".repeat(3000); // about 54 KB: ten of them make the window trim
+  test("a record whose newer revision or delete aged out of the window is not shown again", async () => {
+    const f = await fixture();
+    await f.put("x", "x old", { revision: 1 }); await f.put("x", "x new", { revision: 2 });
+    await f.put("y", "y here", { revision: 1 }); await f.put("y", "", { revision: 2, operation: "delete" }, null);
+    await f.index();
+    const { tail, first } = await opened(f);
+    expect(texts(first.events)).toEqual(["x new"]);
+    for (let i = 0; i < 14; i++) { await f.put(`big${i}`, `b${i} ${BIG}`); await tail.poll(signal); }
+    const held = [...(tail as unknown as { sources: Map<string, { window: { records: { record_id: string }[] }[] }> }).sources.values()]
+      .flatMap((s) => s.window).flatMap((w) => w.records).map((r) => r.record_id);
+    expect(held).not.toContain("x"); // both revisions have aged out
+    await f.put("x", "x old", { revision: 1 }); // a stale copy stored again
+    await f.put("y", "y here", { revision: 1 });
+    const next = await tail.poll(signal);
+    expect(texts(next!.events)).toEqual([]);
+    expect(next!.removed).toEqual([]);
+    await f.put("x", "x newest", { revision: 3 }); // a real revision still shows
+    expect(texts((await tail.poll(signal))!.events)).toEqual(["x newest"]);
+  }, 60_000);
+
+  test("after a reconnect, a later revision or a delete of a record from before the window is a resync", async () => {
+    const f = await fixture();
+    await f.put("x", "x one", { revision: 1 }); await f.index();
+    for (let i = 0; i < 24; i++) await f.put(`big${i}`, `b${i} ${BIG}`); // past the opening window
+    await f.index();
+    const cursor = (await opened(f)).tail.cursor();
+    await f.put("x", "x two", { revision: 2 });
+    await expect(opened(f, cursor)).rejects.toThrow("revision_without_history");
+    const g = await fixture();
+    await g.put("x", "x one", { revision: 1 }); await g.index();
+    for (let i = 0; i < 24; i++) await g.put(`big${i}`, `b${i} ${BIG}`);
+    await g.index();
+    const at = (await opened(g)).tail.cursor();
+    await g.put("x", "", { revision: 2, operation: "delete" }, null);
+    await expect(opened(g, at)).rejects.toThrow("deleted_earlier_event");
+  }, 60_000);
+
+  test("an opening is charged before it reads: of two concurrent opens under a small budget, one is refused", async () => {
+    const f = await fixture();
+    for (let i = 0; i < 6; i++) await f.put(`r${i}`, `t${i} ${BIG}`);
+    await f.index();
+    const probe = await opened(f);
+    const slots = new LiveSlots(10, 10, Date.now, Math.ceil(probe.tail.heldBytes() * 1.5));
+    const tails = [f.tail(), f.tail()];
+    f.reads.gets = 0;
+    const results = await Promise.allSettled(tails.map(async (t) => {
+      const lease = slots.take("u")!; t.reserve = (b) => lease.charge(b);
+      expect(await t.refresh(signal)).toBe(true);
+      return t.open(signal);
+    }));
+    expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect((results.find((r) => r.status === "rejected") as PromiseRejectedResult).reason).toBeInstanceOf(LiveBusy);
+    expect(f.reads.gets).toBeLessThanOrEqual(6 + 2); // the refused open read no chunk
+  }, 60_000);
+
+  test("growth past the budget while following ends the stream with a resync, before it is read", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { tail } = await opened(f);
+    const slots = new LiveSlots(10, 10, Date.now, tail.heldBytes() + 20_000);
+    const lease = slots.take("u")!; tail.reserve = (b) => lease.charge(b);
+    expect(lease.charge(tail.heldBytes())).toBe(true);
+    await f.put("r2", "small");
+    expect(texts((await tail.poll(signal))!.events)).toEqual(["small"]);
+    await f.put("r3", BIG); // a second machine joining with this much would be charged the same way
+    f.reads.gets = 0;
+    await expect(tail.poll(signal)).rejects.toThrow("live_busy");
+    expect(f.reads.gets).toBe(1); // the manifest only, not the chunk
+  });
 
   test("a second machine that joins while nobody was connected is sent in full; one that leaves is a resync", async () => {
     const f = await fixture();
@@ -355,6 +426,32 @@ describe("liveFrames", () => {
     expect(slots.take("u")!.charge(60)).toBe(true);
     b(); expect(b.charge(1)).toBe(false); // a released slot takes no charge
   });
+  test("stopping a live body errors it and returns its generator", async () => {
+    let finished = false, closed = 0;
+    async function* frames() { try { for (;;) yield "event: x\ndata: {}\n\n"; } finally { finished = true; } }
+    const body = liveBody(frames(), () => { closed++; });
+    const reader = body.getReader();
+    await reader.read();
+    body.stop();
+    await expect(reader.read()).rejects.toThrow("live_stalled");
+    await Bun.sleep(0);
+    expect(finished).toBe(true);
+    expect(closed).toBe(1);
+  });
+  test("a body stopped while the client applies backpressure is dropped at once, not after the write deadline", async () => {
+    let writes = 0, destroyed = false;
+    const res = Object.assign(new EventEmitter(), {
+      destroyed: false, flushHeaders() {}, write: () => ++writes < 3,
+      destroy() { destroyed = true; this.destroyed = true; this.emit("close"); },
+    }) as unknown as ServerResponse;
+    async function* frames() { for (;;) yield "event: x\ndata: {}\n\n"; }
+    const body = liveBody(frames(), () => {});
+    setTimeout(() => body.stop(), 30);
+    const startedAt = Date.now();
+    await writeBody(res, body, 10_000);
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(destroyed).toBe(true);
+  });
   test("a client that accepts nothing is disconnected, and its body cancelled", async () => {
     let cancelled = false, destroyed = false;
     const res = Object.assign(new EventEmitter(), {
@@ -454,6 +551,20 @@ describe("GET /v1/sessions/:id/live", () => {
     expect(res.status).toBe(409);
     expect(res.headers.get("retry-after")).toBe("2");
   }, 60_000);
+
+  test("a body never pulled again after ready is ended before its slot is given back (fetch adapter)", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const slots = new LiveSlots(10, 1);
+    const { api, logs } = app(f, { live: { tail: () => f.tail(), slots, stalledMs: 50 } });
+    const res = await api.request(path, auth);
+    const reader = res.body!.getReader();
+    await reader.read(); // ready, then never pulled again
+    await Bun.sleep(120);
+    expect(logs.find((l) => l.reason === "live_stalled")).toBeDefined();
+    await expect(reader.read()).rejects.toThrow("live_stalled");
+    expect(slots.take(JSON.stringify([ID.orgId, "viewer"]))).not.toBeNull();
+  });
 
   test("a client that stops reading without leaving does not keep its slot", async () => {
     const f = await fixture();

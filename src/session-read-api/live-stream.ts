@@ -137,18 +137,37 @@ export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance
   }
 }
 
-/** Pulled one frame at a time: a slow reader stops the tail instead of filling memory. */
-export function liveBody(generator: AsyncGenerator<string>, close: () => void): ReadableStream<Uint8Array> {
+/** A live response body that can be ended from outside: `stop` errors it and ends its generator. */
+export type LiveBody = ReadableStream<Uint8Array> & { stop(): void };
+
+/**
+ * Pulled one frame at a time: a slow reader stops the tail instead of filling memory. A reader that never pulls
+ * again is ended with `stop`: the body errors, so the adapter in front (node:http or the Worker runtime) drops the
+ * response, and the generator returns, so nothing keeps the tail.
+ */
+export function liveBody(generator: AsyncGenerator<string>, close: () => void): LiveBody {
   const encoder = new TextEncoder();
-  return new ReadableStream<Uint8Array>({
+  let control: ReadableStreamDefaultController<Uint8Array> | undefined, ended = false;
+  const end = () => { ended = true; void generator.return(undefined).catch(() => {}); };
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) { control = controller; },
     async pull(controller) {
       try {
         const next = await generator.next();
-        if (next.done) { close(); controller.close(); } else controller.enqueue(encoder.encode(next.value));
-      } catch (error) { close(); controller.error(error); }
+        if (ended) return;
+        if (next.done) { ended = true; close(); controller.close(); } else controller.enqueue(encoder.encode(next.value));
+      } catch (error) { ended = true; close(); controller.error(error); }
     },
-    cancel() { close(); void generator.return(undefined).catch(() => {}); },
+    cancel() { close(); end(); },
   }, { highWaterMark: 0 });
+  return Object.assign(stream, {
+    stop() {
+      if (ended) return;
+      end();
+      try { control?.error(new Error("live_stalled")); } catch { /* already closed */ }
+      close();
+    },
+  });
 }
 
 /** A slot: release it once, and charge it what the stream holds once that is known. */

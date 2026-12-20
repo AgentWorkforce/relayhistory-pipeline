@@ -60,6 +60,12 @@ export const LIVE_WINDOW_CHUNKS = 128;
 export const LIVE_CATCHUP_CHUNKS = 512;
 /** What one parsed manifest chunk entry and its chain link cost in memory (measured: about 570 bytes; rounded up). */
 export const LIVE_MANIFEST_ENTRY_BYTES = 640;
+/** What one trimmed record's evidence costs (a key and a revision). */
+export const LIVE_EVIDENCE_BYTES = 200;
+/** The tail would hold more than its stream may: the route answers live_busy, a stream ends with a resync. */
+export class LiveBusy extends Error {
+  constructor() { super("live_busy"); this.name = "LiveBusy"; }
+}
 const READ_CONCURRENCY = 16;
 const digest = (value: string) => value.replace(/^\\x/u, "").toLowerCase();
 const keyTag = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 16);
@@ -79,7 +85,13 @@ export class LiveResync extends Error {
 
 interface Position { chunks: number; chain: string }
 interface Windowed { seq: number; bytes: number; records: RelayhistoryStreamRecord[] }
-interface Source { key: string; manifest: ManifestV1; position: Position; window: Windowed[] }
+/** What a record that aged out of the window still proves: its newest revision, and whether that was a delete. */
+interface Evidence { revision: bigint; deleted: boolean }
+/**
+ * `from`: the first chunk this stream ever held for the source. Records before it were never seen here, so a
+ * later revision of one of them cannot be placed; `evidence` remembers every record trimmed since.
+ */
+interface Source { key: string; manifest: ManifestV1; position: Position; window: Windowed[]; from: number; evidence: Map<string, Evidence> }
 interface Head { manifest: ManifestV1; chain: string[]; storedAtMs: number }
 
 export interface LiveTailDeps {
@@ -147,6 +159,11 @@ export class LiveTail {
   private skipped = false;
   /** The window's projection, kept until the window changes: it costs as much as the window is large. */
   private projected?: Projected;
+  /**
+   * Asked before the tail reads or keeps anything more, with the total it would then hold (heldBytes after the
+   * change); false refuses the read. The route wires it to its stream slot. Default: no limit.
+   */
+  reserve: (bytes: number) => boolean = () => true;
 
   constructor(private readonly deps: LiveTailDeps, private readonly identity: CanonicalIdentity, private readonly maxContent?: number) {}
 
@@ -180,6 +197,7 @@ export class LiveTail {
       const tags = new Set(heads.map(({ key }) => keyTag(key)));
       for (const tag of resume.keys()) if (!tags.has(tag)) throw new LiveResync("source_removed");
     }
+    const plans: Array<{ key: string; head: Head; start: number; end: number; bytes: number }> = [];
     for (const { key, head } of heads) {
       const chunks = head.manifest.raw.chunks;
       const at = resume?.get(keyTag(key));
@@ -204,8 +222,12 @@ export class LiveTail {
         }
       }
       if (start > 0) complete = false;
-      this.sources.set(key, { key, manifest: head.manifest, position: position(head, end), window: await this.read(head.manifest, start, end, signal) });
+      plans.push({ key, head, start, end, bytes: chunks.slice(start, end).reduce((n, c) => n + size(c), 0) + chunks.length * LIVE_MANIFEST_ENTRY_BYTES });
     }
+    // Every source's opening is charged before any of it is read, so concurrent opens cannot overrun the budget.
+    if (!this.reserve(plans.reduce((n, p) => n + p.bytes, 0))) throw new LiveBusy();
+    for (const { key, head, start, end } of plans)
+      this.sources.set(key, { key, manifest: head.manifest, position: position(head, end), window: await this.read(head.manifest, start, end, signal), from: start, evidence: new Map() });
     this.complete = resume === undefined && complete && !this.skipped;
     if (resume) return this.advance(signal);
     const now = this.project();
@@ -213,6 +235,7 @@ export class LiveTail {
     let trimmed = false;
     if (stretched) for (const source of this.sources.values()) trimmed = trim(source) || trimmed;
     this.projected = trimmed ? undefined : now;
+    this.reserve(this.heldBytes()); // smaller or equal: always fits
     return { events: [...now.values()].map((e) => e.event), removed: [], storedAtMs: newest(heads) };
   }
 
@@ -227,7 +250,8 @@ export class LiveTail {
   /** About what this tail holds in memory: its windows and the parsed manifests (with chains) they came from. */
   heldBytes(): number {
     let bytes = 0;
-    for (const s of this.sources.values()) bytes += s.window.reduce((n, w) => n + w.bytes, 0) + s.manifest.raw.chunks.length * LIVE_MANIFEST_ENTRY_BYTES;
+    for (const s of this.sources.values())
+      bytes += s.window.reduce((n, w) => n + w.bytes, 0) + s.manifest.raw.chunks.length * LIVE_MANIFEST_ENTRY_BYTES + s.evidence.size * LIVE_EVIDENCE_BYTES;
     return bytes;
   }
 
@@ -255,6 +279,9 @@ export class LiveTail {
       bytes += head.manifest.raw.chunks.slice(from).reduce((n, c) => n + size(c), 0);
       count += to - from;
       if (bytes > LIVE_CATCHUP_BYTES || count > LIVE_CATCHUP_CHUNKS) throw new LiveResync("too_far_behind");
+      // Charged before it is read: the new chunks and the manifest's growth, on top of what is held now.
+      const grows = head.manifest.raw.chunks.slice(from).reduce((n, c) => n + size(c), 0) + (to - (known?.manifest.raw.chunks.length ?? 0)) * LIVE_MANIFEST_ENTRY_BYTES;
+      if (!this.reserve(this.heldBytes() + grows)) throw new LiveResync("live_busy");
       const skipped = this.skipped;
       this.skipped = false;
       const added = await this.read(head.manifest, from, to, signal);
@@ -264,7 +291,30 @@ export class LiveTail {
       // A delete for a record outside the window has no event here to name.
       const held = new Set([...(known?.window ?? []), ...added].flatMap((w) => w.records).filter((r) => r.operation !== "delete").map(relayhistoryRecordKey));
       if (added.some((w) => w.records.some((r) => r.operation === "delete" && !held.has(relayhistoryRecordKey(r))))) throw new LiveResync("deleted_earlier_event");
-      this.sources.set(key, { key, manifest: head.manifest, position: position(head, to), window: [...(known?.window ?? []), ...added] });
+      // A later revision of a record from before what this stream ever held: whether a newer one or a delete came
+      // first cannot be told here, so it is not guessed.
+      const from0 = known?.from ?? 0;
+      if (from0 > 0) {
+        const seen = new Set([...(known?.window ?? []).flatMap((w) => w.records).map(relayhistoryRecordKey), ...(known?.evidence.keys() ?? [])]);
+        for (const r of added.flatMap((w) => w.records)) {
+          const k = relayhistoryRecordKey(r);
+          if (!seen.has(k) && BigInt(r.revision) > 1n) throw new LiveResync("revision_without_history");
+          seen.add(k);
+        }
+      }
+      // Another machine's copy of a record whose newer revision here has aged out: which copy wins across machines
+      // is not decided from evidence alone, so it is a resync. (Within one machine, ingest never stores a revision
+      // at or below one it already stored: deliver.ts, the stale rule.)
+      for (const [otherKey, other] of this.sources) {
+        if (otherKey === key || other.evidence.size === 0) continue;
+        const byId = new Map<string, bigint>();
+        for (const [k, e] of other.evidence) { const id = JSON.parse(k)[1] as string; if ((byId.get(id) ?? -1n) < e.revision) byId.set(id, e.revision); }
+        for (const r of added.flatMap((w) => w.records)) {
+          const newer = byId.get(r.record_id);
+          if (newer !== undefined && newer >= BigInt(r.revision)) throw new LiveResync("stale_contender");
+        }
+      }
+      this.sources.set(key, { key, manifest: head.manifest, position: position(head, to), window: [...(known?.window ?? []), ...added], from: from0, evidence: known?.evidence ?? new Map() });
       storedAtMs = Math.max(storedAtMs ?? 0, head.storedAtMs);
     }
     const after = this.project();
@@ -273,6 +323,7 @@ export class LiveTail {
     let trimmed = false;
     for (const source of this.sources.values()) trimmed = trim(source) || trimmed;
     this.projected = trimmed ? undefined : after;
+    this.reserve(this.heldBytes());
     return { events, removed, storedAtMs };
   }
 
@@ -323,6 +374,9 @@ export class LiveTail {
     const owner = new Map<string, Source>();
     const all: RelayhistoryStreamRecord[] = [];
     for (const s of sources) for (const w of s.window) for (const r of w.records) {
+      // A record whose newer revision, or delete, has aged out of the window is stale: it stays hidden.
+      const aged = s.evidence.get(relayhistoryRecordKey(r));
+      if (aged && (aged.revision > BigInt(r.revision) || (aged.deleted && aged.revision === BigInt(r.revision)))) continue;
       all.push(r);
       const k = JSON.stringify([r.origin_id, r.record_id]);
       if (!owner.has(k)) owner.set(k, s);
@@ -367,7 +421,16 @@ function trim(source: Source): boolean {
   const had = source.window.length;
   let bytes = source.window.reduce((n, w) => n + w.bytes, 0);
   if (bytes <= 2 * LIVE_FOLLOW_BYTES) return false;
-  while (source.window.length > 1 && bytes > LIVE_FOLLOW_BYTES) bytes -= source.window.shift()!.bytes;
+  while (source.window.length > 1 && bytes > LIVE_FOLLOW_BYTES) {
+    const gone = source.window.shift()!;
+    bytes -= gone.bytes;
+    // What a trimmed record proves is kept, so a stale copy that arrives later is not shown as new.
+    for (const r of gone.records) {
+      const k = relayhistoryRecordKey(r), revision = BigInt(r.revision), prev = source.evidence.get(k);
+      if (!prev || revision > prev.revision) source.evidence.set(k, { revision, deleted: r.operation === "delete" });
+      else if (revision === prev.revision && r.operation === "delete") prev.deleted = true;
+    }
+  }
   return source.window.length < had;
 }
 

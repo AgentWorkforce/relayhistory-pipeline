@@ -17,7 +17,11 @@ can only show what is durably stored.
    512 KiB while it follows) is projected before and after. The difference is what the viewer gets: new, revised and
    removed events.
 
-Anything that cannot be answered exactly this way ends in a `resync`, never in a guess.
+Anything that cannot be answered exactly this way ends in a `resync`, never in a guess. A record that ages out
+of the window leaves its newest revision (or delete) behind, so a stale copy that arrives later stays hidden; a
+later revision of a record from before anything the stream held (after a reconnect, say), a delete of one, or
+another machine's copy of a record whose newer revision has aged out, is a `resync`. Within one machine, ingest
+never stores a revision at or below one it already stored.
 
 ## `GET /v1/sessions/:sessionId/live`
 
@@ -63,8 +67,9 @@ idle time above 10 seconds.
 ## When access ends
 
 A stream lasts at most 30 seconds, and a reconnect runs every check again. A client that stops reading
-without leaving has its slot taken back after 60 seconds, and its connection is closed after 65 seconds
-without progress, which frees what the stream held. While it is open, the live
+without leaving is ended after 60 seconds: its body errors (so node:http and the Worker runtime drop the
+response) and the stream's generator returns, before its slot is given back. Separately, node:http closes any
+response that makes no progress for 65 seconds. While it is open, the live
 pointer of every machine the content came from, the erasure fences and the operator fence are read again
 right before each frame with content, and every 5 seconds in between. If any of them changed, the frame
 is not sent and the stream ends with a `resync`. A revoked token can stay accepted for as long as its
@@ -78,9 +83,10 @@ past that the session's canonical reads, this stream included, are refused. Noth
 yet. A resume or an advance that is more than 512 uploads or 8 MiB behind is a `resync`.
 
 Each open stream holds its window and the parsed manifest of every machine it reads, about 640 bytes per
-upload: some 6 MiB for a session at the manifest limit. Streams are charged that once they open, and one
-that would take the total past the budget (128 MiB per self-host process, 48 MiB per hosted isolate, where
-each stream reads its manifests for itself) is refused with `live_busy`.
+upload (some 6 MiB for a session at the manifest limit), plus about 200 bytes per record that aged out of its
+window. A stream reserves that before it reads anything: its whole opening, and each advance with the
+manifest's growth. One that would take the total past the budget (128 MiB per self-host process, 48 MiB per hosted isolate, where
+each stream reads its manifests for itself) is refused with `live_busy` (503) when it opens, and ends with a `resync` (reason `live_busy`) while it follows.
 
 ## New sessions
 
@@ -122,6 +128,8 @@ pointer is written, as fast as it becomes readable through `/events` today.
 Each closed stream logs one line with `frames`, `events`, `live_lag_p50_ms` and `live_lag_max_ms`:
 the time from the manifest being stored to its events being sent. That leaves out the client's own
 capture and upload, which must be measured from the writing machine. The stored time is S3 Last-Modified,
-whole seconds on S3, so the logged lag cannot resolve below a second there. Sub-second latency is measured
-end to end: the pipeline e2e step `read.live` reports sent-to-seen and stored-to-seen p50/p95 over 20
-uploads (it gates only on a median under 5 s, as a loaded CI machine is no latency benchmark).
+whole seconds on S3, so the logged lag cannot resolve below a second there. The pipeline e2e step
+`read.live` reports, over 20 uploads, p50/p95 from an upload request leaving to its SSE frame arriving and from
+the upload's 200 to that frame, plus a new session's first content. It gates only on a median under 5 s, as a
+loaded CI machine is no latency benchmark. Desktop capture before the upload and rendering after the frame are
+not in it: activity-to-visible latency is measured on staging with a real Desktop and viewer.

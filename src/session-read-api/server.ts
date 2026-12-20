@@ -148,12 +148,17 @@ export const WRITE_STALL_MS = 65_000;
 export async function writeBody(res: ServerResponse, body: ReadableStream<Uint8Array>, stallMs = WRITE_STALL_MS): Promise<void> {
   const reader = body.getReader();
   const gone = () => { void reader.cancel().catch(() => {}); };
+  // A body ended from its side (a live stream stopped for stalling) also ends a wait on the client.
+  let failed = false;
+  const ended = reader.closed.then(() => {}, () => { failed = true; });
   res.once("close", gone);
   try {
     if (res.destroyed) gone();
     res.flushHeaders();
     for (;;) {
-      const { done, value } = await reader.read();
+      let chunk: Awaited<ReturnType<typeof reader.read>>;
+      try { chunk = await reader.read(); } catch { res.destroy(); return; }
+      const { done, value } = chunk;
       if (done) return;
       if (!res.write(value) && !res.destroyed) {
         const drained = await new Promise<boolean>((resolve) => {
@@ -161,6 +166,7 @@ export async function writeBody(res: ServerResponse, body: ReadableStream<Uint8A
           const next = () => finish(true);
           const timer = setTimeout(() => finish(false), stallMs);
           res.on("drain", next).on("close", next);
+          void ended.then(() => { if (failed) finish(false); });
         });
         if (!drained) { gone(); res.destroy(); return; }
       }

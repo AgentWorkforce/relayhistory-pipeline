@@ -95,7 +95,7 @@ import { CursorError, decodeBackendCursor, decodeCursor, decodeRelevanceCursor, 
 import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace, readBufferedEventPage, readEventPage, type Liveness } from "./page.ts";
 import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
-import { LiveResync, type LiveTail } from "./live-tail.ts";
+import { LiveBusy, LiveResync, type LiveTail } from "./live-tail.ts";
 import { LIVE_STALLED_MS, liveBody, liveFrames, type LiveLease, type LiveSlots, type LiveStats } from "./live-stream.ts";
 import { CANONICAL_CURSOR_PREFIX, canonicalEventPage, type CanonicalEventsDeps } from "./canonical-events.ts";
 import { AnalysisReadError, admitResponse, assembleAnalyses, type AdmitRpc, type ReadRpc } from "../session-analysis/read.ts";
@@ -1305,7 +1305,9 @@ export function createReadApi(deps: ReadApiDeps) {
       const request = c.req.raw.signal;
       if (request.aborted) closed.abort(); else request.addEventListener("abort", () => closed.abort(), { once: true });
       const deadline = () => AbortSignal.any([closed.signal, AbortSignal.timeout(5_000)]);
-      const tail = live.tail(key, maxContent);
+      const tail = live.tail(key, maxContent), lease = release;
+      // Everything the tail reads or keeps is charged to this stream's slot first.
+      tail.reserve = (bytes) => lease.charge(bytes);
       // The live pointer is the authorization boundary: none is an unknown, erased or not yet indexed session.
       if (!(await tail.refresh(deadline()))) {
         c.header("Retry-After", "1");
@@ -1315,6 +1317,10 @@ export function createReadApi(deps: ReadApiDeps) {
       try { first = await tail.open(deadline(), cursor); }
       catch (error) {
         if (error instanceof CanonicalReadError) throw error.status === 400 ? bad("live cursor is not valid") : unsupported(`live_${error.reason}`);
+        if (error instanceof LiveBusy) {
+          c.header("Retry-After", "5");
+          return c.json({ error: { code: "live_busy", message: "too many live streams are open" }, correlationId: c.get("correlationId") }, 503);
+        }
         if (error instanceof LiveResync) {
           // The index is too far behind for the window to meet it: the same request works once it catches up.
           if (error.reason === "index_behind") c.header("Retry-After", "2");
@@ -1323,15 +1329,12 @@ export function createReadApi(deps: ReadApiDeps) {
         throw error;
       }
       if (!(await tail.refresh(deadline())) || !(await allowed())) throw new HttpError(404, "not_found", "Session not found");
-      if (!release.charge(tail.heldBytes())) {
-        c.header("Retry-After", "5");
-        return c.json({ error: { code: "live_busy", message: "too many live streams are open" }, correlationId: c.get("correlationId") }, 503);
-      }
       const stats: LiveStats = { frames: 0, events: 0, lagMs: [], reason: "closed" };
       const opened = Date.now(), correlationId = c.get("correlationId"), done = release;
       release = null;
       let ended = false;
-      const stalled = setTimeout(() => { stats.reason = "stalled"; close(); }, live.stalledMs ?? LIVE_STALLED_MS);
+      // A reader that stopped pulling: the body and its generator end before the slot is given back.
+      const stalled = setTimeout(() => { stats.reason = "stalled"; body.stop(); }, live.stalledMs ?? LIVE_STALLED_MS);
       const close = () => {
         if (ended) return;
         ended = true;
@@ -1340,7 +1343,8 @@ export function createReadApi(deps: ReadApiDeps) {
         log({ route: "/v1/sessions/:sessionId/live", reason: `live_${stats.reason}`, duration_ms: Date.now() - opened, frames: stats.frames, events: stats.events,
           ...(lag.length ? { live_lag_p50_ms: lag[Math.floor((lag.length - 1) / 2)], live_lag_max_ms: lag[lag.length - 1] } : {}), correlation_id: correlationId });
       };
-      return c.body(liveBody(liveFrames({ tail, identity: key, cursor, allowed, signal: closed.signal }, first, stats), close), 200, {
+      const body = liveBody(liveFrames({ tail, identity: key, cursor, allowed, signal: closed.signal }, first, stats), close);
+      return c.body(body, 200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         // Proxies must not collect frames before passing them on.
         "X-Accel-Buffering": "no",
