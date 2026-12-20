@@ -31,6 +31,8 @@ export interface DiscoveryCursor {
 export interface ProbeCapacity {
   startsPerSecond: number;
   concurrent: number;
+  /** Reserved starts that can be dispatched together at a due-time burst. */
+  burstStarts: number;
 }
 
 export interface DiscoveryEnvelope {
@@ -82,7 +84,7 @@ function positive(value: unknown): value is number {
 function capacity(value: unknown): value is ProbeCapacity {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const c = value as Record<string, unknown>;
-  return ms(c.startsPerSecond) && ms(c.concurrent);
+  return ms(c.startsPerSecond) && ms(c.concurrent) && ms(c.burstStarts);
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -96,15 +98,23 @@ function blocked(reason: DiscoveryBlock): DiscoveryPlan {
 }
 
 function rotate(names: readonly string[], after: string | null): string[] {
-  const i = after === null ? -1 : names.indexOf(after);
-  return i < 0 ? [...names] : [...names.slice(i + 1), ...names.slice(0, i + 1)];
+  // The cursor may disappear from this due set. Continue at its lexical
+  // successor, rather than restarting at the first name on every such turn.
+  const i = after === null ? 0 : names.findIndex((name) => name > after);
+  const start = i < 0 ? 0 : i;
+  return [...names.slice(start), ...names.slice(0, start)];
 }
 
-function requirement(count: number, envelope: DiscoveryEnvelope): ProbeCapacity | null {
+function requirement(count: number, dueCount: number, envelope: DiscoveryEnvelope): ProbeCapacity | null {
   const startsPerSecond = Math.ceil(count * 1_000 / envelope.periodMs * envelope.maxAttemptsPerLookup);
-  const concurrent = Math.ceil(count * envelope.maxLookupMs / envelope.periodMs * envelope.maxAttemptsPerLookup);
-  return Number.isSafeInteger(startsPerSecond) && Number.isSafeInteger(concurrent)
-    ? { startsPerSecond, concurrent } : null;
+  const averageConcurrent = Math.ceil(count * envelope.maxLookupMs / envelope.periodMs * envelope.maxAttemptsPerLookup);
+  // Average rate alone cannot cover keys that become due together. Reserve
+  // enough immediately available starts and slots for the whole due burst.
+  const burstStarts = dueCount * envelope.maxAttemptsPerLookup;
+  const concurrent = Math.max(averageConcurrent, burstStarts);
+  return Number.isSafeInteger(startsPerSecond) && Number.isSafeInteger(concurrent) &&
+    Number.isSafeInteger(burstStarts)
+    ? { startsPerSecond, concurrent, burstStarts } : null;
 }
 
 function fairOrder(due: readonly DiscoveryProbe[], cursor: DiscoveryCursor): DiscoveryProbe[] {
@@ -171,6 +181,7 @@ export function planBoundedDiscovery(
 
   const seen = new Set<string>();
   const counts = new Map<string, number>();
+  const dueCounts = new Map<string, number>();
   const due: DiscoveryProbe[] = [];
   for (const key of keys) {
     if (!record(key) || !id(key.tenantId) || !id(key.originId) ||
@@ -195,25 +206,29 @@ export function planBoundedDiscovery(
     if (!Number.isSafeInteger(dueAtMs)) return blocked("invalid_input");
     if (key.lastProbeOutcome === "uncertain") reasons.add("uncertain_probe");
     if (nowMs > dueAtMs + envelope.maxInterruptionMs) reasons.add("coverage_gap");
-    if (dueAtMs <= nowMs || key.lastProbeOutcome === "uncertain")
+    if (dueAtMs <= nowMs || key.lastProbeOutcome === "uncertain") {
+      dueCounts.set(key.tenantId, (dueCounts.get(key.tenantId) ?? 0) + 1);
       due.push({ tenantId: key.tenantId, originId: key.originId,
         objectKey: key.objectKey, grantIds: key.grantIds, dueAtMs });
+    }
   }
 
   const requiredByTenant: Record<string, ProbeCapacity> = Object.create(null);
   for (const [tenant, count] of counts) {
-    const required = requirement(count, envelope);
+    const required = requirement(count, dueCounts.get(tenant) ?? 0, envelope);
     const available = Object.hasOwn(envelope.tenants, tenant)
       ? envelope.tenants[tenant] : undefined;
     if (!required || !capacity(available) ||
         available.startsPerSecond < required.startsPerSecond ||
-        available.concurrent < required.concurrent)
+        available.concurrent < required.concurrent ||
+        available.burstStarts < required.burstStarts)
       reasons.add("capacity");
     if (required) requiredByTenant[tenant] = required;
   }
-  const requiredGlobal = requirement(keys.length, envelope);
+  const requiredGlobal = requirement(keys.length, due.length, envelope);
   if (!requiredGlobal || envelope.global.startsPerSecond < requiredGlobal.startsPerSecond ||
-      envelope.global.concurrent < requiredGlobal.concurrent)
+      envelope.global.concurrent < requiredGlobal.concurrent ||
+      envelope.global.burstStarts < requiredGlobal.burstStarts)
     reasons.add("capacity");
   if (due.length > envelope.maxDispatch) reasons.add("dispatch_backlog");
 
