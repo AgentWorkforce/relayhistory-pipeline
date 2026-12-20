@@ -199,6 +199,20 @@ describe("enabled", () => {
     expect(Buffer.from(seen[1]!.body).equals(atCap)).toBe(true);
   });
 
+  test("POST /v1/sessions/visibility reaches the app with its body and has an independent 2 MiB cap", async () => {
+    const seen: Seen[] = [];
+    const { url } = await start(env, recordingBuild(seen));
+    const body = JSON.stringify({ workspace: "ws-a", sessions: [{ source: "codex", sessionId: "s-1" }] });
+    const ok = await fetch(url("/v1/sessions/visibility"), { method: "POST", body, headers: { "content-type": "application/json" } });
+    expect(ok.status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect([seen[0]!.method, seen[0]!.path, new TextDecoder().decode(seen[0]!.body)]).toEqual(["POST", "/v1/sessions/visibility", body]);
+    const over = await fetch(url("/v1/sessions/visibility"), { method: "POST", body: Buffer.alloc(2 * 1024 * 1024 + 1, 0x61), headers: { "content-type": "application/json" } });
+    expect(over.status).toBe(413);
+    expect(((await over.json()) as { error: { code: string } }).error.code).toBe("body_too_large");
+    expect(seen).toHaveLength(1);
+  });
+
   test("POST /v1/cli/login?x=1 passes (query is not part of the path) with its body", async () => {
     const seen: Seen[] = [];
     const { url } = await start(env, recordingBuild(seen));

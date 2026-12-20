@@ -117,6 +117,12 @@ import {
   workGroupsView,
   type WorkGroupsSource,
 } from "./work-groups.ts";
+import {
+  SESSION_VISIBILITY_BODY_MAX_BYTES,
+  SESSION_VISIBILITY_MAX_REFS,
+  type SessionVisibilityRef,
+  type SessionVisibilitySource,
+} from "./session-visibility.ts";
 import { MESSAGE_ORIGINS, isMessageOrigin, type MessageOrigin } from "../../packages/pipeline/src/lib/pipeline/message-origin.ts";
 import { READ_SETTINGS } from "./queries.ts";
 import {
@@ -370,6 +376,16 @@ export interface ReadApiDeps {
     cursorKey?: string;
     now?: () => number;
     cursorTtlMs?: number;
+  };
+  /**
+   * READ_API_SESSION_VISIBILITY_ENABLED=true: POST /v1/sessions/visibility. The SQL reader applies
+   * the same current-person directory membership boundary as work groups. The work-groups route
+   * allowlist is deliberately shared; absent/empty denies all.
+   */
+  sessionVisibility?: {
+    enabled: boolean;
+    source: SessionVisibilitySource;
+    workspaces?: ReadonlySet<string> | "*";
   };
   /**
    * READ_API_ADVISORY_NOTIFY_ROWS, parsed (advisory-priority.ts parseAdvisoryNotifyRows): the (kind, urgency) rows
@@ -2634,6 +2650,78 @@ export function createReadApi(deps: ReadApiDeps) {
       return directoryFail(c, error);
     }
   });
+
+  /** Exact, caller-scoped batch visibility for relay_tasks. Hidden rows are never described or echoed. */
+  app.post(
+    "/v1/sessions/visibility",
+    bodyLimit({
+      maxSize: SESSION_VISIBILITY_BODY_MAX_BYTES,
+      onError: (c) => c.json({ error: { code: "body_too_large", message: "body is too large" }, correlationId: c.get("correlationId") }, 413),
+    }),
+    async (c) => {
+      const visibility = deps.sessionVisibility;
+      if (visibility?.enabled !== true) return fail(c, unsupported("session_visibility_disabled"));
+      try {
+        const identity = c.get("identity");
+        if (c.req.url.includes("?")) throw bad("query parameters are not accepted");
+        let raw: unknown;
+        try { raw = await c.req.json(); }
+        catch { throw bad("body must be valid JSON"); }
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw bad("body must be an object");
+        const body = raw as Record<string, unknown>;
+        if (typeof body.workspace !== "string" || body.workspace.length === 0 || body.workspace !== identity.workspaceId)
+          throw new HttpError(403, "forbidden", "workspace does not match the token");
+        requireCanary(identity, "coordination");
+        const workspaces = visibility.workspaces;
+        if (!workspaces || (workspaces !== "*" && !workspaces.has(identity.workspaceId)))
+          throw unsupported("work_groups_workspace_not_enabled");
+        if (Object.keys(body).some((key) => key !== "workspace" && key !== "sessions"))
+          throw bad("body has unsupported fields");
+        if (!Array.isArray(body.sessions) || body.sessions.length > SESSION_VISIBILITY_MAX_REFS)
+          throw bad(`sessions must contain at most ${SESSION_VISIBILITY_MAX_REFS} items`);
+        const control = /[\u0000-\u001f\u007f]/u;
+        const sessions: SessionVisibilityRef[] = [];
+        const seen = new Set<string>();
+        for (const item of body.sessions) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) throw bad("each session must be an object");
+          const ref = item as Record<string, unknown>;
+          if (Object.keys(ref).some((key) => key !== "source" && key !== "sessionId") ||
+              typeof ref.source !== "string" || ref.source.length < 1 || ref.source.length > 64 || control.test(ref.source) ||
+              typeof ref.sessionId !== "string" || ref.sessionId.length < 1 || ref.sessionId.length > 255 || control.test(ref.sessionId))
+            throw bad("each session must contain a valid source and sessionId");
+          const key = `${ref.source.length}:${ref.source}${ref.sessionId}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            sessions.push({ source: ref.source, sessionId: ref.sessionId });
+          }
+        }
+        if (sessions.length === 0) {
+          log({ route: c.req.routePath, reason: "session_visibility_served", asked: 0, visible: 0, correlation_id: c.get("correlationId") });
+          return c.json({ visible: [] });
+        }
+        const rows = await visibility.source.visible({
+          orgId: identity.orgId,
+          workspaceId: identity.workspaceId,
+          viewer: identity.userId,
+          sessions,
+        });
+        if (rows === null)
+          return fail(c, new HttpError(404, "not_found", "session visibility is not configured", "session_visibility_not_configured"));
+        const visibleKeys = new Set(rows.map((ref) => `${ref.source.length}:${ref.source}${ref.sessionId}`));
+        const visible = sessions.filter((ref) => visibleKeys.has(`${ref.source.length}:${ref.source}${ref.sessionId}`));
+        log({
+          route: c.req.routePath,
+          reason: "session_visibility_served",
+          asked: sessions.length,
+          visible: visible.length,
+          correlation_id: c.get("correlationId"),
+        });
+        return c.json({ visible });
+      } catch (error) {
+        return directoryFail(c, error);
+      }
+    },
+  );
 
   // Babysitter evidence (Neon GET /v1/delivery/records parity for session_lineage /
   // turn_receipt; babysitter-evidence.ts). Tenant from the verified identity, as Neon's

@@ -33,6 +33,7 @@ import { ADVISORY_ACK_PATH } from "./app.ts";
 import { exactTrueFlag, parseCompleteSince, READ_API_COORDINATION_ADVISORIES_ENABLED } from "./config.ts";
 import { readApiAuthMode, readApiCorsOrigins, readAppFromSecret, serviceSearchBackend } from "./lambda.ts";
 import { TOKEN_ROUTE_PATHS } from "./self-issued.ts";
+import { SESSION_VISIBILITY_BODY_MAX_BYTES } from "./session-visibility.ts";
 import { readApiServiceConfig, SEARCH_BACKEND_ID_VAR } from "./service-config.ts";
 import { assertLockerAzureReady } from "../shared/locker.ts";
 
@@ -66,6 +67,7 @@ const errorJson = (code: string, message: string) => ({ error: { code, message }
 
 /** The only non-GET route the service lets through (exact path match, POST only). */
 const LOGIN_PATH = "/v1/cli/login";
+const SESSION_VISIBILITY_PATH = "/v1/sessions/visibility";
 /** Mirrors the app's bodyLimit on POST /v1/cli/login (8 KiB); the entry enforces it before the app runs. */
 const LOGIN_BODY_CAP_BYTES = 8 * 1024;
 
@@ -86,10 +88,11 @@ export function readApiServiceApp(app: FetchApp | null, routes: { tokenRoutes?: 
     // c.req.path is percent-decoded; the raw pathname must match too, the same check readApiHttpServer uses to read the body.
     const login = c.req.path === LOGIN_PATH && new URL(c.req.url).pathname === LOGIN_PATH;
     const url = new URL(c.req.url).pathname;
+    const sessionVisibility = c.req.path === SESSION_VISIBILITY_PATH && url === SESSION_VISIBILITY_PATH;
     const tokenRoute = routes.tokenRoutes === true && TOKEN_ROUTE_PATHS.includes(c.req.path) && TOKEN_ROUTE_PATHS.includes(url);
     // READ_API_COORDINATION_ADVISORIES_ENABLED=true only: the advisory ack POST.
     const advisoryAck = routes.advisoryAck === true && ADVISORY_ACK_PATH.test(c.req.path) && ADVISORY_ACK_PATH.test(url);
-    if (c.req.method === "GET" || (login && c.req.method === "POST") || (tokenRoute && c.req.method === "POST") || (advisoryAck && c.req.method === "POST") || (routes.cors === true && c.req.method === "OPTIONS")) return app.fetch(c.req.raw);
+    if (c.req.method === "GET" || (login && c.req.method === "POST") || (sessionVisibility && c.req.method === "POST") || (tokenRoute && c.req.method === "POST") || (advisoryAck && c.req.method === "POST") || (routes.cors === true && c.req.method === "OPTIONS")) return app.fetch(c.req.raw);
     if (tokenRoute) return c.json(errorJson("method_not_allowed", "POST only"), 405, { allow: "POST" });
     return login
       ? c.json(errorJson("method_not_allowed", "GET or POST only"), 405, { allow: "GET, POST" })
@@ -146,11 +149,13 @@ export function readApiHttpServer(handler: FetchApp, options: { readLoginBody?: 
         const url = `http://localhost${req.url?.startsWith("/") ? req.url : "/"}`;
         let body: Buffer | undefined;
         const pathname = new URL(url).pathname;
-        if (req.method === "POST" && ((options.readLoginBody === true && pathname === LOGIN_PATH) || (options.tokenRoutes === true && TOKEN_ROUTE_PATHS.includes(pathname)) || (options.advisoryAck === true && ADVISORY_ACK_PATH.test(pathname)))) {
-          const read = await readCappedBody(req, LOGIN_BODY_CAP_BYTES);
+        const sessionVisibility = pathname === SESSION_VISIBILITY_PATH;
+        if (req.method === "POST" && ((options.readLoginBody === true && pathname === LOGIN_PATH) || sessionVisibility || (options.tokenRoutes === true && TOKEN_ROUTE_PATHS.includes(pathname)) || (options.advisoryAck === true && ADVISORY_ACK_PATH.test(pathname)))) {
+          const cap = sessionVisibility ? SESSION_VISIBILITY_BODY_MAX_BYTES : LOGIN_BODY_CAP_BYTES;
+          const read = await readCappedBody(req, cap);
           if (read === "too_large") {
             // The app is never called; the connection is closed once the 413 is out so the rest of the upload is not consumed.
-            const payload = JSON.stringify(errorJson("body_too_large", `request body exceeds ${LOGIN_BODY_CAP_BYTES} bytes`));
+            const payload = JSON.stringify(errorJson("body_too_large", `request body exceeds ${cap} bytes`));
             res.writeHead(413, { "content-type": "application/json", "cache-control": "private, no-store", connection: "close" });
             res.end(payload, () => req.socket.destroy());
             return;

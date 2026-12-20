@@ -846,3 +846,18 @@ Both methods keep the app's gates: `attestWorkspace` (the `workspace` must be th
 5. Deploy with `analysis=on` (repeat it on every later dispatch). Canary through `READ_API_DIRECTORY_WORKSPACES`.
 
 Out of scope here: the analysis job processor and its evidence reads (canonical S3, not Neon), and the census-seal gate for S3-only sessions.
+
+## Batched session visibility for relay tasks
+
+`POST /v1/sessions/visibility` is a default-off, person-bound filter for task-tree pages. The client sends
+`{"workspace":"<id>","sessions":[{"source":"...","sessionId":"..."}]}` with at most 3,000 references and
+receives exactly `{"visible":[...]}`. It calls the route once per relay_tasks page. The response preserves request
+order, removes duplicate references and contains no reason, count or metadata for a hidden, deleted, unknown or
+cross-tenant session.
+
+`READ_API_SESSION_VISIBILITY_ENABLED` must be exactly `true`. The verified bearer workspace must equal the body
+workspace, the shared `coordination` canary must admit it, and `READ_API_WORK_GROUPS_WORKSPACES` must admit it. The
+2 MiB strict JSON body accepts no query parameters or extra keys. Migration
+`20261220150000_session_visibility.sql` installs the read-role-only `sessions.session_visibility_v1` boundary; an
+uninstalled reader is 404 `session_visibility_not_configured`. Every other read failure is non-200, so the Cloud
+caller hides the whole batch. The route logs only asked and visible counts.

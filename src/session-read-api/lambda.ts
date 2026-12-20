@@ -108,12 +108,13 @@ import {
   coordinationOverlapsEnabled, exactTrueFlag, parseCompleteSince, parseFactsBackend, parseSummarySearchBackend, readApiRouteEnabled,
   type SummarySearchBackendKind,
   READ_API_BRIEF_SUMMARY_ENABLED, READ_API_COORDINATION_ADVISORIES_ENABLED, READ_API_COORDINATION_OVERLAPS_BACKEND, READ_API_COORDINATION_OVERLAPS_ENABLED,
-  READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SHARE_CHECK_ENABLED, READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED, READ_API_SHARE_VERIFIED_WORKSPACES, READ_API_SESSION_SOURCES_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED, READ_API_WORK_GROUPS_ENABLED, READ_API_WORK_GROUPS_WORKSPACES,
+  READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SHARE_CHECK_ENABLED, READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED, READ_API_SHARE_VERIFIED_WORKSPACES, READ_API_SESSION_SOURCES_ENABLED, READ_API_SESSION_VISIBILITY_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED, READ_API_WORK_GROUPS_ENABLED, READ_API_WORK_GROUPS_WORKSPACES,
   READ_API_DIGEST_BACKEND, READ_API_OUTPUT_BACKEND, READ_API_ADVISORY_PRIORITY_ENABLED, READ_API_ADVISORY_INSTANCE_ENABLED,
   READ_API_SESSION_PARTIAL_RETRYABLE, sessionPartialRetryableFlag,
 } from "./config.ts";
 import { sqlSessionIntel } from "./session-intel-workspace.ts";
 import { sqlWorkGroups } from "./work-groups.ts";
+import { sqlSessionVisibility } from "./session-visibility.ts";
 import { parseAdvisoryNotifyRows, READ_API_ADVISORY_NOTIFY_ROWS } from "./advisory-priority.ts";
 import { poolTenantRunner, READ_POOL_CONNECT_MS, READ_POOL_STATEMENT_MS, sqlLiveness, sqlOperatorErased, type SqlQuery } from "./liveness.ts";
 import { ERASE_FENCE_FLAG, eraseRuntimeFlag } from "../session-erase/flags.ts";
@@ -848,6 +849,11 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
       workspaces: parseDirectoryWorkspaces(env[READ_API_WORK_GROUPS_WORKSPACES]),
       cursorKey: secret.work_groups_cursor_key,
     } } : {}),
+    ...(exactTrueFlag(env[READ_API_SESSION_VISIBILITY_ENABLED]) ? { sessionVisibility: {
+      enabled: true as const,
+      source: sqlSessionVisibility(poolTenantRunner(pool as never)),
+      workspaces: parseDirectoryWorkspaces(env[READ_API_WORK_GROUPS_WORKSPACES]),
+    } } : {}),
     ...(authConfig.selfIssued ? { selfIssued: { ...authConfig.selfIssued, store: sqlTokenStore(pool as never) } } : {}),
     ...(corsAllowedOrigins?.size ? { corsAllowedOrigins } : {}),
     ...(selfhostReadApi ? { selfhost: { ...(authConfig.mode === "self_issued" ? {} : { login: relaycontrolLogin(authConfig) }), ...(canonical ? { catalog: canonical.catalog } : {}), ...(loginSync ? { syncServed: true as const } : {}) } } : {}),
@@ -899,18 +905,24 @@ export interface FunctionUrlResult {
 
 /** The one write route (lane F1): POST /v1/sessions/:id/analysis, empty body. */
 export const ANALYSIS_POST_PATH = /^\/v1\/sessions\/[^/]+\/analysis$/u;
+/** Caller-scoped relay_tasks visibility batch; the app owns its exact JSON/body limit. */
+export const SESSION_VISIBILITY_POST_PATH = "/v1/sessions/visibility";
 
-/** Function URL event → fetch Request → app → Function URL result. GET, plus the analysis POST. */
+/** Function URL event → fetch Request → app → Function URL result. GET plus the two exact POST surfaces. */
 export async function handleUrlEvent(app: { fetch(req: Request): Response | Promise<Response> }, event: FunctionUrlEvent): Promise<FunctionUrlResult> {
   const method = event.requestContext.http.method.toUpperCase();
-  const post = method === "POST" && ANALYSIS_POST_PATH.test(event.rawPath);
-  if (method !== "GET" && !post) return { statusCode: 405, headers: { "content-type": "application/json", allow: "GET" }, body: JSON.stringify({ error: { code: "method_not_allowed", message: "GET only" } }) };
+  const analysisPost = method === "POST" && ANALYSIS_POST_PATH.test(event.rawPath);
+  const visibilityPost = method === "POST" && event.rawPath === SESSION_VISIBILITY_POST_PATH;
+  if (method !== "GET" && !analysisPost && !visibilityPost) return { statusCode: 405, headers: { "content-type": "application/json", allow: "GET" }, body: JSON.stringify({ error: { code: "method_not_allowed", message: "GET only" } }) };
   // No caller-controlled transcript, tenant, model or version enters an admission (Cloud's rule).
-  if (post && event.body) return { statusCode: 400, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: { code: "bad_request", message: "Request body is not accepted" } }) };
+  if (analysisPost && event.body) return { statusCode: 400, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: { code: "bad_request", message: "Request body is not accepted" } }) };
   const headers = new Headers();
   for (const [k, v] of Object.entries(event.headers ?? {})) if (v !== undefined) headers.set(k, v);
   const qs = event.rawQueryString ? `?${event.rawQueryString}` : "";
-  const response = await app.fetch(new Request(`https://read-api.internal${event.rawPath}${qs}`, { method, headers }));
+  const body = visibilityPost && event.body !== undefined
+    ? (event.isBase64Encoded ? Buffer.from(event.body, "base64") : event.body)
+    : undefined;
+  const response = await app.fetch(new Request(`https://read-api.internal${event.rawPath}${qs}`, { method, headers, body }));
   const out: Record<string, string> = {};
   response.headers.forEach((value, key) => {
     out[key] = value;

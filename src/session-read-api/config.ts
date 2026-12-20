@@ -47,6 +47,8 @@ export const READ_API_SESSION_INTEL_ENABLED = "READ_API_SESSION_INTEL_ENABLED";
 export const READ_API_WORK_GROUPS_ENABLED = "READ_API_WORK_GROUPS_ENABLED";
 /** Work-groups-only workspace allowlist. Unset/blank = none; "*" = every workspace; else comma-separated ids. */
 export const READ_API_WORK_GROUPS_WORKSPACES = "READ_API_WORK_GROUPS_WORKSPACES";
+/** Exactly "true": POST /v1/sessions/visibility; anything else = 501 `session_visibility_disabled`. */
+export const READ_API_SESSION_VISIBILITY_ENABLED = "READ_API_SESSION_VISIBILITY_ENABLED";
 
 /** Valid nonempty deploy input: a single wildcard or comma-separated workspace IDs. */
 export function isWorkGroupsWorkspaceList(raw: string): boolean {

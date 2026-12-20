@@ -2048,6 +2048,10 @@
       "<owner>:EXECUTE",
       "bulls96_read_api:EXECUTE"
     ],
+    "sessions.session_visibility_v1(text,text,text,jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_read_api:EXECUTE"
+    ],
     "sessions.set_session_brief_documents_live(boolean)": [
       "<owner>:EXECUTE"
     ],

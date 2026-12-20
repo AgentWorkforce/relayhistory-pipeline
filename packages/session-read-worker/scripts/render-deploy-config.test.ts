@@ -533,6 +533,15 @@ describe("deploy workflow wiring", () => {
     expect(TEMPLATE).not.toContain("READ_API_WORK_GROUPS_CURSOR_KEY");
   });
 
+  test("session_visibility: default off; on adds only the exact flag and shares the work-groups allowlist", () => {
+    expect(WORKFLOW).toMatch(/session_visibility:\n\s+description:[^\n]*\n\s+type: choice\n\s+options: \["off", "on"\]\n\s+default: "off"/);
+    expect(WORKFLOW).toContain("SESSION_VISIBILITY: ${{ inputs.session_visibility }}");
+    expect(WORKFLOW).toContain(`case "$SESSION_VISIBILITY" in off|on) ;; *) fail 'session_visibility must be "off" or "on"' ;; esac`);
+    expect(WORKFLOW).toContain('session_visibility=""; if [ "$SESSION_VISIBILITY" = "on" ]; then session_visibility=true; fi');
+    expect(WORKFLOW).toContain('${session_visibility:+--var "READ_API_SESSION_VISIBILITY_ENABLED:$session_visibility"}');
+    expect(TEMPLATE).not.toContain("READ_API_SESSION_VISIBILITY_ENABLED");
+  });
+
   test("session_intel: default off; on adds the exact flag and no secret or binding", () => {
     expect(WORKFLOW).toMatch(/session_intel:\n\s+description:[^\n]*\n\s+type: choice\n\s+options: \["off", "on"\]\n\s+default: "off"/);
     expect(WORKFLOW).toContain("SESSION_INTEL: ${{ inputs.session_intel }}");

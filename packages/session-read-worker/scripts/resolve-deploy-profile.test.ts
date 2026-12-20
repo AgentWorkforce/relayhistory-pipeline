@@ -123,7 +123,7 @@ describe("preserve the deployed Reader profile", () => {
   test("work_groups / session_intel / coordination_advisories: first activation, repeated on and a refused drop, in profile and preserve modes", async () => {
     for (const mode of ["profile", "preserve"]) {
       const base = { ...env, OWNER_BUFFERED: mode };
-      for (const [key, name] of [["WORK_GROUPS", "READ_API_WORK_GROUPS_ENABLED"], ["SESSION_INTEL", "READ_API_SESSION_INTEL_ENABLED"], ["COORDINATION_ADVISORIES", "READ_API_COORDINATION_ADVISORIES_ENABLED"]] as const) {
+      for (const [key, name] of [["WORK_GROUPS", "READ_API_WORK_GROUPS_ENABLED"], ["SESSION_VISIBILITY", "READ_API_SESSION_VISIBILITY_ENABLED"], ["SESSION_INTEL", "READ_API_SESSION_INTEL_ENABLED"], ["COORDINATION_ADVISORIES", "READ_API_COORDINATION_ADVISORIES_ENABLED"]] as const) {
         expect(SUMMARY_FLAGS[key]).toBe(name);
         // Not live: off is unchanged and on is a new variable, not a collateral change.
         for (const flag of [undefined, "", "off", "on"]) await expect(resolveProfile({ ...base, [key]: flag }, template, get()), `${mode} ${key}=${flag}`).resolves.toHaveProperty("OWNER_BUFFERED", "on");
@@ -290,7 +290,7 @@ describe("committed production profile (DEPLOY_TARGET=production)", () => {
     expect(committed).toEqual({ OWNER_BUFFERED: "on", OWNER_BUFFERED_WORKSPACES: "*", OWNER_BUFFERED_EVENTS: "on", OWNER_BUFFERED_STATEMENT_TIMEOUT_MS: "6000" });
   });
   test("work_groups / session_intel / coordination_advisories under the true committed profile: first activation, repeat-on, refused drop", async () => {
-    for (const [key, name] of [["WORK_GROUPS", "READ_API_WORK_GROUPS_ENABLED"], ["SESSION_INTEL", "READ_API_SESSION_INTEL_ENABLED"], ["COORDINATION_ADVISORIES", "READ_API_COORDINATION_ADVISORIES_ENABLED"]] as const) {
+    for (const [key, name] of [["WORK_GROUPS", "READ_API_WORK_GROUPS_ENABLED"], ["SESSION_VISIBILITY", "READ_API_SESSION_VISIBILITY_ENABLED"], ["SESSION_INTEL", "READ_API_SESSION_INTEL_ENABLED"], ["COORDINATION_ADVISORIES", "READ_API_COORDINATION_ADVISORIES_ENABLED"]] as const) {
       await expect(resolveProfile({ ...prod, [key]: "on" }, template, get()), `${key} first`).resolves.toHaveProperty("OWNER_BUFFERED", "on");
       const live = get(version({ ...values, [name]: "true" }));
       await expect(resolveProfile({ ...prod, [key]: "on" }, template, live), `${key} repeated`).resolves.toHaveProperty("OWNER_BUFFERED", "on");
