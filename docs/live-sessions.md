@@ -82,9 +82,10 @@ batches large enough to be staged. There is no new table, grant or migration.
 Postgres cannot restrict who listens on a channel, and a manifest key names an org, a machine and a
 session. So ingest seals each key (AES-256-GCM) with a random key kept in the install's own bucket at
 `<root>/.live/v1/hint-key.json`. A database role that listens learns only that something was stored; opening
-a message takes the bucket access that reads the sessions themselves. Whichever service needs the object
-first creates it. Ingest needs to read and create it and the indexer to read it; without that the hints
-stop, with a warning, and the scan covers them. Deleting the object rotates the key once ingest restarts.
+a message takes the bucket access that reads the sessions themselves. Ingest creates the object as it
+starts, never while it admits an upload, and tries again each minute until it has it. Ingest needs to read
+and create it and the indexer to read it; without that the hints stop, with a warning, and the scan covers
+them. Deleting the object rotates the key once ingest restarts.
 
 With `INGEST_LEDGER=s3` this is the only statement an admission sends to Postgres. It goes out after the
 commit and nothing waits for it, so uploads are accepted the same when Postgres is slow or down. A

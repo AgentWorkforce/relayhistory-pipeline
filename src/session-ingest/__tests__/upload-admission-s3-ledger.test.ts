@@ -9,7 +9,6 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
-import { MANIFEST_ADVANCED_SQL } from "../../shared/manifest-advance.ts";
 import { TENANT, batch, record, scratchStore } from "./support.ts";
 
 // Any SQL use on this path is a failure: the S3 ledger replaces every one of these. bun's mock.module is
@@ -231,7 +230,7 @@ describe("self-host (ingest-edge) with INGEST_LEDGER=s3: the consumer admits thr
     expect(() => selfhostIngestConfig({ ...enabled, INGEST_LEDGER_LOG_COMMIT: "on" })).toThrow(/INGEST_LEDGER_LOG_COMMIT=on needs INGEST_LEDGER=s3/);
   });
 
-  test("upload object -> the consumer's scan -> promoteUpload -> admitMessage over the S3 ledger -> admitted; the only SQL is the indexer hint, whose failure changes nothing", async () => {
+  test("upload object -> the consumer's scan -> promoteUpload -> admitMessage over the S3 ledger -> admitted; the SQL runner is never called", async () => {
     const { selfhostIngestRuntime } = await import("../selfhost-server.ts");
     const s = scratchStore();
     cleanups.push(s.done);
@@ -266,8 +265,7 @@ describe("self-host (ingest-edge) with INGEST_LEDGER=s3: the consumer admits thr
     expect(await exists(store, next.key)).toBe(false);
     expect(await manifests()).toBe(2);
     expect(await json(store, s3LedgerKeys(ROOT, TENANT).batch("origin-1", "batch-selfhost-2"))).toMatchObject({ state: "committed" });
-    for (let i = 0; i < 200 && runCalls.length === 0; i++) await Bun.sleep(5); // sealed first, off the request path
-    expect(runCalls).toEqual([MANIFEST_ADVANCED_SQL]); // after batch-selfhost's commit; batch-selfhost-2 stored nothing
+    expect(runCalls).toEqual([]);
     expect(sqlCalls).toEqual([]);
     await runtime.close();
   });

@@ -72,12 +72,12 @@ function edge(opts: { admission?: { mode: "async"; concurrency: number; scanInte
   /** INGEST_S3_TENANT_LIMIT: on ({}, or with asyncMaxPerOrg) by default here; null = off. */
   limit?: { asyncMaxPerOrg?: number } | null; maxPerUser?: number;
   /** Share another edge's store (a second process: its consumer has none of the first one's notify hints). */
-  base?: ObjectStore; hangSql?: true; userHintMax?: number; learnedUserMax?: number; onePerReceiptMaxWaitMs?: number }) {
+  base?: ObjectStore; /** Send indexer hints, over a Postgres that never answers. */ hangSql?: true; userHintMax?: number; learnedUserMax?: number; onePerReceiptMaxWaitMs?: number }) {
   const s = opts.base ? { store: opts.base, done: () => {} } : scratchStore();
   cleanups.push(s.done);
   const g = gatedStore(s.store);
   const sql: string[] = [];
-  /** The indexer hint (manifest-advance.ts): the one statement allowed here, sent after a commit. It fails too. */
+  /** `hangSql` only: the indexer hint (manifest-advance.ts), the one statement allowed, sent after a commit. */
   let hints = 0;
   const logged: Record<string, unknown>[] = [];
   let clock = T0;
@@ -88,7 +88,7 @@ function edge(opts: { admission?: { mode: "async"; concurrency: number; scanInte
     ...(opts.admission ? { admission: opts.admission } : {}),
     ...(opts.direct ? { uploadDirect: { config: uploadDirectConfig({ HISTORY_UPLOAD_DIRECT: "on" }), witnessKey: WITNESS_KEY, scanBatch: 16 } } : {}),
   }, { run: (async (text: string) => { if (text === MANIFEST_ADVANCED_SQL) hints++; else sql.push(text); if (opts.hangSql) await new Promise(() => {}); throw new Error("SQL runner called on the S3 ledger path"); }) as never, store: g.store,
-    verify: async () => { throw new Error("unused"); }, ready: async () => true, close: async () => {} },
+    verify: async () => { throw new Error("unused"); }, ready: async () => true, close: async () => {}, ...(opts.hangSql ? { hintSeal: { seal: async (key: string) => key } } : {}) },
   { startConsumer: false, nowMs: () => clock, onConsumer: (c) => { consumer = c; }, ...(opts.userHintMax !== undefined ? { userHintMax: opts.userHintMax } : {}),
     ...(opts.learnedUserMax !== undefined ? { learnedUserMax: opts.learnedUserMax } : {}),
     ...(opts.onePerReceiptMaxWaitMs !== undefined ? { onePerReceiptMaxWaitMs: opts.onePerReceiptMaxWaitMs } : {}),

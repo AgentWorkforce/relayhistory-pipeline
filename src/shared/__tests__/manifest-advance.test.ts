@@ -11,6 +11,8 @@ import { AdvanceLane, MANIFEST_ADVANCED_CHANNEL, listenManifestAdvanced, manifes
 const until = async (done: () => boolean, ms = 3000) => { for (const end = Date.now() + ms; !done() && Date.now() < end;) await Bun.sleep(5); expect(done()).toBe(true); };
 const plain = { seal: async (key: string) => key, open: async (payload: string) => payload };
 const scratch = () => { const root = mkdtempSync(join(tmpdir(), "hint-")); return { store: createFsStore({ root }) as unknown as ObjectStore, done: () => rmSync(root, { recursive: true, force: true }) }; };
+/** Ingest's side: ready to seal once the key is stored. */
+const ready = (store: ObjectStore) => { const seal = new HintSeal(store, "96bulls"); seal.prepare(); return seal; };
 const pace = { gapMs: 0, duty: 0, restMs: 0 };
 
 describe("manifestAdvancedNotifier", () => {
@@ -54,13 +56,13 @@ describe("HintSeal", () => {
   test("two services on one bucket read each other's hints, and the payload names nobody", async () => {
     const s = scratch();
     try {
-      const ingest = new HintSeal(s.store, "96bulls"), other = new HintSeal(s.store, "96bulls"), indexer = new HintSeal(s.store, "96bulls");
+      const ingest = ready(s.store), other = ready(s.store), indexer = new HintSeal(s.store, "96bulls");
       const [a, b] = await Promise.all([ingest.seal(KEY), other.seal(KEY)]); // both find no key and race to create it
       expect(await indexer.open(a)).toBe(KEY);
       expect(await indexer.open(b)).toBe(KEY);
       expect(a).not.toBe(b);
       expect(Buffer.from(a, "base64url").toString("latin1")).not.toMatch(/org-a|ws-a|m-a|sess-a/);
-      for (const forged of ["", "x", KEY, a.slice(0, -2), `A${a.slice(1)}`]) expect(await indexer.open(forged)).toBeNull();
+      for (const forged of ["", "x", KEY, a.slice(0, -2), `${a[0] === "A" ? "B" : "A"}${a.slice(1)}`]) expect(await indexer.open(forged)).toBeNull();
     } finally { s.done(); }
   });
   test("a rotated key is picked up, reading the bucket at most once a minute", async () => {
@@ -69,9 +71,9 @@ describe("HintSeal", () => {
       let now = 0, reads = 0;
       const counted = new Proxy(s.store, { get: (t, name) => { const v = Reflect.get(t, name) as unknown; return typeof v !== "function" ? v : (...args: unknown[]) => { if (name === "getObject") reads++; return (v as (...a: unknown[]) => unknown).apply(t, args); }; } }) as ObjectStore;
       const indexer = new HintSeal(counted, "96bulls", () => now);
-      expect(await indexer.open(await new HintSeal(s.store, "96bulls").seal(KEY))).toBe(KEY);
+      expect(await indexer.open(await ready(s.store).seal(KEY))).toBe(KEY);
       await s.store.delete(objectKey(hintKeyObject("96bulls")));
-      const rotated = await new HintSeal(s.store, "96bulls").seal(KEY);
+      const rotated = await ready(s.store).seal(KEY);
       for (let i = 0; i < 5; i++) expect(await indexer.open(rotated)).toBeNull();
       expect(reads).toBe(1);
       now += 60_000;
@@ -80,17 +82,37 @@ describe("HintSeal", () => {
     } finally { s.done(); }
   });
   test("a bucket that cannot be read or stops answering costs the hint, never a caller", async () => {
-    const sent: unknown[] = [];
-    let reads = 0;
-    const broken = { getObject: async () => { reads++; throw new Error("AccessDenied"); } } as unknown as ObjectStore;
-    const notify = manifestAdvancedNotifier(async (_sql, params) => { sent.push(params); }, new HintSeal(broken, "96bulls"));
-    notify([KEY]); await until(() => reads === 1);
-    await Bun.sleep(5);
-    notify([KEY]); await until(() => reads === 2); // tried again for the next hint
-    const hung = { getObject: () => new Promise(() => {}) } as unknown as ObjectStore;
-    const held = manifestAdvancedNotifier(async (_sql, params) => { sent.push(params); }, new HintSeal(hung, "96bulls"), 10);
-    held([KEY]); await Bun.sleep(30); held([KEY]); await Bun.sleep(30);
+    const sent: unknown[] = [], s = scratch();
+    let reads = 0, denied = true;
+    const flaky = new Proxy(s.store, { get: (t, name) => { const v = Reflect.get(t, name) as unknown; return typeof v !== "function" ? v : (...args: unknown[]) => { if (name === "getObject") { reads++; if (denied) return Promise.reject(new Error("AccessDenied")); } return (v as (...a: unknown[]) => unknown).apply(t, args); }; } }) as ObjectStore;
+    const seal = new HintSeal(flaky, "96bulls");
+    const notify = manifestAdvancedNotifier(async (_sql, params) => { sent.push(params); }, seal);
+    notify([KEY]); await Bun.sleep(10);
+    expect(reads).toBe(0); // an upload never asks the bucket for the key
+    const stop = seal.prepare(20);
+    await until(() => reads === 2); // tried again on its own
+    notify([KEY]); await Bun.sleep(5);
     expect(sent).toEqual([]);
+    denied = false;
+    await until(() => { notify([KEY]); return sent.length > 0; });
+    stop(); s.done();
+    const late: unknown[] = [];
+    const hung = { getObject: () => new Promise(() => {}) } as unknown as ObjectStore;
+    const held = manifestAdvancedNotifier(async (_sql, params) => { late.push(params); }, ready(hung), 10);
+    held([KEY]); await Bun.sleep(30); held([KEY]); await Bun.sleep(30);
+    expect(late).toEqual([]);
+  });
+  test("a key write that stalls is given up on and tried again", async () => {
+    const s = scratch();
+    let puts = 0;
+    const stalls = new Proxy(s.store, { get: (t, name) => { const v = Reflect.get(t, name) as unknown; return typeof v !== "function" ? v : (...args: unknown[]) => name === "put" && ++puts === 1 ? new Promise(() => {}) : (v as (...a: unknown[]) => unknown).apply(t, args); } }) as ObjectStore;
+    const seal = new HintSeal(stalls, "96bulls", Date.now, 100), stop = seal.prepare(5);
+    try {
+      let sealed = "";
+      for (let i = 0; i < 200 && !sealed; i++) { sealed = await seal.seal(KEY).catch(() => ""); await Bun.sleep(5); }
+      expect(puts).toBe(2);
+      expect(await new HintSeal(s.store, "96bulls").open(sealed)).toBe(KEY);
+    } finally { stop(); s.done(); }
   });
 });
 
@@ -135,15 +157,15 @@ describe.skipIf(!url)("over a real server", () => {
     const got: string[] = [], s = scratch();
     const listener = listenManifestAdvanced({ connectionString: url, application_name: "advance-test" }, new HintSeal(s.store, "96bulls"), (key) => got.push(key), 50);
     const listening = async () => (await pool.query("SELECT pid FROM pg_stat_activity WHERE application_name='advance-test' AND query LIKE 'LISTEN%' AND state='idle'")).rows as Array<{ pid: number }>;
-    const ready = async (not = 0) => { for (let i = 0; i < 200; i++) { const pid = (await listening())[0]?.pid; if (pid && pid !== not) return pid; await Bun.sleep(10); } throw new Error("not listening"); };
+    const listens = async (not = 0) => { for (let i = 0; i < 200; i++) { const pid = (await listening())[0]?.pid; if (pid && pid !== not) return pid; await Bun.sleep(10); } throw new Error("not listening"); };
     try {
-      const notify = manifestAdvancedNotifier((sql, params) => pool.query(sql, params), new HintSeal(s.store, "96bulls"));
-      const first = await ready();
+      const notify = manifestAdvancedNotifier((sql, params) => pool.query(sql, params), ready(s.store));
+      const first = await listens();
       const at = performance.now();
       notify(["96bulls/org/one"]); await until(() => got.length === 1);
       expect(performance.now() - at).toBeLessThan(500);
       await pool.query("SELECT pg_terminate_backend($1)", [first]);
-      await ready(first);
+      await listens(first);
       notify(["96bulls/org/two"]); await until(() => got.length === 2);
       expect(got).toEqual(["96bulls/org/one", "96bulls/org/two"]);
     } finally { await listener.close(); await pool.end(); s.done(); }
