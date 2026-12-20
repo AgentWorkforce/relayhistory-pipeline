@@ -8,6 +8,8 @@
  * in one transaction, compare-and-swap every generation, and recheck access
  * and erasure before work, publication and delivery. The first creation clock
  * and earliest visible queue ACK are immutable, including after retry/restore.
+ * The caller must derive the obligation and claim decision from the same
+ * verified original evidence; the policy key alone omits physical provenance.
  */
 
 export interface NativeOriginalKey {
@@ -57,6 +59,7 @@ export type NativeOutboxEvent =
   | { kind: "release"; expectedGeneration: number; leaseId: string }
   | { kind: "publish"; expectedGeneration: number; leaseId: string;
       resultKind: "native"; resultSha256: string; resultBytes: number;
+      resultTenantId: string; resultWorkspaceId: string;
       resultOriginalId: string; resultRevision: string;
       resultPhysicalSessionId: string; resultMachineId: string;
       resultSourceSha256: string; resultInputMapSha256: string };
@@ -70,6 +73,14 @@ export type NativeOutboxPlan =
 
 const SHA256 = /^[a-f0-9]{64}$/;
 const REVISION = /^(0|[1-9][0-9]*)$/;
+
+function sha256(value: unknown): value is string {
+  return typeof value === "string" && SHA256.test(value);
+}
+
+function revision(value: unknown): value is string {
+  return typeof value === "string" && REVISION.test(value);
+}
 
 function id(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !/[\u0000-\u001f\u007f]/.test(value);
@@ -92,9 +103,9 @@ function sameInterval(a: ClockInterval | null, b: ClockInterval | null): boolean
 function validObligation(o: NativeObligation): boolean {
   return o?.key?.surface === "native" && id(o.key.tenantId) &&
     id(o.key.workspaceId) && id(o.key.originalId) &&
-    REVISION.test(o.key.canonicalRevision) && id(o.physicalSessionId) &&
-    id(o.machineId) && SHA256.test(o.sourceSha256) &&
-    SHA256.test(o.inputMapSha256) && interval(o.creation) &&
+    revision(o.key.canonicalRevision) && id(o.physicalSessionId) &&
+    id(o.machineId) && sha256(o.sourceSha256) &&
+    sha256(o.inputMapSha256) && interval(o.creation) &&
     (o.queueAck === null || interval(o.queueAck));
 }
 
@@ -112,7 +123,7 @@ function sameIdentity(a: NativeObligation, b: NativeObligation): boolean {
 function validState(state: NativeOutboxState): boolean {
   if (state?.kind === "pending") return true;
   if (state?.kind === "claimed") return id(state.leaseId);
-  return state?.kind === "published" && SHA256.test(state.resultSha256) &&
+  return state?.kind === "published" && sha256(state.resultSha256) &&
     Number.isSafeInteger(state.resultBytes) && state.resultBytes > 0;
 }
 
@@ -168,8 +179,10 @@ export function planNativeOutboxTransition(
   } else if (event.kind === "publish") {
     if (stored.state.kind !== "claimed" || stored.state.leaseId !== event.leaseId)
       return { status: "unresolved", reason: "stale" };
-    if (event.resultKind !== "native" || !SHA256.test(event.resultSha256) ||
+    if (event.resultKind !== "native" || !sha256(event.resultSha256) ||
         !Number.isSafeInteger(event.resultBytes) || event.resultBytes <= 0 ||
+        event.resultTenantId !== obligation.key.tenantId ||
+        event.resultWorkspaceId !== obligation.key.workspaceId ||
         event.resultOriginalId !== obligation.key.originalId ||
         event.resultRevision !== obligation.key.canonicalRevision ||
         event.resultPhysicalSessionId !== obligation.physicalSessionId ||
