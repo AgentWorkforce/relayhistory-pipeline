@@ -178,6 +178,11 @@ export function planBoundedDiscovery(
   if (envelope.periodMs + envelope.maxLookupMs + envelope.maxInterruptionMs +
       envelope.maxPutResponseDelayMs > RECOVERY_LOOKUP_BUDGET_MS)
     reasons.add("timing_envelope");
+  // This planner records one last start per key. It cannot prove a cadence
+  // when a prior lookup may still be running at the next scheduled start.
+  // A future planner with durable overlapping-attempt records may relax this.
+  if (envelope.maxLookupMs >= envelope.periodMs)
+    reasons.add("timing_envelope");
 
   const seen = new Set<string>();
   const counts = new Map<string, number>();
