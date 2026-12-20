@@ -395,13 +395,15 @@ export function computeSince(nowMs: number, lookbackMs: number, lastCompleteAt: 
 /**
  * A paginated listing is not a snapshot: a new key can land behind its cursor.
  * On completion, keep the next listing's lower bound at or before this sweep's
- * start, even when the sweep spans many polls. `since + lookbackMs` is a
- * conservative start bound, including for cursors saved by older versions.
+ * start, even when the sweep spans many polls. A known start lets a new sweep
+ * catch up immediately even with an old coverage floor. After a process restart,
+ * `since + lookbackMs` conservatively bounds the legacy sweep until it finishes.
  * computeSince subtracts the high-water margin again, so include that margin
  * here; this also lets short configured lookbacks advance rather than regress.
  */
-export function reconcileCoverageMark(since: Date, lookbackMs: number, at: Date): Date {
-  return new Date(Math.min(at.getTime(), since.getTime() + lookbackMs + HIGH_WATER_MARGIN_MS));
+export function reconcileCoverageMark(since: Date, lookbackMs: number, at: Date, startedAt?: Date): Date {
+  const startBound = startedAt?.getTime() ?? since.getTime() + lookbackMs;
+  return new Date(Math.min(at.getTime(), startBound + HIGH_WATER_MARGIN_MS));
 }
 
 export interface PendingRow {
@@ -626,6 +628,22 @@ export interface ReconcileCursor {
   keyPrefix: string;
 }
 
+export interface ActiveReconcileSweep extends ReconcileCursor {
+  startedAt: Date | undefined;
+}
+
+/** Only a continuation this process saved can inherit its known sweep start. */
+export function reconcileSweepStartedAt(
+  stored: ReconcileCursor | null,
+  active: ActiveReconcileSweep | undefined,
+  at: Date,
+): Date | undefined {
+  if (stored === null) return at;
+  if (!active || stored.cursor !== active.cursor || stored.since.getTime() !== active.since.getTime()
+    || stored.lookbackMinutes !== active.lookbackMinutes || stored.keyPrefix !== active.keyPrefix) return undefined;
+  return active.startedAt;
+}
+
 /**
  * Resume only when the stored chain matches this tick's listing namespace:
  * same key prefix and same window. Anything else restarts from scratch.
@@ -702,11 +720,11 @@ export async function storeConsumerProgress(
   db: SqlExecutor,
   backendId: string,
   summary: Pick<ConsumerTickSummary, "complete" | "listingComplete" | "nextCursor">,
-  sweep: { since: Date; lookbackMinutes: number; keyPrefix: string; at: Date },
+  sweep: { since: Date; lookbackMinutes: number; keyPrefix: string; at: Date; startedAt?: Date },
 ): Promise<void> {
-  const { since, lookbackMinutes, keyPrefix, at } = sweep;
+  const { since, lookbackMinutes, keyPrefix, at, startedAt } = sweep;
   if (summary.complete) {
-    await storeHighWaterMark(db, backendId, reconcileCoverageMark(since, lookbackMinutes * 60_000, at), at);
+    await storeHighWaterMark(db, backendId, reconcileCoverageMark(since, lookbackMinutes * 60_000, at, startedAt), at);
   }
   if (summary.listingComplete) {
     // Pending retries and the unchanged high-water mark retain unfinished work.
@@ -1307,6 +1325,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
   };
 
   let lastRun = 0;
+  let activeSweep: ActiveReconcileSweep | undefined;
   let consecutiveFailures = 0;
   const analytics = createAnalyticsSink(config.analytics ?? ANALYTICS_OFF, "session-pipeline-consumer", "service", {
     report: (counters) => log.warn("analytics export degraded", analyticsCounterFields(analytics.destination, counters)),
@@ -1333,6 +1352,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
           // from scratch instead of skipping keys in a new namespace.
           const stored = selectResumeCursor(await loadReconcileCursor(db, config.backendId), config.lookbackMinutes, config.keyPrefix);
           const since = stored !== null ? stored.since : computeSince(now, lookbackMs, mark);
+          const startedAt = reconcileSweepStartedAt(stored, activeSweep, new Date(now));
           const due = await loadPendingDue(db, config.backendId, MAX_PENDING_ROWS, new Date(now));
           // Freshness and tombstone re-sends skip keys still inside their
           // backoff: without the gate every tick re-sent a failing key and
@@ -1444,8 +1464,13 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
           }
           await storePending(db, config.backendId, store, at);
           await storeConsumerProgress(db, config.backendId, summary, {
-            since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix, at,
+            since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix, at, startedAt,
           });
+          // Set only after successful progress persistence. A restart or a foreign
+          // checkpoint falls back conservatively until that sweep completes.
+          activeSweep = !summary.listingComplete && summary.nextCursor !== undefined
+            ? { cursor: summary.nextCursor, since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix, startedAt }
+            : undefined;
           // Attempts are persisted above, so rethrowing still converges: the
           // failure counter below counts this tick, and five in a row exit.
           if (summary.batchError !== undefined) throw summary.batchError;

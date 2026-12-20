@@ -34,6 +34,7 @@ import {
   collectFreshnessSend,
   computeSince,
   reconcileCoverageMark,
+  reconcileSweepStartedAt,
   deletePending,
   gateDeferredSends,
   HIGH_WATER_MARGIN_MS,
@@ -1098,6 +1099,19 @@ describe("service tables and pending durability (PGlite, real migrations)", () =
     });
   }, 30_000);
 
+  test("a fresh sweep with an ancient floor can advance to its known start", async () => {
+    await withMigrated(async (_pg, db) => {
+      await ensureServiceTables(db);
+      const at = new Date("2026-11-20T12:00:00Z");
+      const since = new Date("2026-11-01T09:30:00Z");
+      const summary = await runConsumerTick(tickIo(ok), since);
+      const startedAt = reconcileSweepStartedAt(null, undefined, at);
+      await storeConsumerProgress(db, "b", summary, { since, lookbackMinutes: 30, keyPrefix: "96bulls", at, startedAt });
+      expect(await loadHighWaterMark(db, "b")).toEqual(at);
+      expect(await loadReconcileCursor(db, "b")).toBeNull();
+    });
+  }, 30_000);
+
   test("service-table gate fails closed when the bootstrap never ran", async () => {
     await withMigrated(async (_pg, db) => {
       await expect(assertServiceSchema(db)).rejects.toThrow("session-pipeline-consumer-bootstrap");
@@ -1976,6 +1990,24 @@ describe("backoff and high-water math", () => {
     expect(computeSince(at.getTime(), lookback, covered).getTime()).toBeLessThanOrEqual(at.getTime());
   });
 
+  test("only a matching saved continuation inherits this process's sweep start", () => {
+    const at = new Date("2026-11-20T12:00:00Z");
+    const startedAt = new Date("2026-11-20T10:00:00Z");
+    const saved = { cursor: "tail", since: new Date("2026-11-01T09:30:00Z"), lookbackMinutes: 30, keyPrefix: "96bulls" };
+    const active = { ...saved, startedAt };
+    expect(reconcileSweepStartedAt(null, active, at)).toEqual(at);
+    expect(reconcileSweepStartedAt(saved, active, at)).toEqual(startedAt);
+    expect(reconcileSweepStartedAt(saved, undefined, at)).toBeUndefined();
+    for (const changed of [
+      { ...saved, cursor: "other" }, { ...saved, since: at },
+      { ...saved, lookbackMinutes: 60 }, { ...saved, keyPrefix: "other" },
+    ]) expect(reconcileSweepStartedAt(changed, active, at)).toBeUndefined();
+    const mark = reconcileCoverageMark(saved.since, 30 * 60_000, at, startedAt);
+    expect(computeSince(at.getTime(), 30 * 60_000, mark)).toEqual(startedAt);
+    // A restart loses the in-memory start; its old cursor stays conservative.
+    expect(reconcileCoverageMark(saved.since, 30 * 60_000, at).getTime()).toBeLessThan(startedAt.getTime());
+  });
+
   test("a manifest inserted behind a resumed cursor remains discoverable after a long sweep", async () => {
     const time = (hhmm: string) => Date.parse(`2026-11-01T${hhmm}:00Z`);
     const key = (id: string) => `96bulls/org_test/v1/ws=workspace_test/m=machine_test/h=claude/d=2026/11/01/s=${id}/manifest.json`;
@@ -2005,9 +2037,13 @@ describe("backoff and high-water math", () => {
     expect(tail.complete).toBe(true);
     expect(sent).not.toContain(late);
 
-    const mark = reconcileCoverageMark(since, lookback, new Date(time("11:00")));
-    const nextSince = computeSince(time("11:00"), lookback, mark);
-    await reconcileRecent({ ...deps, since: nextSince, maxPages: 10, now: () => time("11:00") });
-    expect(sent).toContain(late);
+    for (const startedAt of [undefined, new Date(time("10:00"))]) {
+      const mark = reconcileCoverageMark(since, lookback, new Date(time("11:00")), startedAt);
+      const nextSince = computeSince(time("11:00"), lookback, mark);
+      const found: string[] = [];
+      await reconcileRecent({ ...deps, since: nextSince, maxPages: 10, now: () => time("11:00"),
+        send: async (body: string) => { found.push(JSON.parse(body).reconcile.key); } });
+      expect(found).toContain(late);
+    }
   });
 });
