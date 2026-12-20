@@ -1,0 +1,206 @@
+{
+  "contract": "original-claim-policy-v1",
+  "status": "synthetic source vectors only; no runtime claim or latency measurement",
+  "note": "For each vector, recursively merge patch into baseline. A null patch removes that record; a null field removes that field. The inputs stand for trusted records, not caller assertions. Eligibility is only a precheck; the store must atomically claim per scoped original, exact revision and surface and recheck privacy at publication and delivery. latestOriginalId is deliberately ignored. No supersession policy is inferred from it.",
+  "baseline": {
+    "request": {
+      "tenantId": "tenant-a",
+      "workspaceId": "workspace-a",
+      "physicalSessionId": "session-a",
+      "machineId": "machine-a",
+      "originalId": "original-a",
+      "canonicalRevision": "1",
+      "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "inputMapSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "surface": "search"
+    },
+    "access": {
+      "tenantId": "tenant-a",
+      "workspaceId": "workspace-a",
+      "physicalSessionId": "session-a",
+      "originalId": "original-a",
+      "canonicalRevision": "1",
+      "erased": false,
+      "revoked": false,
+      "expired": false
+    },
+    "grant": {
+      "state": "finite_verified",
+      "grantId": "grant-a",
+      "tenantId": "tenant-a",
+      "workspaceId": "workspace-a",
+      "objectKey": "object-a",
+      "encodedSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "encodedBytes": 128,
+      "lengthEnforced": true,
+      "checksumEnforced": true,
+      "createOnly": true
+    },
+    "reservation": {
+      "state": "durable_committed",
+      "grantId": "grant-a",
+      "tenantId": "tenant-a",
+      "workspaceId": "workspace-a",
+      "objectKey": "object-a",
+      "capacityBounded": true
+    },
+    "object": {
+      "state": "immutable_verified",
+      "grantId": "grant-a",
+      "tenantId": "tenant-a",
+      "workspaceId": "workspace-a",
+      "objectKey": "object-a",
+      "objectVersionId": "version-a",
+      "encodedSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "encodedBytes": 128,
+      "creationBoundsVerified": true
+    },
+    "membership": {
+      "state": "verified",
+      "objectVersionId": "version-a",
+      "tenantId": "tenant-a",
+      "workspaceId": "workspace-a",
+      "physicalSessionId": "session-a",
+      "machineId": "machine-a",
+      "originalId": "original-a",
+      "canonicalRevision": "1",
+      "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "inputMapSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "supersession": {
+      "state": "retained",
+      "tenantId": "tenant-a",
+      "workspaceId": "workspace-a",
+      "originalId": "original-a",
+      "canonicalRevision": "1"
+    },
+    "latestOriginalId": "original-b"
+  },
+  "vectors": [
+    {
+      "name": "retained A remains search eligible after B is latest",
+      "patch": {},
+      "expected": { "status": "eligible", "key": { "tenantId": "tenant-a", "workspaceId": "workspace-a", "originalId": "original-a", "canonicalRevision": "1", "surface": "search" } }
+    },
+    {
+      "name": "native has a separate claim key for A",
+      "patch": { "request": { "surface": "native" } },
+      "expected": { "status": "eligible", "key": { "tenantId": "tenant-a", "workspaceId": "workspace-a", "originalId": "original-a", "canonicalRevision": "1", "surface": "native" } }
+    },
+    {
+      "name": "latest pointer alone cannot supply supersession policy",
+      "patch": { "supersession": null },
+      "expected": { "status": "unresolved", "reason": "supersession" }
+    },
+    {
+      "name": "explicit scoped supersession withholds A",
+      "patch": { "supersession": { "state": "superseded" } },
+      "expected": { "status": "withheld", "reason": "superseded" }
+    },
+    {
+      "name": "B policy cannot cancel A",
+      "patch": { "supersession": { "state": "superseded", "originalId": "original-b" } },
+      "expected": { "status": "unresolved", "reason": "identity_conflict" }
+    },
+    {
+      "name": "erased A withholds despite missing producer evidence",
+      "patch": { "access": { "erased": true }, "grant": null },
+      "expected": { "status": "withheld", "reason": "erased" }
+    },
+    {
+      "name": "revoked A withholds",
+      "patch": { "access": { "revoked": true } },
+      "expected": { "status": "withheld", "reason": "revoked" }
+    },
+    {
+      "name": "expired A withholds without extending from B",
+      "patch": { "access": { "expired": true } },
+      "expected": { "status": "withheld", "reason": "expired" }
+    },
+    {
+      "name": "access evidence for B cannot authorize A",
+      "patch": { "access": { "originalId": "original-b" } },
+      "expected": { "status": "unresolved", "reason": "access" }
+    },
+    {
+      "name": "missing access fence is unresolved",
+      "patch": { "access": null },
+      "expected": { "status": "unresolved", "reason": "access" }
+    },
+    {
+      "name": "unnamed wildcard STS is not a finite verified grant",
+      "patch": { "grant": { "state": "wildcard_sts" } },
+      "expected": { "status": "unresolved", "reason": "grant" }
+    },
+    {
+      "name": "storage length not enforced",
+      "patch": { "grant": { "lengthEnforced": false } },
+      "expected": { "status": "unresolved", "reason": "grant" }
+    },
+    {
+      "name": "create-only condition not enforced",
+      "patch": { "grant": { "createOnly": false } },
+      "expected": { "status": "unresolved", "reason": "grant" }
+    },
+    {
+      "name": "missing durable reservation",
+      "patch": { "reservation": null },
+      "expected": { "status": "unresolved", "reason": "reservation" }
+    },
+    {
+      "name": "unbounded reservation",
+      "patch": { "reservation": { "capacityBounded": false } },
+      "expected": { "status": "unresolved", "reason": "reservation" }
+    },
+    {
+      "name": "stored object not independently verified after 412",
+      "patch": { "object": { "state": "unverified_412" } },
+      "expected": { "status": "unresolved", "reason": "object" }
+    },
+    {
+      "name": "first immutable creation interval missing",
+      "patch": { "object": { "creationBoundsVerified": false } },
+      "expected": { "status": "unresolved", "reason": "object" }
+    },
+    {
+      "name": "stored digest conflicts with signed grant",
+      "patch": { "object": { "encodedSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" } },
+      "expected": { "status": "unresolved", "reason": "identity_conflict" }
+    },
+    {
+      "name": "stored length conflicts with signed grant",
+      "patch": { "object": { "encodedBytes": 129 } },
+      "expected": { "status": "unresolved", "reason": "identity_conflict" }
+    },
+    {
+      "name": "B with equal source bytes is still a different original",
+      "patch": { "membership": { "originalId": "original-b" } },
+      "expected": { "status": "unresolved", "reason": "identity_conflict" }
+    },
+    {
+      "name": "later canonical revision cannot satisfy A",
+      "patch": { "membership": { "canonicalRevision": "2" } },
+      "expected": { "status": "unresolved", "reason": "identity_conflict" }
+    },
+    {
+      "name": "mixed frozen input cannot satisfy A",
+      "patch": { "membership": { "inputMapSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" } },
+      "expected": { "status": "unresolved", "reason": "identity_conflict" }
+    },
+    {
+      "name": "different object version cannot satisfy A",
+      "patch": { "membership": { "objectVersionId": "version-b" } },
+      "expected": { "status": "unresolved", "reason": "identity_conflict" }
+    },
+    {
+      "name": "other workspace membership cannot satisfy A",
+      "patch": { "membership": { "workspaceId": "workspace-b" } },
+      "expected": { "status": "unresolved", "reason": "identity_conflict" }
+    },
+    {
+      "name": "reservation for another grant cannot satisfy A",
+      "patch": { "reservation": { "grantId": "grant-b" } },
+      "expected": { "status": "unresolved", "reason": "identity_conflict" }
+    }
+  ]
+}
