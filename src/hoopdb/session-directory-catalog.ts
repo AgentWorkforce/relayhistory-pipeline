@@ -114,9 +114,9 @@ export function normalizeRelationshipEvidence(
 ): NormalizedRelationshipEvidence {
   if (evidenceKind === null)
     return { relationshipKind, evidenceKind, referenceKind: "none", resolvesToolCall: false };
-  const rule = RELATIONSHIP_EVIDENCE_RULES[evidenceKind];
-  if (!rule)
+  if (!Object.hasOwn(RELATIONSHIP_EVIDENCE_RULES, evidenceKind))
     return { relationshipKind, evidenceKind, referenceKind: "opaque", resolvesToolCall: false };
+  const rule = RELATIONSHIP_EVIDENCE_RULES[evidenceKind];
   return {
     relationshipKind: relationshipKind === "delegated" ? "subagent" : relationshipKind,
     evidenceKind: rule.resolvesToolCall ? "tool_use" : evidenceKind,

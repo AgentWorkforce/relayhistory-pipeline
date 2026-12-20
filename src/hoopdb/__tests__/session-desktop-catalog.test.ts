@@ -47,6 +47,18 @@ test("unknown relationship evidence remains opaque and byte-for-byte named", () 
     resolvesToolCall: false,
   });
 });
+
+test.each(["constructor", "__proto__", "toString", "hasOwnProperty"])(
+  "prototype evidence key %s remains delegated and opaque",
+  (evidenceKind) => {
+    expect(normalizeRelationshipEvidence("delegated", evidenceKind)).toEqual({
+      relationshipKind: "delegated",
+      evidenceKind,
+      referenceKind: "opaque",
+      resolvesToolCall: false,
+    });
+  },
+);
 async function database(before?: string) {
   const db = new PGlite({ extensions: { btree_gin, pg_trgm } });
   opened.push(db);

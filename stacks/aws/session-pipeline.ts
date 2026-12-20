@@ -134,7 +134,8 @@ export interface SessionPipelineInputs {
    * complete desktop catalog (writeDirectoryCatalog), the only writer that stores relationship_kind and
    * the evidence_event_id the work-groups spawn tier needs. Needs `searchIndex: true`, and migrations
    * 20261105022000 and 20261105031000 applied and verified first (docs/session-desktop-catalog.md):
-   * without them every catalog write fails inside the search transaction.
+   * without them the runtime writer falls back to the legacy catalog only for its typed readiness refusal,
+   * while direct use of the strict writer refuses instead of guessing schema availability.
    */
   desktopCatalog?: boolean;
   /**
