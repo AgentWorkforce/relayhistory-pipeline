@@ -725,9 +725,23 @@ export async function storeConsumerProgress(
   const { since, lookbackMinutes, keyPrefix, at, startedAt } = sweep;
   if (summary.complete) {
     await storeHighWaterMark(db, backendId, reconcileCoverageMark(since, lookbackMinutes * 60_000, at, startedAt), at);
+  } else if (summary.listingComplete) {
+    // A first sweep may have no prior mark. Clearing its cursor must not lose
+    // its lower bound: after a restart, a moving lookback could exclude a key
+    // inserted behind that cursor. Seed only an absent bound, conservatively
+    // from the original since (computeSince subtracts the margin again).
+    // Persist before clearing; a failed seed leaves the continuation intact.
+    const floor = new Date(Math.min(at.getTime(), since.getTime() + HIGH_WATER_MARGIN_MS));
+    await db.query(
+      `INSERT INTO sessions.search_consumer_progress(backend_id,last_complete_at,updated_at) VALUES($1,$2,$3)
+       ON CONFLICT(backend_id) DO UPDATE SET
+         last_complete_at=COALESCE(sessions.search_consumer_progress.last_complete_at,excluded.last_complete_at),
+         updated_at=excluded.updated_at`,
+      [backendId, floor.toISOString(), at.toISOString()],
+    );
   }
   if (summary.listingComplete) {
-    // Pending retries and the unchanged high-water mark retain unfinished work.
+    // Pending retries and the retained high-water bound keep unfinished work.
     // Next poll must start at the head, including keys inserted behind this cursor.
     await storeReconcileCursor(db, backendId, null, at);
   } else if (summary.nextCursor !== undefined) {
