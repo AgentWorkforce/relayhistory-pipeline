@@ -45,8 +45,13 @@ import { eventRowFromIndex } from "./owner-buffered.ts";
 import { shapeRow, type ShapedEvent } from "./page.ts";
 
 export const LIVE_CURSOR_PREFIX = "b96l1:";
-/** Recent records kept per session: enough to pair a tool call with its capture, and to replay an opening screen. */
+/** The recent records a stream opens with: enough for an opening screen, and all of most sessions. */
 export const LIVE_WINDOW_BYTES = 1024 * 1024;
+/**
+ * The recent records it keeps while it follows: enough to pair a tool call with its capture. Each advance projects
+ * them once, so this is also what an advance costs. Let grow to twice this, so most advances need no trim.
+ */
+export const LIVE_FOLLOW_BYTES = 256 * 1024;
 /** The most one advance or one resume reads. Past it the client reloads from /events. */
 export const LIVE_CATCHUP_BYTES = 8 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
@@ -132,6 +137,10 @@ export class LiveTail {
   private pointers: CanonicalPointer[] = [];
   /** True once every chunk of the session has been shown, so the client needs nothing from /events. */
   complete = false;
+  /** Migrated legacy evidence was left out of the window: only /events can show it. */
+  private skipped = false;
+  /** The window's projection, kept until the window changes: it costs as much as the window is large. */
+  private projected?: Projected;
 
   constructor(private readonly deps: LiveTailDeps, private readonly identity: CanonicalIdentity, private readonly maxContent?: number) {}
 
@@ -160,9 +169,9 @@ export class LiveTail {
       if (start > 0) complete = false;
       this.sources.set(key, { key, manifest: head.manifest, position: position(head, end), window: await this.read(head.manifest, start, end, signal) });
     }
-    this.complete = resume === undefined && complete;
+    this.complete = resume === undefined && complete && !this.skipped;
     if (resume) return this.advance(signal);
-    const now = this.project();
+    const now = this.projected = this.project();
     return { events: [...now.values()].map((e) => e.event), removed: [], storedAtMs: newest(heads) };
   }
 
@@ -188,7 +197,7 @@ export class LiveTail {
     const current = heads ?? (await this.heads());
     // A manifest that lost its pointer took its events with it.
     for (const key of this.sources.keys()) if (!current.some((h) => h.key === key)) throw new LiveResync("source_removed");
-    const before = this.project();
+    const before = this.projected ?? this.project();
     let bytes = 0, storedAtMs: number | null = null;
     for (const { key, head } of current) {
       const known = this.sources.get(key);
@@ -197,7 +206,12 @@ export class LiveTail {
       if (from === to) continue;
       bytes += head.manifest.raw.chunks.slice(from).reduce((n, c) => n + size(c), 0);
       if (bytes > LIVE_CATCHUP_BYTES) throw new LiveResync("too_far_behind");
+      const skipped = this.skipped;
+      this.skipped = false;
       const added = await this.read(head.manifest, from, to, signal);
+      // New activity this stream cannot show must not pass in silence.
+      if (this.skipped) throw new LiveResync("legacy_evidence");
+      this.skipped = skipped;
       // A delete for a record outside the window has no event here to name.
       const held = new Set([...(known?.window ?? []), ...added].flatMap((w) => w.records).filter((r) => r.operation !== "delete").map(relayhistoryRecordKey));
       if (added.some((w) => w.records.some((r) => r.operation === "delete" && !held.has(relayhistoryRecordKey(r))))) throw new LiveResync("deleted_earlier_event");
@@ -207,7 +221,9 @@ export class LiveTail {
     const after = this.project();
     const events = [...after].filter(([id, e]) => before.get(id)?.fingerprint !== e.fingerprint).map(([, e]) => e.event);
     const removed = [...before].filter(([id]) => !after.has(id)).map(([, e]) => e.key);
-    for (const source of this.sources.values()) trim(source);
+    let trimmed = false;
+    for (const source of this.sources.values()) trimmed = trim(source) || trimmed;
+    this.projected = trimmed ? undefined : after;
     return { events, removed, storedAtMs };
   }
 
@@ -231,7 +247,7 @@ export class LiveTail {
       const one = { ...manifest, raw: { ...manifest.raw, chunks: [chunk] } };
       for await (const record of streamManifestRecords(one, canonical.store, prefix, canonical.decompress, undefined, canonical.readerMaxRuleset))
         // Migrated legacy evidence needs the whole session to be trusted (legacy-provenance.ts); /events carries it.
-        if (!isLegacyRelayhistoryRecord(record)) records.push(record);
+        if (isLegacyRelayhistoryRecord(record)) this.skipped = true; else records.push(record);
       out.push({ seq: chunk.seq, bytes: size(chunk), records });
     }
     return out;
@@ -289,9 +305,12 @@ export class LiveTail {
   }
 }
 
-function trim(source: Source): void {
+function trim(source: Source): boolean {
+  const had = source.window.length;
   let bytes = source.window.reduce((n, w) => n + w.bytes, 0);
-  while (source.window.length > 1 && bytes > LIVE_WINDOW_BYTES) bytes -= source.window.shift()!.bytes;
+  if (bytes <= 2 * LIVE_FOLLOW_BYTES) return false;
+  while (source.window.length > 1 && bytes > LIVE_FOLLOW_BYTES) bytes -= source.window.shift()!.bytes;
+  return source.window.length < had;
 }
 
 const newest = (heads: Array<{ head: Head }>) => heads.length ? Math.max(...heads.map((h) => h.head.storedAtMs)) : null;

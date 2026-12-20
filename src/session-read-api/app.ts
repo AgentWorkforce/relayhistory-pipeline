@@ -96,7 +96,7 @@ import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace
 import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
 import { LiveResync, type LiveTail } from "./live-tail.ts";
-import { liveBody, liveFrames, type LiveSlots, type LiveStats } from "./live-stream.ts";
+import { LIVE_STALLED_MS, liveBody, liveFrames, type LiveSlots, type LiveStats } from "./live-stream.ts";
 import { CANONICAL_CURSOR_PREFIX, canonicalEventPage, type CanonicalEventsDeps } from "./canonical-events.ts";
 import { AnalysisReadError, admitResponse, assembleAnalyses, type AdmitRpc, type ReadRpc } from "../session-analysis/read.ts";
 import type { StoredAnalysisResult } from "../session-analysis/processor.ts";
@@ -398,7 +398,7 @@ export interface ReadApiDeps {
    * events, read from its canonical S3 manifests as they advance. The self-host service always wires
    * it when it has a Locker; absent = 501 `live_not_configured`.
    */
-  live?: { tail(identity: CanonicalIdentity, maxContent?: number): LiveTail; slots: LiveSlots };
+  live?: { tail(identity: CanonicalIdentity, maxContent?: number): LiveTail; slots: LiveSlots; stalledMs?: number };
   /**
    * READ_API_CANONICAL_EVENTS_HOSTED=true (exactly "true", the hosted Worker only): GET
    * /v1/sessions/:sessionId/events serves a session older than `completeSinceMs` from the
@@ -1323,10 +1323,11 @@ export function createReadApi(deps: ReadApiDeps) {
       const opened = Date.now(), correlationId = c.get("correlationId"), done = release;
       release = null;
       let ended = false;
+      const stalled = setTimeout(() => { stats.reason = "stalled"; close(); }, live.stalledMs ?? LIVE_STALLED_MS);
       const close = () => {
         if (ended) return;
         ended = true;
-        closed.abort(); done();
+        clearTimeout(stalled); closed.abort(); done();
         const lag = [...stats.lagMs].sort((a, b) => a - b);
         log({ route: "/v1/sessions/:sessionId/live", reason: `live_${stats.reason}`, duration_ms: Date.now() - opened, frames: stats.frames, events: stats.events,
           ...(lag.length ? { live_lag_p50_ms: lag[Math.floor((lag.length - 1) / 2)], live_lag_max_ms: lag[lag.length - 1] } : {}), correlation_id: correlationId });

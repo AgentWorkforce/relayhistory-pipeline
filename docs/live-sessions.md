@@ -12,8 +12,9 @@ can only show what is durably stored.
 1. The read API checks the manifest's ETag (every 150 ms while the session moves, 500 ms after a
    minute of quiet, 1 s after ten). Viewers of one session share the check.
 2. When it changes, only the new chunks are read and projected with the same code as `/events`.
-3. A bounded window of recent records (1 MiB) is projected before and after. The difference is what
-   the viewer gets: new, revised and removed events.
+3. A bounded window of recent records (up to 1 MiB when the stream opens, 256 to 512 KiB while it
+   follows) is projected before and after. The difference is what the viewer gets: new, revised and
+   removed events.
 
 Anything that cannot be answered exactly this way ends in a `resync`, never in a guess.
 
@@ -38,7 +39,7 @@ written, for measuring latency; it is null on the opening frame.
 | 404 | not found, not visible, or not indexed yet (`Retry-After: 1`) |
 | 409 `live_resync` | the cursor no longer fits; open again without it |
 | 501 | this deployment or workspace has no live stream; use `/events` |
-| 503 `live_busy` | too many open streams (1000 per process, 32 per user); use `/events` |
+| 503 `live_busy` | too many open streams (256 per process, 32 per user); use `/events` |
 
 The stream is on wherever the self-host service has a canonical store, for the workspaces in
 `READ_API_DIRECTORY_WORKSPACES`. The hosted read Worker does not serve it yet.

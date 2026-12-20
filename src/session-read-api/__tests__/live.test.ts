@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { createReadApi, type ReadApiDeps } from "../app.ts";
 import type { CanonicalDeps, CanonicalIdentity, CanonicalPointer } from "../canonical.ts";
 import { LiveSlots, liveBody, liveFrames, livePollMs, type LiveStats } from "../live-stream.ts";
-import { LIVE_CURSOR_PREFIX, LiveResync, LiveTail, sharedManifests } from "../live-tail.ts";
+import { LIVE_CURSOR_PREFIX, LIVE_FOLLOW_BYTES, LiveResync, LiveTail, sharedManifests } from "../live-tail.ts";
 import { readApiHttpServer } from "../server.ts";
 import type { Liveness, ShapedEvent } from "../page.ts";
 import type { SearchServiceBinding } from "../../session-pipeline/search-adapter.ts";
@@ -287,4 +287,36 @@ describe("GET /v1/sessions/:id/live", () => {
     expect(again.status).toBe(200);
     await again.body!.cancel();
   });
+
+  test("a client that stops reading without leaving does not keep its slot", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { api, logs } = app(f, { live: { tail: () => f.tail(), slots: new LiveSlots(10, 1), stalledMs: 50 } });
+    const stalled = await api.request(path, auth);
+    expect(stalled.status).toBe(200);
+    expect((await api.request(path, auth)).status).toBe(503);
+    await Bun.sleep(120);
+    expect(logs.find((l) => l.reason === "live_stalled")).toBeDefined();
+    const again = await api.request(path, auth);
+    expect(again.status).toBe(200);
+    await again.body!.cancel();
+  });
+
+  test("following a large session: each advance shows only what is new, and the window stays small", async () => {
+    const f = await fixture();
+    for (let i = 0; i < 120; i++) await f.put(`w${i}`, `${i} ${"lorem ipsum dolor ".repeat(500)}`);
+    await f.index();
+    const { tail, first } = await opened(f);
+    expect(tail.complete).toBe(false);
+    expect(first.events.length).toBeLessThan(120);
+    for (let i = 0; i < 80; i++) {
+      await f.put(`n${i}`, `next ${i} ${"more ".repeat(1500)}`);
+      const next = await tail.poll(signal);
+      expect(next!.removed).toEqual([]);
+      expect(next!.events.map((e) => e.content!.split(" more")[0])).toEqual([`next ${i}`]);
+    }
+    const kept = [...(tail as unknown as { sources: Map<string, { window: { bytes: number }[] }> }).sources.values()]
+      .flatMap((x) => x.window).reduce((n, w) => n + w.bytes, 0);
+    expect(kept).toBeLessThanOrEqual(2 * LIVE_FOLLOW_BYTES);
+  }, 60_000);
 });

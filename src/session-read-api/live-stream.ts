@@ -21,6 +21,8 @@ import { CanonicalReadError } from "./canonical.ts";
 import { LiveResync, LiveTail, type LiveAdvance } from "./live-tail.ts";
 
 export const LIVE_MAX_MS = 30_000;
+/** A client that stopped reading never reaches the end frame: its slot is taken back this long after opening. */
+export const LIVE_STALLED_MS = 60_000;
 export const LIVE_REFRESH_MS = 5_000;
 export const LIVE_HEARTBEAT_MS = 10_000;
 const FRAME_CHARS = 256 * 1024;
@@ -133,11 +135,11 @@ export function liveBody(generator: AsyncGenerator<string>, close: () => void): 
   }, { highWaterMark: 0 });
 }
 
-/** Bounds open streams; a refused one falls back to polling. */
+/** Bounds open streams, each of which holds a window of up to about 1 MiB; a refused one falls back to polling. */
 export class LiveSlots {
   private total = 0;
   private readonly users = new Map<string, number>();
-  constructor(private readonly max = 1000, private readonly perUser = 32) {}
+  constructor(private readonly max = 256, private readonly perUser = 32) {}
   take(user: string): (() => void) | null {
     const held = this.users.get(user) ?? 0;
     if (this.total >= this.max || held >= this.perUser) return null;
