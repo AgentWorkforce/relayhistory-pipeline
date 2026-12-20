@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { createReadApi, type ReadApiDeps } from "../app.ts";
 import type { CanonicalDeps, CanonicalIdentity, CanonicalPointer } from "../canonical.ts";
 import { LiveSlots, liveBody, liveFrames, livePollMs, type LiveStats } from "../live-stream.ts";
-import { LIVE_CURSOR_PREFIX, LIVE_FOLLOW_BYTES, LiveResync, LiveTail, sharedManifests } from "../live-tail.ts";
+import { LIVE_CATCHUP_CHUNKS, LIVE_CURSOR_PREFIX, LIVE_FOLLOW_BYTES, LIVE_WINDOW_CHUNKS, LiveResync, LiveTail, sharedManifests } from "../live-tail.ts";
 import { readApiHttpServer } from "../server.ts";
 import type { Liveness, ShapedEvent } from "../page.ts";
 import type { SearchServiceBinding } from "../../session-pipeline/search-adapter.ts";
@@ -100,6 +100,23 @@ describe("LiveTail", () => {
     const current = (await opened(f, cursor)).tail.cursor();
     expect((await opened(f, current)).first.events).toEqual([]);
   });
+
+  test("a session of many small uploads opens on the newest of them, in order, and resumes within a bound", async () => {
+    const f = await fixture();
+    await f.put("r0", "first"); await f.index();
+    const start = (await opened(f)).tail.cursor();
+    const total = LIVE_CATCHUP_CHUNKS + 1;
+    for (let i = 1; i < total; i++) await f.put(`r${i}`, `t${i}`);
+    const resumed = await opened(f, start); // exactly the bound
+    expect(texts(resumed.first.events)).toEqual(Array.from({ length: total - 1 }, (_, i) => `t${i + 1}`));
+    f.reads.gets = 0;
+    const { tail, first } = await opened(f);
+    expect(tail.complete).toBe(false);
+    expect(texts(first.events)).toEqual(Array.from({ length: LIVE_WINDOW_CHUNKS }, (_, i) => `t${total - LIVE_WINDOW_CHUNKS + i}`));
+    expect(f.reads.gets).toBeLessThanOrEqual(LIVE_WINDOW_CHUNKS + 1);
+    await f.put("last", "one too many");
+    await expect(opened(f, start)).rejects.toThrow("too_far_behind");
+  }, 60_000);
 
   test("a second machine that joins while nobody was connected is sent in full; one that leaves is a resync", async () => {
     const f = await fixture();

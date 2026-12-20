@@ -47,7 +47,7 @@ against another revision or another backend. Each response attests its workspace
 and carries the exact identity/generation, projected rows and next cursor.
 
 Bounds are explicit: whole read 8 seconds, metadata/reply page 2 MiB, manifest
-1 MiB, complete raw scope 16 MiB and 100,000 records. Raw projected rows above
+4 MiB, complete raw scope 16 MiB and 100,000 records. Raw projected rows above
 the response bound refuse the request; otherwise a byte-short page has a cursor.
 The explicit `view=replay` on convergence events removes only duplicate raw
 payload, retaining every flat projected field plus the native message ID. Its

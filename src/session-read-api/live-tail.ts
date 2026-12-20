@@ -39,7 +39,7 @@ import {
   type RelayhistoryStreamRecord,
 } from "../../packages/pipeline/src/lib/pipeline/relayhistory-transform.ts";
 import { canonicalManifestIdentity } from "../shared/manifest-identity.ts";
-import { CanonicalReadError, checkedCanonicalPointers, type CanonicalDeps, type CanonicalIdentity, type CanonicalPointer } from "./canonical.ts";
+import { CANONICAL_MANIFEST_BYTES, CanonicalReadError, checkedCanonicalPointers, type CanonicalDeps, type CanonicalIdentity, type CanonicalPointer } from "./canonical.ts";
 import { manifestUserId, projectEventRows, streamManifestRecords } from "./canonical-projection.ts";
 import { eventRowFromIndex } from "./owner-buffered.ts";
 import { shapeRow, type ShapedEvent } from "./page.ts";
@@ -54,7 +54,10 @@ export const LIVE_WINDOW_BYTES = 1024 * 1024;
 export const LIVE_FOLLOW_BYTES = 256 * 1024;
 /** The most one advance or one resume reads. Past it the client reloads from /events. */
 export const LIVE_CATCHUP_BYTES = 8 * 1024 * 1024;
-const MAX_MANIFEST_BYTES = 1024 * 1024;
+/** Each upload is an object of its own, often under 1 KiB, so reads are bounded by count as well. */
+export const LIVE_WINDOW_CHUNKS = 128;
+export const LIVE_CATCHUP_CHUNKS = 512;
+const READ_CONCURRENCY = 16;
 const digest = (value: string) => value.replace(/^\\x/u, "").toLowerCase();
 const keyTag = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 16);
 
@@ -125,7 +128,7 @@ export class SharedManifests {
 
 export function sharedManifests(deps: Pick<CanonicalDeps, "store" | "provider" | "bucket">, freshMs?: number): SharedManifests {
   return new SharedManifests(deps.store,
-    objectStoreManifestReader(deps.store, { provider: deps.provider as "s3", bucket: deps.bucket, maxBytes: MAX_MANIFEST_BYTES }), freshMs);
+    objectStoreManifestReader(deps.store, { provider: deps.provider as "s3", bucket: deps.bucket, maxBytes: CANONICAL_MANIFEST_BYTES }), freshMs);
 }
 
 const size = (c: ManifestV1["raw"]["chunks"][number]) => Math.max(c.bytes, c.stored_raw_bytes ?? 0);
@@ -183,7 +186,7 @@ export class LiveTail {
         throw new LiveResync("cursor_superseded");
       const end = at ? at.chunks : chunks.length;
       let start = end, bytes = 0;
-      while (start > 0 && bytes + size(chunks[start - 1]!) <= LIVE_WINDOW_BYTES) bytes += size(chunks[--start]!);
+      while (start > 0 && end - start < LIVE_WINDOW_CHUNKS && bytes + size(chunks[start - 1]!) <= LIVE_WINDOW_BYTES) bytes += size(chunks[--start]!);
       // One chunk larger than the window is still the newest activity: show it.
       if (start === end && end > 0) start = end - 1;
       if (start > 0) complete = false;
@@ -218,14 +221,15 @@ export class LiveTail {
     // A manifest that lost its pointer took its events with it.
     for (const key of this.sources.keys()) if (!current.some((h) => h.key === key)) throw new LiveResync("source_removed");
     const before = this.projected ?? this.project();
-    let bytes = 0, storedAtMs: number | null = null;
+    let bytes = 0, count = 0, storedAtMs: number | null = null;
     for (const { key, head } of current) {
       const known = this.sources.get(key);
       const from = known?.position.chunks ?? 0, to = head.manifest.raw.chunks.length;
       if (known && (from > to || !this.same(key, head))) throw new LiveResync("source_replaced");
       if (from === to) continue;
       bytes += head.manifest.raw.chunks.slice(from).reduce((n, c) => n + size(c), 0);
-      if (bytes > LIVE_CATCHUP_BYTES) throw new LiveResync("too_far_behind");
+      count += to - from;
+      if (bytes > LIVE_CATCHUP_BYTES || count > LIVE_CATCHUP_CHUNKS) throw new LiveResync("too_far_behind");
       const skipped = this.skipped;
       this.skipped = false;
       const added = await this.read(head.manifest, from, to, signal);
@@ -258,18 +262,27 @@ export class LiveTail {
   }
 
   private async read(manifest: ManifestV1, from: number, to: number, signal: AbortSignal): Promise<Windowed[]> {
-    const out: Windowed[] = [];
+    const chunks = manifest.raw.chunks.slice(from, to);
+    const out: Windowed[] = new Array(chunks.length);
     const canonical = this.deps.canonical(signal);
     const prefix = parseSessionKey(this.pointers.find((p) => this.keyOf(p, manifest))!.manifest_key)!.prefix ?? "";
-    for (const chunk of manifest.raw.chunks.slice(from, to)) {
+    let next = 0, failed = false;
+    const reader = async () => {
+      while (!failed && next < chunks.length) {
+        const i = next++;
+        try { out[i] = await one(chunks[i]!); } catch (error) { failed = true; throw error; }
+      }
+    };
+    const one = async (chunk: ManifestV1["raw"]["chunks"][number]): Promise<Windowed> => {
       const records: RelayhistoryStreamRecord[] = [];
       // Same verified reader as every canonical read: stored and raw digests, scrub marker, size caps.
-      const one = { ...manifest, raw: { ...manifest.raw, chunks: [chunk] } };
-      for await (const record of streamManifestRecords(one, canonical.store, prefix, canonical.decompress, undefined, canonical.readerMaxRuleset))
+      const only = { ...manifest, raw: { ...manifest.raw, chunks: [chunk] } };
+      for await (const record of streamManifestRecords(only, canonical.store, prefix, canonical.decompress, undefined, canonical.readerMaxRuleset))
         // Migrated legacy evidence needs the whole session to be trusted (legacy-provenance.ts); /events carries it.
         if (isLegacyRelayhistoryRecord(record)) this.skipped = true; else records.push(record);
-      out.push({ seq: chunk.seq, bytes: size(chunk), records });
-    }
+      return { seq: chunk.seq, bytes: size(chunk), records };
+    };
+    await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, chunks.length) }, reader));
     return out;
   }
 

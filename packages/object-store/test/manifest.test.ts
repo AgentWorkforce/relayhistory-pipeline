@@ -122,6 +122,16 @@ describe("manifest v1", () => {
     );
   });
 
+  it("the hash chain is the same with and without node:crypto", async () => {
+    const links = [1, 2, 3].map((n) => ({ epoch: 0, start_offset: n * 10, bytes: 10, sha256: String(n).repeat(64) }));
+    const fast = await computeContentSha256(links);
+    const original = process.getBuiltinModule;
+    try {
+      process.getBuiltinModule = undefined as never;
+      expect(await computeContentSha256(links)).toBe(fast);
+    } finally { process.getBuiltinModule = original; }
+  });
+
   it("an empty chunk list hashes to 64 zeros", async () => {
     expect(await computeContentSha256([])).toBe("0".repeat(64));
   });
