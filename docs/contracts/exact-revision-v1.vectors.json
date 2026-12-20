@@ -1,0 +1,136 @@
+{
+  "contract": "exact-revision-v1 native evidence comparison",
+  "status": "synthetic fixture definitions only; no runtime wiring or measured latency",
+  "note": "Merge each patch into the baseline, then compare accepted and visible. A null patch replaces the entire record; a null field removes that field. The helper requires trusted durable acceptance and completed visible native evidence. Access, expiry and erasure are separate delivery fences. These vectors grant no latency or release credit.",
+  "baseline": {
+    "accepted": {
+      "status": "durable",
+      "tenantId": "tenant-a",
+      "workspaceId": "workspace-a",
+      "physicalSessionId": "session-a",
+      "machineId": "machine-a",
+      "originalId": "original-a",
+      "canonicalRevision": "1",
+      "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "inputMapSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "objectVersionId": "version-a"
+    },
+    "visible": {
+      "kind": "native",
+      "status": "complete",
+      "tenantId": "tenant-a",
+      "workspaceId": "workspace-a",
+      "physicalSessionId": "session-a",
+      "machineId": "machine-a",
+      "originalId": "original-a",
+      "canonicalRevision": "1",
+      "sourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "inputMapSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "objectVersionId": "version-a"
+    }
+  },
+  "vectors": [
+    {
+      "name": "exact retained A after B becomes latest",
+      "acceptedPatch": {},
+      "visiblePatch": {},
+      "expected": { "status": "match" }
+    },
+    {
+      "name": "latest B cannot satisfy A",
+      "acceptedPatch": {},
+      "visiblePatch": { "originalId": "original-b", "canonicalRevision": "2", "sourceSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" },
+      "expected": { "status": "mismatch", "field": "originalId" }
+    },
+    {
+      "name": "distinct originals with equal bytes stay distinct",
+      "acceptedPatch": {},
+      "visiblePatch": { "originalId": "original-b" },
+      "expected": { "status": "mismatch", "field": "originalId" }
+    },
+    {
+      "name": "same original with a different canonical revision",
+      "acceptedPatch": {},
+      "visiblePatch": { "canonicalRevision": "2" },
+      "expected": { "status": "mismatch", "field": "canonicalRevision" }
+    },
+    {
+      "name": "same ID with different source bytes",
+      "acceptedPatch": {},
+      "visiblePatch": { "sourceSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" },
+      "expected": { "status": "mismatch", "field": "sourceSha256" }
+    },
+    {
+      "name": "mixed input map cannot satisfy frozen A",
+      "acceptedPatch": {},
+      "visiblePatch": { "inputMapSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" },
+      "expected": { "status": "mismatch", "field": "inputMapSha256" }
+    },
+    {
+      "name": "other tenant cannot satisfy A",
+      "acceptedPatch": {},
+      "visiblePatch": { "tenantId": "tenant-b" },
+      "expected": { "status": "mismatch", "field": "tenantId" }
+    },
+    {
+      "name": "other machine cannot satisfy A",
+      "acceptedPatch": {},
+      "visiblePatch": { "machineId": "machine-b" },
+      "expected": { "status": "mismatch", "field": "machineId" }
+    },
+    {
+      "name": "other physical session cannot satisfy A",
+      "acceptedPatch": {},
+      "visiblePatch": { "physicalSessionId": "session-b" },
+      "expected": { "status": "mismatch", "field": "physicalSessionId" }
+    },
+    {
+      "name": "different stored object version cannot satisfy A",
+      "acceptedPatch": {},
+      "visiblePatch": { "objectVersionId": "version-b" },
+      "expected": { "status": "mismatch", "field": "objectVersionId" }
+    },
+    {
+      "name": "legacy native row with no original binding",
+      "acceptedPatch": {},
+      "visiblePatch": { "originalId": null },
+      "expected": { "status": "missing", "field": "originalId" }
+    },
+    {
+      "name": "native row without frozen input proof",
+      "acceptedPatch": {},
+      "visiblePatch": { "inputMapSha256": null },
+      "expected": { "status": "missing", "field": "inputMapSha256" }
+    },
+    {
+      "name": "fallback text is not a native brief",
+      "acceptedPatch": {},
+      "visiblePatch": { "kind": "fallback" },
+      "expected": { "status": "missing", "field": "nativeDelivery" }
+    },
+    {
+      "name": "pending native generation is not visible completion",
+      "acceptedPatch": {},
+      "visiblePatch": { "status": "pending" },
+      "expected": { "status": "missing", "field": "nativeDelivery" }
+    },
+    {
+      "name": "unverified 412 is not durable acceptance",
+      "acceptedPatch": { "status": "unverified_412" },
+      "visiblePatch": {},
+      "expected": { "status": "missing", "field": "accepted" }
+    },
+    {
+      "name": "missing durable acceptance",
+      "acceptedPatch": null,
+      "visiblePatch": {},
+      "expected": { "status": "missing", "field": "accepted" }
+    },
+    {
+      "name": "erasure or revocation withholds visible evidence",
+      "acceptedPatch": {},
+      "visiblePatch": null,
+      "expected": { "status": "missing", "field": "nativeDelivery" }
+    }
+  ]
+}
