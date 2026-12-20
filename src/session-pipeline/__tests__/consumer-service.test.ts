@@ -33,6 +33,7 @@ import {
   clearUnhealthyFile,
   collectFreshnessSend,
   computeSince,
+  reconcileCoverageMark,
   deletePending,
   gateDeferredSends,
   HIGH_WATER_MARGIN_MS,
@@ -57,6 +58,7 @@ import {
   selectResumeCursor,
   shouldSkipDeadLetter,
   storeHighWaterMark,
+  storeConsumerProgress,
   storePending,
   storeReconcileCursor,
   scoreFailedAttempt,
@@ -1064,6 +1066,35 @@ describe("service tables and pending durability (PGlite, real migrations)", () =
       const at = new Date("2026-11-01T12:00:00Z");
       await storeHighWaterMark(db, "b", at);
       expect(await loadHighWaterMark(db, "b")).toEqual(at);
+      const covered = new Date("2026-11-01T11:05:00Z");
+      await storeHighWaterMark(db, "b", covered, at);
+      expect(await loadHighWaterMark(db, "b")).toEqual(covered);
+      const { rows } = await db.query<{ updated_at: string }>(
+        "SELECT updated_at FROM sessions.search_consumer_progress WHERE backend_id=$1", ["b"],
+      );
+      expect(new Date(rows[0]!.updated_at)).toEqual(at);
+    });
+  }, 30_000);
+
+  test("a completed listing clears its cursor while partial indexing keeps the coverage mark", async () => {
+    await withMigrated(async (_pg, db) => {
+      await ensureServiceTables(db);
+      const mark = new Date("2026-11-01T10:00:00Z");
+      const sweep = { since: new Date("2026-11-01T09:30:00Z"), lookbackMinutes: 30, keyPrefix: "96bulls", at: mark };
+      await storeHighWaterMark(db, "b", mark);
+      const first = tickIo(ok);
+      first.reconcile = async () => ({ enqueued: 0, complete: false, nextCursor: "tail" });
+      const firstSummary = await runConsumerTick(first, sweep.since);
+      await storeConsumerProgress(db, "b", firstSummary, sweep);
+      expect((await loadReconcileCursor(db, "b"))?.cursor).toBe("tail");
+
+      const tail = tickIo(ok);
+      tail.checkFreshness = async () => ({ stale: 1, tombstoned: 0, overflow: false });
+      const tailSummary = await runConsumerTick(tail, sweep.since);
+      expect(tailSummary).toMatchObject({ listingComplete: true, complete: false });
+      await storeConsumerProgress(db, "b", tailSummary, { ...sweep, at: new Date("2026-11-01T11:00:00Z") });
+      expect(await loadReconcileCursor(db, "b")).toBeNull();
+      expect(await loadHighWaterMark(db, "b")).toEqual(mark);
     });
   }, 30_000);
 
@@ -1927,5 +1958,56 @@ describe("backoff and high-water math", () => {
     expect(computeSince(now, 30 * 60_000, recent)).toEqual(new Date(now - 30 * 60_000));
     const old = new Date(now - 3 * 60 * 60_000);
     expect(computeSince(now, 30 * 60_000, old)).toEqual(new Date(old.getTime() - HIGH_WATER_MARGIN_MS));
+  });
+
+  test("a short sweep retains the normal poll mark", () => {
+    const at = new Date("2026-11-01T12:00:00Z");
+    const since = computeSince(at.getTime(), 30 * 60_000, null);
+    expect(reconcileCoverageMark(since, 30 * 60_000, at)).toEqual(at);
+  });
+
+  test("a lookback shorter than the margin still advances coverage", () => {
+    const previous = new Date("2026-11-01T10:00:00Z");
+    const at = new Date("2026-11-01T12:00:00Z");
+    const lookback = 2 * 60_000;
+    const since = computeSince(at.getTime(), lookback, previous);
+    const covered = reconcileCoverageMark(since, lookback, at);
+    expect(covered.getTime()).toBeGreaterThan(previous.getTime());
+    expect(computeSince(at.getTime(), lookback, covered).getTime()).toBeLessThanOrEqual(at.getTime());
+  });
+
+  test("a manifest inserted behind a resumed cursor remains discoverable after a long sweep", async () => {
+    const time = (hhmm: string) => Date.parse(`2026-11-01T${hhmm}:00Z`);
+    const key = (id: string) => `96bulls/org_test/v1/ws=workspace_test/m=machine_test/h=claude/d=2026/11/01/s=${id}/manifest.json`;
+    const late = key("aaa");
+    const entries = new Map([[key("bbb"), time("09:50")], [key("ccc"), time("09:50")]]);
+    let inserted = false;
+    const store = {
+      async head() { return null; },
+      async list(_prefix: unknown, cursor?: string) {
+        const remaining = [...entries.keys()].sort().filter((k) => !cursor || k > cursor);
+        const keys = remaining.slice(0, 1);
+        const items = keys.map((k) => ({ key: k, lastModified: new Date(entries.get(k)!), version: { eTag: `etag-${k}` } }));
+        // It arrives after this page's view, before its continuation is consumed.
+        if (!inserted) { entries.set(late, time("10:01")); inserted = true; }
+        return { items, ...(remaining.length > 1 ? { nextCursor: keys[0] } : {}) };
+      },
+    } as unknown as Parameters<typeof reconcileRecent>[0]["store"];
+    const db: SqlExecutor = { async query<R>() { return { rows: [] as R[] }; } };
+    const sent: string[] = [];
+    const lookback = 30 * 60_000;
+    const since = computeSince(time("10:00"), lookback, null);
+    const deps = { store, db, keyPrefix: "96bulls", since, maxPages: 1,
+      now: () => time("10:00"), send: async (body: string) => { sent.push(JSON.parse(body).reconcile.key); } };
+    const first = await reconcileRecent(deps);
+    expect(first.complete).toBe(false);
+    const tail = await reconcileRecent({ ...deps, cursor: first.nextCursor, now: () => time("11:00") });
+    expect(tail.complete).toBe(true);
+    expect(sent).not.toContain(late);
+
+    const mark = reconcileCoverageMark(since, lookback, new Date(time("11:00")));
+    const nextSince = computeSince(time("11:00"), lookback, mark);
+    await reconcileRecent({ ...deps, since: nextSince, maxPages: 10, now: () => time("11:00") });
+    expect(sent).toContain(late);
   });
 });

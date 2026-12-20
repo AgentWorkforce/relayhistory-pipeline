@@ -125,6 +125,8 @@ export interface ConsumerTickSummary {
   tombstoned: number;
   overflow: boolean;
   complete: boolean;
+  /** The object listing reached its tail, independently of search freshness. */
+  listingComplete: boolean;
   /** Set when the whole batch threw: every body counts as failed, and the
    * service persists attempts before rethrowing for its failure counter. */
   batchError?: unknown;
@@ -324,6 +326,7 @@ export async function runConsumerTick(io: ConsumerTickIo, since: Date): Promise<
     stale: freshness.stale,
     tombstoned: freshness.tombstoned,
     overflow: freshness.overflow || !link.complete,
+    listingComplete: link.complete,
     complete:
       batchError === undefined &&
       link.complete &&
@@ -387,6 +390,18 @@ export function retryDelayMs(attempts: number): number {
 export function computeSince(nowMs: number, lookbackMs: number, lastCompleteAt: Date | null): Date {
   if (!lastCompleteAt) return new Date(nowMs - lookbackMs);
   return new Date(Math.min(nowMs - lookbackMs, lastCompleteAt.getTime() - HIGH_WATER_MARGIN_MS));
+}
+
+/**
+ * A paginated listing is not a snapshot: a new key can land behind its cursor.
+ * On completion, keep the next listing's lower bound at or before this sweep's
+ * start, even when the sweep spans many polls. `since + lookbackMs` is a
+ * conservative start bound, including for cursors saved by older versions.
+ * computeSince subtracts the high-water margin again, so include that margin
+ * here; this also lets short configured lookbacks advance rather than regress.
+ */
+export function reconcileCoverageMark(since: Date, lookbackMs: number, at: Date): Date {
+  return new Date(Math.min(at.getTime(), since.getTime() + lookbackMs + HIGH_WATER_MARGIN_MS));
 }
 
 export interface PendingRow {
@@ -674,12 +689,32 @@ export async function loadHighWaterMark(db: SqlExecutor, backendId: string): Pro
   return mark ? new Date(mark) : null;
 }
 
-export async function storeHighWaterMark(db: SqlExecutor, backendId: string, at: Date): Promise<void> {
+export async function storeHighWaterMark(db: SqlExecutor, backendId: string, mark: Date, at: Date = mark): Promise<void> {
   await db.query(
-    `INSERT INTO sessions.search_consumer_progress(backend_id,last_complete_at,updated_at) VALUES($1,$2,$2)
+    `INSERT INTO sessions.search_consumer_progress(backend_id,last_complete_at,updated_at) VALUES($1,$2,$3)
      ON CONFLICT(backend_id) DO UPDATE SET last_complete_at=excluded.last_complete_at,updated_at=excluded.updated_at`,
-    [backendId, at.toISOString()],
+    [backendId, mark.toISOString(), at.toISOString()],
   );
+}
+
+/** Listing continuation must not get pinned to the tail by partial search work. */
+export async function storeConsumerProgress(
+  db: SqlExecutor,
+  backendId: string,
+  summary: Pick<ConsumerTickSummary, "complete" | "listingComplete" | "nextCursor">,
+  sweep: { since: Date; lookbackMinutes: number; keyPrefix: string; at: Date },
+): Promise<void> {
+  const { since, lookbackMinutes, keyPrefix, at } = sweep;
+  if (summary.complete) {
+    await storeHighWaterMark(db, backendId, reconcileCoverageMark(since, lookbackMinutes * 60_000, at), at);
+  }
+  if (summary.listingComplete) {
+    // Pending retries and the unchanged high-water mark retain unfinished work.
+    // Next poll must start at the head, including keys inserted behind this cursor.
+    await storeReconcileCursor(db, backendId, null, at);
+  } else if (summary.nextCursor !== undefined) {
+    await storeReconcileCursor(db, backendId, { cursor: summary.nextCursor, since, lookbackMinutes, keyPrefix }, at);
+  }
 }
 
 const likeEscape = (value: string) => value.replace(/[\\%_]/g, (c) => `\\${c}`);
@@ -1408,17 +1443,9 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
             });
           }
           await storePending(db, config.backendId, store, at);
-          if (summary.complete) {
-            await storeHighWaterMark(db, config.backendId, at);
-            await storeReconcileCursor(db, config.backendId, null, at);
-          } else if (summary.nextCursor !== undefined) {
-            await storeReconcileCursor(
-              db,
-              config.backendId,
-              { cursor: summary.nextCursor, since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix },
-              at,
-            );
-          }
+          await storeConsumerProgress(db, config.backendId, summary, {
+            since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix, at,
+          });
           // Attempts are persisted above, so rethrowing still converges: the
           // failure counter below counts this tick, and five in a row exit.
           if (summary.batchError !== undefined) throw summary.batchError;
