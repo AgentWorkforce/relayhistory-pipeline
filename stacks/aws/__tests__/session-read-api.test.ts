@@ -224,6 +224,19 @@ describe("session read api: inputs, grants and env", () => {
     for (const bad of ["true", 1, null, "on"])
       expect(() => assertSessionReadApiInputs({ completeSince: "epoch", workGroups: bad }, refuse)).toThrow(/workGroups must be a boolean/);
   });
+
+  it("session visibility: env is exact and default-off; the boolean input is strict", () => {
+    const names = sessionReadApiNames(STAGE);
+    const base = sessionReadApiEnv({ stage: STAGE, names, p: { completeSince: "epoch" } }) as Record<string, string>;
+    expect("READ_API_SESSION_VISIBILITY_ENABLED" in base).toBe(false);
+    expect(sessionReadApiEnv({ stage: STAGE, names, p: { completeSince: "epoch", sessionVisibility: false } })).toEqual(base);
+    const on = sessionReadApiEnv({ stage: STAGE, names, p: { completeSince: "epoch", sessionVisibility: true } }) as Record<string, string>;
+    expect(on).toEqual({ ...base, READ_API_SESSION_VISIBILITY_ENABLED: "true" });
+    assertSessionReadApiInputs({ completeSince: "epoch", sessionVisibility: true }, refuse);
+    assertSessionReadApiInputs({ completeSince: "epoch", sessionVisibility: false }, refuse);
+    for (const bad of ["true", 1, null, "on"])
+      expect(() => assertSessionReadApiInputs({ completeSince: "epoch", sessionVisibility: bad }, refuse)).toThrow(/sessionVisibility must be a boolean/);
+  });
 });
 
 describe("session read api: reserved concurrency and alarms", () => {

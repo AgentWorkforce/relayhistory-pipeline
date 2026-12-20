@@ -148,6 +148,7 @@ import type { WorkspaceKeyring } from "../../../src/bob-costas/summary-objects.t
 import { sqlRelayfacts } from "../../../src/session-read-api/relayfacts.ts";
 import { sqlSessionIntel } from "../../../src/session-read-api/session-intel-workspace.ts";
 import { sqlWorkGroups } from "../../../src/session-read-api/work-groups.ts";
+import { sqlSessionVisibility } from "../../../src/session-read-api/session-visibility.ts";
 import { parseAdvisoryNotifyRows } from "../../../src/session-read-api/advisory-priority.ts";
 import { perRequestAdmitPool, sqlAnalysisSource, type AdmitPool } from "../../../src/session-read-api/analysis-source.ts";
 import type { AnalysisDeps } from "../../../src/session-read-api/app.ts";
@@ -216,6 +217,8 @@ export interface Env extends CanonicalEnv {
   READ_API_WORK_GROUPS_ENABLED?: string;
   /** Work-groups-only allowlist: unset/blank = none, "*" = all, else comma-separated workspace ids. */
   READ_API_WORK_GROUPS_WORKSPACES?: string;
+  /** Exactly "true": serve POST /v1/sessions/visibility. */
+  READ_API_SESSION_VISIBILITY_ENABLED?: string;
   /** Secret binding: at least 32 UTF-8 bytes; never committed to Worker configuration. */
   READ_API_WORK_GROUPS_CURSOR_KEY?: string;
   /**
@@ -531,11 +534,13 @@ const json = (status: number, code: string, message: string, extra: Record<strin
 
 /** The one non-GET route this Worker serves (with READ_API_ANALYSIS_ENABLED=true): the analysis admission. */
 export const ANALYSIS_POST_PATH = /^\/v1\/sessions\/[^/]+\/analysis$/;
+export const SESSION_VISIBILITY_POST_PATH = "/v1/sessions/visibility";
 
-/** GET always; POST only on exactly the analysis route with the analysis flag on. */
+/** GET always; POST on the exact visibility route, or analysis with its flag on. */
 export function methodAllowed(method: string, pathname: string, env: Pick<Env, "READ_API_ANALYSIS_ENABLED">): boolean {
   if (method === "GET") return true;
-  return method === "POST" && exactTrueFlag(env.READ_API_ANALYSIS_ENABLED) && ANALYSIS_POST_PATH.test(pathname);
+  return method === "POST" && (pathname === SESSION_VISIBILITY_POST_PATH ||
+    (exactTrueFlag(env.READ_API_ANALYSIS_ENABLED) && ANALYSIS_POST_PATH.test(pathname)));
 }
 
 export interface Overrides {
@@ -587,6 +592,18 @@ export function workerWorkGroupsDeps(
     source: sqlWorkGroups(run),
     workspaces: parseDirectoryWorkspaces(env.READ_API_WORK_GROUPS_WORKSPACES),
     cursorKey: env.READ_API_WORK_GROUPS_CURSOR_KEY,
+  } } : {};
+}
+
+/** Session-visibility wiring. It deliberately reuses the work-groups-only workspace allowlist. */
+export function workerSessionVisibilityDeps(
+  env: Pick<Env, "READ_API_SESSION_VISIBILITY_ENABLED" | "READ_API_WORK_GROUPS_WORKSPACES">,
+  run: TenantRunner,
+) {
+  return exactTrueFlag(env.READ_API_SESSION_VISIBILITY_ENABLED) ? { sessionVisibility: {
+    enabled: true as const,
+    source: sqlSessionVisibility(run),
+    workspaces: parseDirectoryWorkspaces(env.READ_API_WORK_GROUPS_WORKSPACES),
   } } : {};
 }
 
@@ -724,6 +741,7 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext, 
     ...workerAdvisoryDeps(env, tenant.run, advisoryNotifyRows),
     ...(exactTrueFlag(env.READ_API_SESSION_INTEL_ENABLED) ? { sessionIntel: { enabled: true as const, source: sqlSessionIntel(tenant.run) } } : {}),
     ...workerWorkGroupsDeps(env, tenant.run),
+    ...workerSessionVisibilityDeps(env, tenant.run),
     // Parity with the hosted Lambda (src/session-read-api/lambda.ts): each only with the exact flag.
     ...(exactTrueFlag(env.READ_API_BRIEF_SUMMARY_ENABLED) ? { briefSummary: sqlBriefSummary(tenant.run) } : {}),
     ...(exactTrueFlag(env.READ_API_BRIEF_SUMMARY_ENABLED) && exactTrueFlag(env.READ_API_SUMMARY_FALLBACK_ENABLED)

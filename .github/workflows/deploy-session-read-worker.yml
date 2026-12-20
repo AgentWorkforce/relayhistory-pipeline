@@ -274,6 +274,11 @@ on:
         type: choice
         options: ["off", "on"]
         default: "off"
+      session_visibility:
+        description: POST /v1/sessions/visibility (uses work_groups_workspaces and migration 20261231102309). Repeat on later dispatches
+        type: choice
+        options: ["off", "on"]
+        default: "off"
       work_groups_workspaces:
         description: 'Comma-separated work-groups workspace IDs or "*". Empty preserves the live allowlist, except in break-glass mode. "off" clears it.'
         type: string
@@ -351,6 +356,7 @@ jobs:
       RELAYFACTS: ${{ inputs.relayfacts }}
       SESSION_SOURCES: ${{ inputs.session_sources }}
       WORK_GROUPS: ${{ inputs.work_groups }}
+      SESSION_VISIBILITY: ${{ inputs.session_visibility }}
       WORK_GROUPS_WORKSPACES_INPUT: ${{ inputs.work_groups_workspaces }}
       SESSION_INTEL: ${{ inputs.session_intel }}
       COORDINATION_ADVISORIES: ${{ inputs.coordination_advisories }}
@@ -403,6 +409,7 @@ jobs:
           case "$RELAYFACTS" in off|on) ;; *) fail 'relayfacts must be "off" or "on"' ;; esac
           case "$SESSION_SOURCES" in off|on) ;; *) fail 'session_sources must be "off" or "on"' ;; esac
           case "$WORK_GROUPS" in off|on) ;; *) fail 'work_groups must be "off" or "on"' ;; esac
+          case "$SESSION_VISIBILITY" in off|on) ;; *) fail 'session_visibility must be "off" or "on"' ;; esac
           case "$SESSION_INTEL" in off|on) ;; *) fail 'session_intel must be "off" or "on"' ;; esac
           case "$COORDINATION_ADVISORIES" in off|on) ;; *) fail 'coordination_advisories must be "off" or "on"' ;; esac
           case "$ANALYSIS" in off|on|disable) ;; *) fail 'analysis must be "off", "on" or "disable"' ;; esac
@@ -500,6 +507,7 @@ jobs:
           relayfacts=""; if [ "$RELAYFACTS" = "on" ]; then relayfacts=true; fi
           session_sources=""; if [ "$SESSION_SOURCES" = "on" ]; then session_sources=true; fi
           work_groups=""; if [ "$WORK_GROUPS" = "on" ]; then work_groups=true; fi
+          session_visibility=""; if [ "$SESSION_VISIBILITY" = "on" ]; then session_visibility=true; fi
           session_intel=""; if [ "$SESSION_INTEL" = "on" ]; then session_intel=true; fi
           coordination_advisories=""; if [ "$COORDINATION_ADVISORIES" = "on" ]; then coordination_advisories=true; fi
           analysis=""; if [ "$ANALYSIS" = "on" ]; then analysis=true; fi
@@ -517,6 +525,7 @@ jobs:
             ${relayfacts:+--var "READ_API_RELAYFACTS_ENABLED:$relayfacts"} \
             ${session_sources:+--var "READ_API_SESSION_SOURCES_ENABLED:$session_sources"} \
             ${work_groups:+--var "READ_API_WORK_GROUPS_ENABLED:$work_groups"} \
+            ${session_visibility:+--var "READ_API_SESSION_VISIBILITY_ENABLED:$session_visibility"} \
             ${WORK_GROUPS_WORKSPACES:+--var "READ_API_WORK_GROUPS_WORKSPACES:$WORK_GROUPS_WORKSPACES"} \
             ${session_intel:+--var "READ_API_SESSION_INTEL_ENABLED:$session_intel"} \
             ${coordination_advisories:+--var "READ_API_COORDINATION_ADVISORIES_ENABLED:$coordination_advisories"} \
