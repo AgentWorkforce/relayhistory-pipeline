@@ -44,8 +44,8 @@ import { manifestUserId, projectEventRows, streamManifestRecords } from "./canon
 import { eventRowFromIndex } from "./owner-buffered.ts";
 import { shapeRow, type ShapedEvent } from "./page.ts";
 
-/** `b96l1:` is taken: Cloud wraps events cursors in it. */
-export const LIVE_CURSOR_PREFIX = "b96s1:";
+/** `b96l1:` is taken (Cloud wraps events cursors in it), and so is `b96s1:` (the session list, share pages). */
+export const LIVE_CURSOR_PREFIX = "b96t1:";
 /** The recent records a stream opens with: enough for an opening screen, and all of most sessions. */
 export const LIVE_WINDOW_BYTES = 1024 * 1024;
 /**
@@ -58,9 +58,9 @@ export const LIVE_CATCHUP_BYTES = 8 * 1024 * 1024;
 /** Each upload is an object of its own, often under 1 KiB, so reads are bounded by count as well. */
 export const LIVE_WINDOW_CHUNKS = 128;
 export const LIVE_CATCHUP_CHUNKS = 512;
-const READ_CONCURRENCY = 16;
+export const READ_CONCURRENCY = 16;
 const digest = (value: string) => value.replace(/^\\x/u, "").toLowerCase();
-const keyTag = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 16);
+export const keyTag = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 16);
 
 /** The identity a client merges on: the same four fields every stored event row is keyed by. */
 export interface LiveEventKey { machineId: string; source: string; kind: string; eventId: string }
@@ -78,7 +78,7 @@ export class LiveResync extends Error {
 interface Position { chunks: number; chain: string }
 interface Windowed { seq: number; bytes: number; records: RelayhistoryStreamRecord[] }
 interface Source { key: string; manifest: ManifestV1; position: Position; window: Windowed[] }
-interface Head { manifest: ManifestV1; chain: string[]; storedAtMs: number }
+export interface Head { manifest: ManifestV1; chain: string[]; storedAtMs: number }
 
 export interface LiveTailDeps {
   canonical(signal: AbortSignal): CanonicalDeps;
@@ -351,7 +351,7 @@ const newest = (heads: Array<{ head: Head }>) => heads.length ? Math.max(...head
 const position = (head: Head, chunks: number): Position => ({ chunks, chain: chunks === 0 ? "" : head.chain[chunks - 1]! });
 
 /** The checks canonicalSnapshot makes, except that the manifest may have advanced past the pointer. */
-function assertPointerOwns(p: CanonicalPointer, head: Head, identity: CanonicalIdentity, prefix: CanonicalDeps["prefix"]): void {
+export function assertPointerOwns(p: CanonicalPointer, head: Head, identity: CanonicalIdentity, prefix: CanonicalDeps["prefix"]): void {
   const m = head.manifest, canonical = canonicalManifestIdentity(m), at = parseSessionKey(p.manifest_key);
   if (
     !head.chain.includes(digest(p.content_sha256)) ||
@@ -368,7 +368,7 @@ function assertPointerOwns(p: CanonicalPointer, head: Head, identity: CanonicalI
   if (!m.raw.scrub) throw new CanonicalReadError("manifest_unscrubbed");
 }
 
-const scopeTag = (i: CanonicalIdentity) => createHash("sha256").update(JSON.stringify([i.orgId, i.workspaceId, i.source, i.sessionId])).digest("hex").slice(0, 32);
+export const scopeTag = (i: CanonicalIdentity) => createHash("sha256").update(JSON.stringify([i.orgId, i.workspaceId, i.source, i.sessionId])).digest("hex").slice(0, 32);
 
 /** Only a position inside a session the caller is already authorized for; every field is checked against the manifest. */
 function decodeLiveCursor(raw: string, identity: CanonicalIdentity): Map<string, Position> {

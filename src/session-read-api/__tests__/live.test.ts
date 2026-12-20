@@ -15,6 +15,7 @@ import { objectKey, readAll, type ManifestV1, type ObjectStore } from "../../sha
 import { prepareDelivery } from "../../session-ingest/vendor/delivery/prepare.ts";
 import { writeBatchObjects } from "../../session-ingest/writer.ts";
 import { TENANT, batch, record, scratchStore } from "../../session-ingest/__tests__/support.ts";
+import { VersionedMemoryStore } from "../../session-ingest/__tests__/versioned-store.ts";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => cleanup.splice(0).forEach((f) => f()));
@@ -22,8 +23,9 @@ const ID: CanonicalIdentity = { orgId: TENANT.orgId, workspaceId: TENANT.workspa
 const signal = new AbortController().signal;
 const T0 = 1_761_955_200_000;
 
-async function fixture() {
-  const fs = scratchStore();
+/** `memory`: hundreds of uploads, without a disk sync for each. */
+async function fixture(memory = false) {
+  const fs = memory ? { store: new VersionedMemoryStore() as ObjectStore, done: () => {} } : scratchStore();
   cleanup.push(fs.done);
   const reads = { gets: 0, heads: 0 };
   const store = new Proxy(fs.store, {
@@ -102,7 +104,7 @@ describe("LiveTail", () => {
   });
 
   test("a session of many small uploads opens on the newest of them, in order, and resumes within a bound", async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     await f.put("r0", "first"); await f.index();
     const start = (await opened(f)).tail.cursor();
     const total = LIVE_CATCHUP_CHUNKS + 1;
@@ -201,7 +203,7 @@ describe("liveFrames", () => {
     const stats: LiveStats = { frames: 0, events: 0, lagMs: [], reason: "closed" };
     const out: string[] = [];
     const stop = new AbortController();
-    for await (const text of liveFrames({ tail, identity: ID, allowed, signal: stop.signal, maxMs: 400, refreshMs: 50, pollMs: () => 5, ...over }, first, stats)) {
+    for await (const text of liveFrames({ tail, identity: ID, allowed, signal: stop.signal, maxMs: 60_000, refreshMs: 50, pollMs: () => 5, ...over }, first, stats)) {
       out.push(text);
       await step(out.length);
     }
@@ -211,7 +213,8 @@ describe("liveFrames", () => {
   test("ready, snapshot, live activity, then an end frame whose cursor resumes", async () => {
     const f = await fixture();
     await f.put("r1", "one"); await f.index();
-    const { out, stats } = await collect(f, (n) => n === 2 ? f.put("r2", "two") : undefined);
+    let clock = 0;
+    const { out, stats } = await collect(f, async (n) => { if (n === 2) await f.put("r2", "two"); if (n === 3) clock = 60_000; }, undefined, { now: () => clock, refreshMs: 0 });
     expect(out.map((x) => x.split("\n")[0])).toEqual(["event: ready", "event: events", "event: events", "event: end"]);
     expect(out[0]).toContain(`"complete":true`);
     expect(out[2]).toContain(`"two"`); expect(out[2]).not.toContain(`"one"`);
@@ -258,12 +261,14 @@ describe("liveFrames", () => {
     await f.put("r0", "start"); await f.index();
     const cursor = (await opened(f)).tail.cursor();
     for (const n of [1, 2, 3]) await f.put(`r${n}`, `part-${n} ${"x".repeat(150_000)}`);
-    const slow = async (n: number) => { if (n === 2) await Bun.sleep(80); };
-    const resumed = await collect(f, slow, async () => true, { maxMs: 60, cursor });
+    let clock = 0;
+    const slow = (n: number) => { if (n === 2) clock = 60; };
+    const resumed = await collect(f, slow, async () => true, { maxMs: 60, now: () => clock, cursor });
     expect(resumed.out.map((x) => x.split("\n")[0])).toEqual(["event: ready", "event: events", "event: end"]);
     expect(resumed.out[2]).toBe(`event: end\ndata: ${JSON.stringify({ reason: "renew", cursor })}\n\n`);
     expect(texts((await opened(f, cursor)).first.events)).toHaveLength(3); // nothing of the cut advance is lost
-    expect((await collect(f, slow, async () => true, { maxMs: 60 })).out.at(-1)).toBe(`event: end\ndata: {"reason":"renew"}\n\n`);
+    clock = 0;
+    expect((await collect(f, slow, async () => true, { maxMs: 60, now: () => clock })).out.at(-1)).toBe(`event: end\ndata: {"reason":"renew"}\n\n`);
   });
 
   test("no content leaves once the time is up, whether it ran out after ready, after a frame or inside the last check", async () => {

@@ -315,7 +315,15 @@ export const STEPS: readonly Step[] = [
       });
       const n = (events.json?.events ?? []).length;
       must(n >= 2, `events: ${n}`);
-      return `anonymous=401 list=200 (session listed) events=200 (${n} events, marker present)`;
+      // The stored records, for the user who uploaded them: what a session is continued from on another computer.
+      const path = `/v1/sessions/${FIXTURES.http.sessionId}/records?source=${SOURCE}`;
+      const records = await call(stack.readUrl, `${path}&${ws(TENANT_A)}`, { token: stack.tokens.a });
+      const stored = (records.json?.records ?? []) as Array<{ kind: string; payload?: { text?: string } }>;
+      must(records.status === 200 && records.json.nextCursor === null && stored.some((r) => r.kind === "session_event" && r.payload?.text?.includes(FIXTURES.http.marker)),
+        `records: ${records.status} ${records.text.slice(0, 160)}`);
+      const other = await call(stack.readUrl, `${path}&${ws(TENANT_B)}`, { token: stack.tokens.b });
+      must(other.status === 404 && !other.text.includes(FIXTURES.http.marker), `another tenant's records: ${other.status}`);
+      return `anonymous=401 list=200 (session listed) events=200 (${n} events, marker present) records=200 (${stored.length} stored) other_tenant=404`;
     },
   },
   {

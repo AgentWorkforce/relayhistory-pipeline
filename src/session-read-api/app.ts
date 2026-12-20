@@ -96,6 +96,7 @@ import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace
 import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
 import { LiveResync, type LiveTail } from "./live-tail.ts";
+import { NotSessionOwner, recordsJson, type SessionRecords } from "./session-records.ts";
 import { LIVE_STALLED_MS, liveBody, liveFrames, type LiveSlots, type LiveStats } from "./live-stream.ts";
 import { CANONICAL_CURSOR_PREFIX, canonicalEventPage, type CanonicalEventsDeps } from "./canonical-events.ts";
 import { AnalysisReadError, admitResponse, assembleAnalyses, type AdmitRpc, type ReadRpc } from "../session-analysis/read.ts";
@@ -398,7 +399,9 @@ export interface ReadApiDeps {
    * events, read from its canonical S3 manifests as they advance. The self-host service always wires
    * it when it has a Locker; absent = 501 `live_not_configured`.
    */
-  live?: { tail(identity: CanonicalIdentity, maxContent?: number): LiveTail; slots: LiveSlots; stalledMs?: number };
+  live?: { tail(identity: CanonicalIdentity, maxContent?: number): LiveTail; slots: LiveSlots; stalledMs?: number;
+    /** GET /v1/sessions/:sessionId/records (session-records.ts), for the user who uploaded the session. Absent = 501. */
+    records?(identity: CanonicalIdentity, userId: string): SessionRecords };
   /**
    * READ_API_CANONICAL_EVENTS_HOSTED=true (exactly "true", the hosted Worker only): GET
    * /v1/sessions/:sessionId/events serves a session older than `completeSinceMs` from the
@@ -558,6 +561,8 @@ export const EVENTS_MAX_LIMIT = 1000;
 export const SEARCH_MAX_LIMIT = 100;
 export const MAX_Q_CHARS = 500;
 const MAX_ID_CHARS = 512;
+/** One page of /records reads a few MiB of stored chunks. */
+const RECORDS_DEADLINE_MS = 20_000;
 
 /**
  * The terminal-page signal for a search cursor page that reached the history
@@ -1344,6 +1349,44 @@ export function createReadApi(deps: ReadApiDeps) {
     }
   });
 
+  /** The session's stored records, to continue it on another computer. Only for the user who uploaded them. */
+  app.get("/v1/sessions/:sessionId/records", async (c) => {
+    try {
+      const identity = c.get("identity");
+      attestWorkspace(c, identity);
+      rejectUnsupported(c);
+      const sessionId = c.req.param("sessionId");
+      if (!sessionId || sessionId.length > MAX_ID_CHARS) throw bad("sessionId is not valid");
+      const source = single(c, "source");
+      if (!source || !HARNESS_NAME.test(source)) throw bad("source is required");
+      const cursor = single(c, "cursor") || undefined;
+      if (!deps.live?.records) throw unsupported("records_not_configured");
+      requireCanary(identity, "records");
+      const notOwner = () => new HttpError(403, "forbidden", "only the session's owner can download it", "not_session_owner");
+      if (!identity.userId) throw notOwner();
+      const key = { orgId: identity.orgId, workspaceId: identity.workspaceId, source, sessionId };
+      const gone = () => new HttpError(404, "not_found", "Session not found");
+      const erased = async () => (await deps.liveness.erased(key.orgId, key.workspaceId, [{ source, sessionId }])).has(keyOf({ source, sessionId })) ||
+        (deps.operatorErased ? await deps.operatorErased(key) : false);
+      if (await erased()) throw gone();
+      let page;
+      try { page = await deps.live.records(key, identity.userId).page(AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(RECORDS_DEADLINE_MS)]), cursor); }
+      catch (error) {
+        if (error instanceof NotSessionOwner) throw notOwner();
+        if (error instanceof CanonicalReadError && error.status === 400) throw bad("records cursor is not valid");
+        if (error instanceof CanonicalReadError && error.status === 501) throw unsupported(error.reason);
+        if (error instanceof LiveResync) throw new HttpError(409, "records_changed", "the session changed; start the download again", error.reason);
+        throw error;
+      }
+      // Asked again: an erase that landed while the page was read keeps it from leaving.
+      if (!page || await erased()) throw gone();
+      c.header("Cache-Control", "private, no-store");
+      return c.body(recordsJson({ sessionId, source, ...page, correlationId: c.get("correlationId") }), 200, { "Content-Type": "application/json" });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
   app.get("/v1/events", async (c) => {
     let partialRetryable = false;
     try {
@@ -1470,7 +1513,7 @@ export function createReadApi(deps: ReadApiDeps) {
   }
 
   /** The P3 canary allowlist (READ_API_DIRECTORY_WORKSPACES), shared by the directory and timing routes. */
-  function requireCanary(identity: VerifiedIdentity, route: "directory" | "timing" | "turns" | "analysis" | "output" | "digest" | "coordination" | "catalog" | "login" | "summary" | "relayfacts" | "live"): void {
+  function requireCanary(identity: VerifiedIdentity, route: "directory" | "timing" | "turns" | "analysis" | "output" | "digest" | "coordination" | "catalog" | "login" | "summary" | "relayfacts" | "live" | "records"): void {
     const allowed = deps.directoryWorkspaces;
     if (!allowed || (allowed !== "*" && !allowed.has(identity.workspaceId))) throw unsupported(`${route}_workspace_not_enabled`);
   }

@@ -49,6 +49,24 @@ for itself, because one Worker request cannot wait on another's read.
 A proxy in front must not buffer the response (`X-Accel-Buffering: no` is set) and must allow an
 idle time above 10 seconds.
 
+## `GET /v1/sessions/:sessionId/records`
+
+The session's stored records, so its owner can continue it on another computer. `/events` is for viewers: there
+a tool call is its name and target. Here it has its id and full arguments, as ingest stored them after
+scrubbing. Query: `workspace` and `source` (required), `cursor`. The answer is
+`{ sessionId, source, records, nextCursor }`, where a record is `machineId`, `kind`, `originId`, `recordId`,
+`revision`, `operation`, `receivedAt` and `payload`.
+
+- **Only the uploader:** a workspace member who can watch the session gets 403 `not_session_owner`. So does
+  everyone when another user uploaded one of its copies.
+- **Kinds:** `session`, `session_event` and `tool_call`.
+- **The client folds:** records come in upload order with every revision and delete. Keep the newest revision
+  of each (`originId`, `recordId`), and drop it when that one is a delete.
+- **Pages:** up to 4 MiB or 256 uploads each. The first page fixes what is read, so uploads made during the
+  download are not in it. 409 `records_changed` means start again without the cursor.
+- **Availability:** wherever the live stream is served (501 elsewhere). A session with migrated legacy
+  records answers 501 `records_legacy_evidence`.
+
 ## When access ends
 
 A stream lasts at most 30 seconds, and a reconnect runs every check again. While it is open, the live

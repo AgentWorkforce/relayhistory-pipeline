@@ -122,6 +122,7 @@ import { AnalysisResultError } from "../../../src/session-analysis/results.ts";
 import { canonicalSnapshot, CanonicalReadError, type CanonicalDeps } from "../../../src/session-read-api/canonical.ts";
 import { LiveSlots } from "../../../src/session-read-api/live-stream.ts";
 import { LiveTail, sharedManifests } from "../../../src/session-read-api/live-tail.ts";
+import { SessionRecords } from "../../../src/session-read-api/session-records.ts";
 import type { CanonicalEventsDeps } from "../../../src/session-read-api/canonical-events.ts";
 import { sqlCanonicalPointers } from "../../../src/session-read-api/session-timing-source.ts";
 import { sqlSessionHarnesses } from "../../../src/session-read-api/session-turns-source.ts";
@@ -923,6 +924,7 @@ export function liveDeps(env: Env, run: Parameters<typeof sqlCanonicalPointers>[
     slots: LIVE_SLOTS,
     tail: (identity, maxContent) => new LiveTail({ canonical, manifests: sharedManifests(canonical(new AbortController().signal)),
       originLabels: exactTrueFlag(env.MESSAGE_ORIGIN_LABELS_ENABLED) }, identity, maxContent),
+    records: (identity, userId) => new SessionRecords({ canonical, manifests: sharedManifests(canonical(new AbortController().signal)) }, identity, userId),
   };
 }
 

@@ -1280,9 +1280,9 @@ describe("live session stream (GET /v1/sessions/:id/live)", () => {
       if (!found) return new Response(null, { status: 404 });
       return new Response(request.method === "HEAD" ? null : found, { headers: { "content-length": String(found.length), etag: `"${await sha256Hex(found)}"`, "last-modified": new Date(at).toUTCString() } });
     }) as typeof fetch;
-    const open = async (over: Partial<Env> = {}, workspace = t.ws) => {
+    const open = async (over: Partial<Env> = {}, workspace = t.ws, route = "live", as = t) => {
       const ctx = createExecutionContext();
-      const response = await handle(new Request(`${ORIGIN}/v1/sessions/s-1/live?workspace=${workspace}&source=claude`, { headers: { authorization: `Bearer ${await token(t)}` } }),
+      const response = await handle(new Request(`${ORIGIN}/v1/sessions/s-1/${route}?workspace=${workspace}&source=claude`, { headers: { authorization: `Bearer ${await token(as)}` } }),
         { ...E, ...RAW, READ_API_DIRECTORY_WORKSPACES: t.ws, ...over }, ctx, { connect, fetcher });
       return { response, ctx };
     };
@@ -1327,6 +1327,27 @@ describe("live session stream (GET /v1/sessions/:id/live)", () => {
     await frames.cancel();
     await waitOnExecutionContext(ctx);
     expect(s.state.ended).toBe(1);
+  });
+
+  test("GET /v1/sessions/:id/records: the uploader gets the stored records, a colleague in the workspace does not", async () => {
+    const t = tenant(), s = session(t);
+    await s.upload("first message"); await s.upload("second message"); // the index row is still at the first upload
+    const own = await s.open({}, t.ws, "records");
+    expect(own.response.status).toBe(200);
+    const body = await own.response.json() as { records: Array<{ recordId: string; payload: { text: string } }>; nextCursor: string | null };
+    expect(body.records.map((r) => [r.recordId, r.payload.text])).toEqual([["r0", "first message"], ["r1", "second message"]]);
+    expect(body.nextCursor).toBeNull();
+    await waitOnExecutionContext(own.ctx);
+    expect(s.state.ended).toBe(s.state.connects);
+    for (const [over, as, status, reason] of [[{}, { ...t, user: "colleague" }, 403, "not_session_owner"], [{ READ_API_RAW_STORE_OTHER_READS: "off" }, t, 501, "records_not_configured"]] as Array<[Partial<Env>, Tenant, number, string]>) {
+      const other = session(t);
+      await other.upload("first message");
+      const { response, ctx } = await other.open(over, t.ws, "records", as);
+      const text = await response.text();
+      expect([response.status, text.includes(reason), text.includes("first message")]).toEqual([status, true, false]);
+      await waitOnExecutionContext(ctx);
+      expect(other.state.ended).toBe(other.state.connects);
+    }
   });
 
   test("no raw store, a workspace off the allowlist, and another tenant's workspace are refused, each closing its client", async () => {

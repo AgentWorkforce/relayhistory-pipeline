@@ -94,6 +94,7 @@ import { sqlSessionHarnesses } from "./session-turns-source.ts";
 import { exactTrueFlag } from "./config.ts";
 import { LiveSlots } from "./live-stream.ts";
 import { LiveTail, sharedManifests } from "./live-tail.ts";
+import { SessionRecords } from "./session-records.ts";
 import type { TimingDeps, TurnsDeps } from "./app.ts";
 import type { CatalogDeps } from "./selfhost.ts";
 import { log } from "../shared/log.ts";
@@ -279,7 +280,8 @@ export async function serviceCanonicalDeps(
       return shareFenced(deps(AbortSignal.timeout(fenceMs)).store, prefix.PIPELINE_KEY_PREFIX!, key);
     } } : {}),
     events: { source, ...deadline },
-    live: { tail: (identity, maxContent) => new LiveTail({ canonical: deps, manifests, originLabels: exactTrueFlag(env.MESSAGE_ORIGIN_LABELS_ENABLED) }, identity, maxContent), slots: new LiveSlots() },
+    live: { tail: (identity, maxContent) => new LiveTail({ canonical: deps, manifests, originLabels: exactTrueFlag(env.MESSAGE_ORIGIN_LABELS_ENABLED) }, identity, maxContent), slots: new LiveSlots(),
+      records: (identity, userId) => new SessionRecords({ canonical: deps, manifests }, identity, userId) },
     timing: { state: pointers.state, source, assumeNoTurns: env.READ_API_TIMING_ASSUME_NO_TURNS?.trim() === "true", ...deadline },
     turns: { harnesses: sqlSessionHarnesses(run), source, assumeNoLegacy: env.READ_API_TURNS_ASSUME_NO_LEGACY === "true", ...deadline },
     catalog: { state: pointers.state, source, ...deadline },
