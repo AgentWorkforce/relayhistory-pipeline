@@ -308,6 +308,7 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
   const deliver: DeliverDeps = {
     ledger,
     // Every admission mode delivers through these deps, so the indexer hears of each stored session at once.
+    // After the commit and never awaited: on the S3 ledger too, no admission depends on SQL.
     advanced: manifestAdvancedNotifier(parts.run),
     ...(withSessionWrites ? { withSessionWrites } : {}),
     acceptanceMode: "canonical",

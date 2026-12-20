@@ -6,11 +6,15 @@
  * manifest under its session lock like any other event, so a lost, repeated or forged
  * notification can cost a little work but cannot change what is indexed. The scheduled scan
  * stays the authority and finds whatever a hint missed. No table, grant or migration.
+ *
+ * With INGEST_LEDGER=s3 this is the only statement an admission sends to Postgres. It goes out
+ * after the commit and nothing waits for it, so uploads are accepted the same with Postgres down.
  */
 import pg, { type ClientConfig } from "pg";
 import { log, errorFields } from "./log.ts";
 
 export const MANIFEST_ADVANCED_CHANNEL = "sessions_manifest_advanced";
+export const MANIFEST_ADVANCED_SQL = "SELECT pg_notify($1, k) FROM unnest($2::text[]) AS k";
 /** NOTIFY refuses payloads of 8000 bytes or more. */
 const MAX_PAYLOAD_BYTES = 7_900;
 const MAX_WAITING = 1_000;
@@ -27,7 +31,7 @@ export function manifestAdvancedNotifier(run: Run): (keys: readonly string[]) =>
       while (waiting.size > 0) {
         const keys = [...waiting].slice(0, 100);
         for (const key of keys) waiting.delete(key);
-        try { await run("SELECT pg_notify($1, k) FROM unnest($2::text[]) AS k", [MANIFEST_ADVANCED_CHANNEL, keys]); }
+        try { await run(MANIFEST_ADVANCED_SQL, [MANIFEST_ADVANCED_CHANNEL, keys]); }
         catch (error) { log.warn("manifest advance hint not sent", { count: keys.length, ...errorFields(error) }); }
       }
     } finally { sending = false; }

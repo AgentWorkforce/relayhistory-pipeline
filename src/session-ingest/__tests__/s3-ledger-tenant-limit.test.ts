@@ -20,6 +20,7 @@ import { selfhostIngestRuntime } from "../selfhost-server.ts";
 import { uploadAdmissionStatus, uploadDirectConfig, uploadStatusKey } from "../upload-admission.ts";
 import { encodeUploadWitness, parseUploadKey, parseUploadWitnessKey, uploadKeyPrefix, uploadObjectKey, uploadObjectSha256Hex } from "../upload-inbox-contract.ts";
 import { deliveryAccount, prepareDelivery } from "../vendor/delivery/prepare.ts";
+import { MANIFEST_ADVANCED_SQL } from "../../shared/manifest-advance.ts";
 import { TENANT, batch, record, scratchStore } from "./support.ts";
 
 const V = JSON.parse(readFileSync(join(import.meta.dir, "../../../docs/contracts/relay-upload-inbox-v1.vectors.json"), "utf8"));
@@ -71,11 +72,13 @@ function edge(opts: { admission?: { mode: "async"; concurrency: number; scanInte
   /** INGEST_S3_TENANT_LIMIT: on ({}, or with asyncMaxPerOrg) by default here; null = off. */
   limit?: { asyncMaxPerOrg?: number } | null; maxPerUser?: number;
   /** Share another edge's store (a second process: its consumer has none of the first one's notify hints). */
-  base?: ObjectStore; userHintMax?: number; learnedUserMax?: number; onePerReceiptMaxWaitMs?: number }) {
+  base?: ObjectStore; hangSql?: true; userHintMax?: number; learnedUserMax?: number; onePerReceiptMaxWaitMs?: number }) {
   const s = opts.base ? { store: opts.base, done: () => {} } : scratchStore();
   cleanups.push(s.done);
   const g = gatedStore(s.store);
   const sql: string[] = [];
+  /** The indexer hint (manifest-advance.ts): the one statement allowed here, sent after a commit. It fails too. */
+  let hints = 0;
   const logged: Record<string, unknown>[] = [];
   let clock = T0;
   let consumer: SelfhostAdmissionConsumer | undefined;
@@ -84,7 +87,7 @@ function edge(opts: { admission?: { mode: "async"; concurrency: number; scanInte
     ...(opts.limit === null ? {} : { s3TenantLimit: opts.limit ?? {} }),
     ...(opts.admission ? { admission: opts.admission } : {}),
     ...(opts.direct ? { uploadDirect: { config: uploadDirectConfig({ HISTORY_UPLOAD_DIRECT: "on" }), witnessKey: WITNESS_KEY, scanBatch: 16 } } : {}),
-  }, { run: (async (text: string) => { sql.push(text); throw new Error("SQL runner called on the S3 ledger path"); }) as never, store: g.store,
+  }, { run: (async (text: string) => { if (text === MANIFEST_ADVANCED_SQL) hints++; else sql.push(text); if (opts.hangSql) await new Promise(() => {}); throw new Error("SQL runner called on the S3 ledger path"); }) as never, store: g.store,
     verify: async () => { throw new Error("unused"); }, ready: async () => true, close: async () => {} },
   { startConsumer: false, nowMs: () => clock, onConsumer: (c) => { consumer = c; }, ...(opts.userHintMax !== undefined ? { userHintMax: opts.userHintMax } : {}),
     ...(opts.learnedUserMax !== undefined ? { learnedUserMax: opts.learnedUserMax } : {}),
@@ -98,7 +101,7 @@ function edge(opts: { admission?: { mode: "async"; concurrency: number; scanInte
     runtime.bind(request, identity);
     return runtime.app.fetch(request);
   };
-  return { ...g, base: s.store, sql, logged, post, consumer: () => consumer!, advance: (ms: number) => { clock += ms; } };
+  return { ...g, base: s.store, sql, hints: () => hints, logged, post, consumer: () => consumer!, advance: (ms: number) => { clock += ms; } };
 }
 
 describe("INGEST_LEDGER=s3, synchronous POST /v1/delivery/batches at the tenant cap", () => {
@@ -121,6 +124,15 @@ describe("INGEST_LEDGER=s3, synchronous POST /v1/delivery/batches at the tenant 
     const retried = await e.post("batch-2", "r2");
     expect(retried.status).toBe(200);
     expect(await json(e.base, s3LedgerKeys(ROOT, TENANT).batch("origin-1", "batch-2"))).toMatchObject({ state: "committed" });
+    expect(e.sql).toEqual([]);
+  });
+
+  test("Postgres hanging delays no upload: each is committed while the indexer hint is still waiting", async () => {
+    const e = edge({ hangSql: true });
+    await writeAuthority(e.base);
+    for (const n of [1, 2, 3]) expect((await e.post(`batch-${n}`, `r${n}`)).status).toBe(200);
+    expect(await json(e.base, s3LedgerKeys(ROOT, TENANT).batch("origin-1", "batch-3"))).toMatchObject({ state: "committed" });
+    expect(e.hints()).toBe(1); // one statement in flight, never one per upload
     expect(e.sql).toEqual([]);
   });
 
