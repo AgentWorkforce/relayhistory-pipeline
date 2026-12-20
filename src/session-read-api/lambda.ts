@@ -121,7 +121,7 @@ import {
 } from "./config.ts";
 import { sqlSessionIntel } from "./session-intel-workspace.ts";
 import { sqlWorkGroups } from "./work-groups.ts";
-import { sqlSessionVisibility } from "./session-visibility.ts";
+import { SESSION_VISIBILITY_PATH, sqlSessionVisibility } from "./session-visibility.ts";
 import { parseAdvisoryNotifyRows, READ_API_ADVISORY_NOTIFY_ROWS } from "./advisory-priority.ts";
 import { poolTenantRunner, READ_POOL_CONNECT_MS, READ_POOL_STATEMENT_MS, sqlLiveness, sqlOperatorErased, type SqlQuery } from "./liveness.ts";
 import { ERASE_FENCE_FLAG, eraseRuntimeFlag } from "../session-erase/flags.ts";
@@ -975,14 +975,11 @@ export interface FunctionUrlResult {
 
 /** The one write route (lane F1): POST /v1/sessions/:id/analysis, empty body. */
 export const ANALYSIS_POST_PATH = /^\/v1\/sessions\/[^/]+\/analysis$/u;
-/** Caller-scoped relay_tasks visibility batch; the app owns its exact JSON/body limit. */
-export const SESSION_VISIBILITY_POST_PATH = "/v1/sessions/visibility";
-
 /** Function URL event → fetch Request → app → Function URL result. GET plus the two exact POST surfaces. */
 export async function handleUrlEvent(app: { fetch(req: Request): Response | Promise<Response> }, event: FunctionUrlEvent): Promise<FunctionUrlResult> {
   const method = event.requestContext.http.method.toUpperCase();
   const analysisPost = method === "POST" && ANALYSIS_POST_PATH.test(event.rawPath);
-  const visibilityPost = method === "POST" && event.rawPath === SESSION_VISIBILITY_POST_PATH;
+  const visibilityPost = method === "POST" && event.rawPath === SESSION_VISIBILITY_PATH;
   if (method !== "GET" && !analysisPost && !visibilityPost) return { statusCode: 405, headers: { "content-type": "application/json", allow: "GET" }, body: JSON.stringify({ error: { code: "method_not_allowed", message: "GET only" } }) };
   // No caller-controlled transcript, tenant, model or version enters an admission (Cloud's rule).
   if (analysisPost && event.body) return { statusCode: 400, headers: { "content-type": "application/json" }, body: JSON.stringify({ error: { code: "bad_request", message: "Request body is not accepted" } }) };

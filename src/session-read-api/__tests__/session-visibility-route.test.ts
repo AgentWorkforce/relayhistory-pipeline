@@ -30,6 +30,7 @@ function api(opts: {
   canary?: ReadonlySet<string> | "*";
   workspaces?: ReadonlySet<string> | "*";
   log?: (fields: Record<string, unknown>) => void;
+  operatorErased?: (key: { orgId: string; workspaceId: string; source: string; sessionId: string }) => Promise<boolean>;
 } = {}) {
   const source = opts.source ?? memorySource().source;
   return createReadApi({
@@ -44,6 +45,7 @@ function api(opts: {
       workspaces: opts.workspaces ?? new Set([ID.workspaceId]),
     } }),
     ...(opts.log ? { log: opts.log } : {}),
+    ...(opts.operatorErased ? { operatorErased: opts.operatorErased } : {}),
   });
 }
 
@@ -98,6 +100,16 @@ describe("POST /v1/sessions/visibility", () => {
     const result = await post(api({ enabled: true, source: memory.source }), { workspace: ID.workspaceId, sessions: [] });
     expect([result.response.status, result.body]).toEqual([200, { visible: [] }]);
     expect(memory.calls).toEqual([]);
+  });
+
+  test("the operator-erasure middleware never treats the literal visibility path as a session id", async () => {
+    const erased: Array<{ source: string; sessionId: string }> = [];
+    const result = await post(api({
+      enabled: true,
+      operatorErased: async ({ source, sessionId }) => { erased.push({ source, sessionId }); return false; },
+    }), { workspace: ID.workspaceId, sessions: [ref("codex", "visible")] });
+    expect([result.response.status, result.body]).toEqual([200, { visible: [ref("codex", "visible")] }]);
+    expect(erased).toEqual([]);
   });
 
   test("strictly rejects malformed, oversized and extended bodies", async () => {

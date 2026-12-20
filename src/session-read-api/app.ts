@@ -122,6 +122,7 @@ import {
 import {
   SESSION_VISIBILITY_BODY_MAX_BYTES,
   SESSION_VISIBILITY_MAX_REFS,
+  SESSION_VISIBILITY_PATH,
   type SessionVisibilityRef,
   type SessionVisibilitySource,
 } from "./session-visibility.ts";
@@ -951,6 +952,9 @@ export function createReadApi(deps: ReadApiDeps) {
     ...(deps.laggingMaxAgeMs !== undefined ? { laggingMaxAgeMs: deps.laggingMaxAgeMs } : {}) });
 
   if (deps.operatorErased) app.use("/v1/sessions/:sessionId/*", async (c, next) => {
+    // The batched visibility route is a literal sub-path, not a session id. Its SQL boundary applies
+    // erasure fences to every requested key after the route's own body workspace and control gates.
+    if (c.req.path === SESSION_VISIBILITY_PATH) return next();
     // The workspace-wide summary search is a literal sub-path, not a session: never treat "summaries" as a
     // session id here (no fence lookup, and no attestation ahead of the route's own flag check).
     if (c.req.path === SUMMARY_SEARCH_PATH) return next();
@@ -2861,7 +2865,7 @@ export function createReadApi(deps: ReadApiDeps) {
 
   /** Exact, caller-scoped batch visibility for relay_tasks. Hidden rows are never described or echoed. */
   app.post(
-    "/v1/sessions/visibility",
+    SESSION_VISIBILITY_PATH,
     bodyLimit({
       maxSize: SESSION_VISIBILITY_BODY_MAX_BYTES,
       onError: (c) => c.json({ error: { code: "body_too_large", message: "body is too large" }, correlationId: c.get("correlationId") }, 413),
