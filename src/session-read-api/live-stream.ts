@@ -152,21 +152,23 @@ export function liveBody(generator: AsyncGenerator<string>, close: () => void): 
   }, { highWaterMark: 0 });
 }
 
-/** Bounds open streams, each of which holds a window of up to about 1 MiB; a refused one falls back to polling. */
+/**
+ * Bounds open streams, each of which holds a window of up to about 1 MiB; a refused one falls back to polling.
+ * A slot is a lease a little longer than any stream lives: a Worker request that is killed releases nothing.
+ */
 export class LiveSlots {
-  private total = 0;
-  private readonly users = new Map<string, number>();
-  constructor(private readonly max = 256, private readonly perUser = 32) {}
+  private readonly open = new Map<symbol, { user: string; until: number }>();
+  constructor(private readonly max = 256, private readonly perUser = 32, private readonly now: () => number = Date.now) {}
   take(user: string): (() => void) | null {
-    const held = this.users.get(user) ?? 0;
-    if (this.total >= this.max || held >= this.perUser) return null;
-    this.total++; this.users.set(user, held + 1);
-    let open = true;
-    return () => {
-      if (!open) return;
-      open = false; this.total--;
-      const left = this.users.get(user)! - 1;
-      if (left > 0) this.users.set(user, left); else this.users.delete(user);
-    };
+    const at = this.now();
+    let held = 0;
+    for (const [id, slot] of this.open) {
+      if (slot.until <= at) this.open.delete(id);
+      else if (slot.user === user) held++;
+    }
+    if (this.open.size >= this.max || held >= this.perUser) return null;
+    const id = Symbol();
+    this.open.set(id, { user, until: at + LIVE_STALLED_MS + 5_000 });
+    return () => { this.open.delete(id); };
   }
 }

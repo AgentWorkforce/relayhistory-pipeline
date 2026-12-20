@@ -12,8 +12,8 @@ can only show what is durably stored.
 1. The read API checks the manifest's ETag (every 150 ms while the session moves, 500 ms after a
    minute of quiet, 1 s after ten). Viewers of one session share the check.
 2. When it changes, only the new chunks are read and projected with the same code as `/events`.
-3. A bounded window of recent records (up to 1 MiB when the stream opens, 256 to 512 KiB while it
-   follows) is projected before and after. The difference is what the viewer gets: new, revised and
+3. A bounded window of recent records (up to 1 MiB or 128 uploads when the stream opens, 256 to
+   512 KiB while it follows) is projected before and after. The difference is what the viewer gets: new, revised and
    removed events.
 
 Anything that cannot be answered exactly this way ends in a `resync`, never in a guess.
@@ -39,10 +39,12 @@ written, for measuring latency; it is null on the opening frame.
 | 404 | not found, not visible, or not indexed yet (`Retry-After: 1`) |
 | 409 `live_resync` | the cursor no longer fits; open again without it |
 | 501 | this deployment or workspace has no live stream; use `/events` |
-| 503 `live_busy` | too many open streams (256 per process, 32 per user); use `/events` |
+| 503 `live_busy` | too many open streams (256 per process and 32 per user; hosted, 32 per isolate and 8 per user); use `/events` |
 
 The stream is on wherever the self-host service has a canonical store, for the workspaces in
-`READ_API_DIRECTORY_WORKSPACES`. The hosted read Worker does not serve it yet.
+`READ_API_DIRECTORY_WORKSPACES`. The hosted read Worker serves it the same way wherever its raw store
+is configured and `READ_API_RAW_STORE_OTHER_READS` is not `off`. There each stream checks the manifest
+for itself, because one Worker request cannot wait on another's read.
 
 A proxy in front must not buffer the response (`X-Accel-Buffering: no` is set) and must allow an
 idle time above 10 seconds.
@@ -52,7 +54,15 @@ idle time above 10 seconds.
 A stream lasts at most 30 seconds, and a reconnect runs every check again. While it is open, the live
 pointer of every machine the content came from, the erasure fences and the operator fence are read again
 right before each frame with content, and every 5 seconds in between. If any of them changed, the frame
-is not sent and the stream ends with a `resync`.
+is not sent and the stream ends with a `resync`. A revoked token can stay accepted for as long as its
+introspection is cached (up to 60 seconds) plus one stream, so about 90 seconds at worst.
+
+## Long sessions
+
+Every upload adds one chunk, and about 400 bytes to the manifest, which is written whole each time.
+Session reads accept a manifest of up to 4 MiB, about 10,000 uploads to one session from one machine;
+past that the session's canonical reads, this stream included, are refused. Nothing merges old chunks
+yet. A resume that is more than 512 uploads behind is a `resync`.
 
 ## New sessions
 
