@@ -50,9 +50,9 @@ idle time above 10 seconds.
 ## When access ends
 
 A stream lasts at most 30 seconds, and a reconnect runs every check again. While it is open, the live
-pointer, the erasure fences and the operator fence are read again every 5 seconds, and always after
-new objects are read and before their content is sent. A revoked token can stay accepted for as long
-as its introspection is cached (up to 60 seconds) plus one stream, so about 90 seconds at worst.
+pointer of every machine the content came from, the erasure fences and the operator fence are read again
+right before each frame with content, and every 5 seconds in between. If any of them changed, the frame
+is not sent and the stream ends with a `resync`.
 
 ## New sessions
 
