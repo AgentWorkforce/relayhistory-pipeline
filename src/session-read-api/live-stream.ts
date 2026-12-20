@@ -1,0 +1,153 @@
+/**
+ * GET /v1/sessions/:sessionId/live: server-sent events over a LiveTail.
+ *
+ *   ready   {sessionId, source, complete}         the stream is open
+ *   events  {events, removed, cursor?, storedAt}  merge by (machineId, source, kind, eventId)
+ *   resync  {reason}                              drop the cursor, reload from /events
+ *   end     {reason, cursor}                      reconnect now with `cursor`
+ *
+ * `cursor` is only on the last frame of an advance, so a client that resumes from
+ * the last one it saw can repeat events but never miss one. `complete: true` means
+ * the first advance carried the whole session; otherwise older events come from
+ * /events, and the client merges the two by the same key.
+ *
+ * A stream is short (LIVE_MAX_MS): reconnecting runs the whole bearer, workspace
+ * and proxy visibility check again, so no grant outlives it by more than that.
+ * Within it, the live pointer, the erasure fences and the operator fence are read
+ * again after the objects and before any content leaves.
+ */
+import type { CanonicalIdentity } from "./canonical.ts";
+import { CanonicalReadError } from "./canonical.ts";
+import { LiveResync, LiveTail, type LiveAdvance } from "./live-tail.ts";
+
+export const LIVE_MAX_MS = 30_000;
+export const LIVE_REFRESH_MS = 5_000;
+export const LIVE_HEARTBEAT_MS = 10_000;
+const FRAME_CHARS = 256 * 1024;
+const READ_MS = 5_000;
+
+/** How soon to look again: fast while the session is moving, slower once it goes quiet. */
+export function livePollMs(quietMs: number): number {
+  return quietMs < 60_000 ? 150 : quietMs < 600_000 ? 500 : 1_000;
+}
+
+export interface LiveStreamOptions {
+  tail: LiveTail;
+  identity: CanonicalIdentity;
+  cursor?: string;
+  /** False: the session was erased or fenced since the request was authorized. */
+  allowed: () => Promise<boolean>;
+  signal: AbortSignal;
+  maxMs?: number;
+  refreshMs?: number;
+  pollMs?: (quietMs: number) => number;
+  now?: () => number;
+}
+
+/** What the request line records: counts and timings only. */
+export interface LiveStats { frames: number; events: number; lagMs: number[]; reason: string }
+
+const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+    const timer = setTimeout(done, ms);
+    if (signal.aborted) done(); else signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+function* frames(advance: LiveAdvance, cursor: string): Generator<string> {
+  const storedAt = advance.storedAtMs === null ? null : new Date(advance.storedAtMs).toISOString();
+  let batch: unknown[] = [], chars = 0;
+  for (const event of advance.events) {
+    const length = JSON.stringify(event).length;
+    if (batch.length && chars + length > FRAME_CHARS) {
+      yield frame("events", { events: batch, removed: [], storedAt });
+      batch = []; chars = 0;
+    }
+    batch.push(event); chars += length;
+  }
+  yield frame("events", { events: batch, removed: advance.removed, cursor, storedAt });
+}
+
+/** `first` is the opening advance: the route reads it before answering, so a refusal is still an HTTP status. */
+export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance, stats: LiveStats): AsyncGenerator<string> {
+  const { tail, identity, signal } = options;
+  const now = options.now ?? Date.now, pollMs = options.pollMs ?? livePollMs;
+  const opened = now(), refreshMs = options.refreshMs ?? LIVE_REFRESH_MS;
+  let movedAt = opened, refreshedAt = opened, sentAt = opened;
+  const deadline = () => AbortSignal.any([signal, AbortSignal.timeout(READ_MS)]);
+  const emit = function* (advance: LiveAdvance) {
+    stats.frames++; stats.events += advance.events.length;
+    if (advance.storedAtMs !== null && stats.lagMs.length < 256) stats.lagMs.push(Math.max(0, now() - advance.storedAtMs));
+    yield* frames(advance, tail.cursor());
+  };
+  try {
+    yield frame("ready", { sessionId: identity.sessionId, source: identity.source, complete: tail.complete });
+    // The opening snapshot's age says nothing about latency: it is as old as the session's last activity.
+    yield* emit({ ...first, storedAtMs: options.cursor === undefined ? null : first.storedAtMs });
+    while (!signal.aborted) {
+      if (now() - opened >= (options.maxMs ?? LIVE_MAX_MS)) {
+        stats.reason = "renew";
+        yield frame("end", { reason: "renew", cursor: tail.cursor() });
+        return;
+      }
+      await sleep(pollMs(now() - movedAt), signal);
+      if (signal.aborted) break;
+      if (now() - refreshedAt >= refreshMs) {
+        if (!(await tail.refresh(deadline())) || !(await options.allowed())) throw new LiveResync("not_available");
+        refreshedAt = now();
+      }
+      const advance = await tail.poll(deadline());
+      if (!advance) {
+        if (now() - sentAt >= LIVE_HEARTBEAT_MS) { sentAt = now(); yield ": keep-alive\n\n"; }
+        continue;
+      }
+      // An erasure or fence that committed during the object read wins before any content leaves.
+      if (!(await tail.refresh(deadline())) || !(await options.allowed())) throw new LiveResync("not_available");
+      refreshedAt = movedAt = sentAt = now();
+      yield* emit(advance);
+    }
+    stats.reason = "closed";
+  } catch (error) {
+    if (signal.aborted) { stats.reason = "closed"; return; }
+    stats.reason = error instanceof LiveResync || error instanceof CanonicalReadError ? error.reason : "unavailable";
+    // Nothing was sent past the last cursor, so a failed read is resumable; a resync is not.
+    if (error instanceof LiveResync || error instanceof CanonicalReadError) yield frame("resync", { reason: stats.reason });
+    else yield frame("end", { reason: "unavailable" });
+  }
+}
+
+/** Pulled one frame at a time: a slow reader stops the tail instead of filling memory. */
+export function liveBody(generator: AsyncGenerator<string>, close: () => void): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const next = await generator.next();
+        if (next.done) { close(); controller.close(); } else controller.enqueue(encoder.encode(next.value));
+      } catch (error) { close(); controller.error(error); }
+    },
+    cancel() { close(); },
+  }, { highWaterMark: 0 });
+}
+
+/** Bounds open streams; a refused one falls back to polling. */
+export class LiveSlots {
+  private total = 0;
+  private readonly users = new Map<string, number>();
+  constructor(private readonly max = 1000, private readonly perUser = 32) {}
+  take(user: string): (() => void) | null {
+    const held = this.users.get(user) ?? 0;
+    if (this.total >= this.max || held >= this.perUser) return null;
+    this.total++; this.users.set(user, held + 1);
+    let open = true;
+    return () => {
+      if (!open) return;
+      open = false; this.total--;
+      const left = this.users.get(user)! - 1;
+      if (left > 0) this.users.set(user, left); else this.users.delete(user);
+    };
+  }
+}

@@ -22,7 +22,7 @@
  * other request body is drained, never read.
  */
 import { readerMaxRuleset } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
-import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Hono } from "hono";
 import { errorFields, log } from "../shared/log.ts";
@@ -133,6 +133,29 @@ function readCappedBody(req: IncomingMessage, cap: number): Promise<Buffer | "to
 }
 
 /**
+ * Copies a response body at the client's pace. A client that leaves cancels the body at once
+ * (a live stream would otherwise go on reading for nobody), and a slow one pauses it.
+ */
+async function writeBody(res: ServerResponse, body: ReadableStream<Uint8Array>): Promise<void> {
+  const reader = body.getReader();
+  const gone = () => { void reader.cancel().catch(() => {}); };
+  res.once("close", gone);
+  try {
+    if (res.destroyed) gone();
+    res.flushHeaders();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      if (!res.write(value) && !res.destroyed)
+        await new Promise<void>((resolve) => {
+          const next = () => { res.off("drain", next).off("close", next); resolve(); };
+          res.on("drain", next).on("close", next);
+        });
+    }
+  } finally { res.off("close", gone); }
+}
+
+/**
  * node:http in front of a fetch handler. With `readLoginBody` (the enabled
  * service), only `POST /v1/cli/login` has its body read (buffered, capped at
  * LOGIN_BODY_CAP_BYTES); without it (dormant, the default) and for every other
@@ -170,8 +193,8 @@ export function readApiHttpServer(handler: FetchApp, options: { readLoginBody?: 
         const out: Record<string, string> = {};
         response.headers.forEach((v, k) => (out[k] = v));
         res.writeHead(response.status, out);
-        if (response.body && req.method !== "HEAD")
-          for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) res.write(Buffer.from(chunk));
+        if (response.body && req.method !== "HEAD") await writeBody(res, response.body);
+        else await response.body?.cancel();
         res.end();
       } catch (err) {
         log.error("session read api request crashed", errorFields(err));

@@ -63,6 +63,8 @@ export const ALLOWED_LOG_FIELDS = new Set([
   ...SEARCH_JOBS_RUN_FIELDS,
   // The staged run summary line: the pass was answered from a cached size refusal (search-index.ts StagedRefusals).
   "cached_refusal",
+  // One line per closed live stream (session-read-api/live-stream.ts): counts and store-to-send delay only.
+  "frames", "events", "live_lag_p50_ms", "live_lag_max_ms",
   "service", "deployment", "deployment_id", "stage", "status", "outcome", "attempt",
   "trace_id", "span_id", "traceparent", "session_uuid", "session_uuid_source",
   "tenant_id", "org_id", "workspace_id", "machine_id", "harness", "session_id",

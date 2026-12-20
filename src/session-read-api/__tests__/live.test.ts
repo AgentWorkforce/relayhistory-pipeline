@@ -1,0 +1,290 @@
+/** GET /v1/sessions/:id/live over chunks and manifests the real ingest writer stored (fs object store). */
+import { afterEach, describe, expect, test } from "bun:test";
+import { request as httpRequest } from "node:http";
+import { zstdDecompressSync } from "node:zlib";
+import type { AddressInfo } from "node:net";
+import { createReadApi, type ReadApiDeps } from "../app.ts";
+import type { CanonicalDeps, CanonicalIdentity, CanonicalPointer } from "../canonical.ts";
+import { LiveSlots, liveBody, liveFrames, livePollMs, type LiveStats } from "../live-stream.ts";
+import { LIVE_CURSOR_PREFIX, LiveResync, LiveTail, sharedManifests } from "../live-tail.ts";
+import { readApiHttpServer } from "../server.ts";
+import type { Liveness, ShapedEvent } from "../page.ts";
+import type { SearchServiceBinding } from "../../session-pipeline/search-adapter.ts";
+import { canonicalManifestIdentity } from "../../shared/manifest-identity.ts";
+import { objectKey, readAll, type ManifestV1, type ObjectStore } from "../../shared/vendor.ts";
+import { prepareDelivery } from "../../session-ingest/vendor/delivery/prepare.ts";
+import { writeBatchObjects } from "../../session-ingest/writer.ts";
+import { TENANT, batch, record, scratchStore } from "../../session-ingest/__tests__/support.ts";
+
+const cleanup: Array<() => void> = [];
+afterEach(() => cleanup.splice(0).forEach((f) => f()));
+const ID: CanonicalIdentity = { orgId: TENANT.orgId, workspaceId: TENANT.workspaceId, source: "claude", sessionId: "sess-1" };
+const signal = new AbortController().signal;
+const T0 = 1_761_955_200_000;
+
+async function fixture() {
+  const fs = scratchStore();
+  cleanup.push(fs.done);
+  const reads = { gets: 0, heads: 0 };
+  const store = new Proxy(fs.store, {
+    get(target, name) {
+      const value = Reflect.get(target, name) as unknown;
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        if (name === "getObject") reads.gets++;
+        if (name === "head") reads.heads++;
+        return (value as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    },
+  }) as ObjectStore;
+  let n = 0;
+  const put = async (id: string, text: string, over: Record<string, unknown> = {}, payload: Record<string, unknown> | null = {}) => {
+    const p = await prepareDelivery(TENANT, await batch(
+      [record({ record_id: id, payload: payload === null ? null : { role: "assistant", text, ts_ms: T0 + ++n * 1000, ...payload }, ...over } as never)], { batch_id: `b-${++n}` }));
+    await writeBatchObjects({ store: fs.store, keyRoot: "96bulls", sleep: async () => {} },
+      { orgId: TENANT.orgId, workspaceId: TENANT.workspaceId, userId: TENANT.userId, originId: p.originId, batchDigest: p.batchDigest, records: p.records });
+  };
+  const state = { pointers: [] as CanonicalPointer[], fenced: false, erased: false };
+  const index = async () => {
+    const listed = await fs.store.list(objectKey("96bulls/org-a/v1"));
+    state.pointers = await Promise.all(listed.items.filter((x) => String(x.key).endsWith("manifest.json")).map(async (x) => {
+      const m = JSON.parse(new TextDecoder().decode(await readAll((await fs.store.getObject(x.key)).body))) as ManifestV1;
+      const c = canonicalManifestIdentity(m);
+      return { org_id: ID.orgId, workspace_id: ID.workspaceId, harness: m.session.harness, session_id: c.sessionId, machine_id: c.machineId, user_id: TENANT.userId,
+        storage_provider: "s3", bucket: "fixture", manifest_key: String(x.key), content_sha256: m.raw.content_sha256, raw_format: "ndjson", revision: m.revision, deleted_at: null };
+    }));
+  };
+  const canonical: CanonicalDeps = {
+    pointers: async () => state.pointers, store, provider: "s3", bucket: "fixture",
+    prefix: { PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" },
+    decompress: (b, max) => new Uint8Array(zstdDecompressSync(b, { maxOutputLength: max })),
+  };
+  const manifests = sharedManifests(canonical, 0);
+  const tail = () => new LiveTail({ canonical: () => canonical, manifests }, ID);
+  return { put, index, state, canonical, tail, reads };
+}
+const texts = (events: ShapedEvent[]) => events.map((e) => e.content);
+async function opened(f: Awaited<ReturnType<typeof fixture>>, cursor?: string) {
+  const tail = f.tail();
+  expect(await tail.refresh(signal)).toBe(true);
+  return { tail, first: await tail.open(signal, cursor) };
+}
+
+describe("LiveTail", () => {
+  test("shows a stored chunk before any indexing has caught up, reading only that chunk", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { tail, first } = await opened(f);
+    expect(texts(first.events)).toEqual(["one"]);
+    expect(tail.complete).toBe(true);
+    expect(await tail.poll(signal)).toBeNull();
+    f.reads.gets = 0;
+    await f.put("r2", "two"); // the pointer still names revision 1
+    const next = await tail.poll(signal);
+    expect(texts(next!.events)).toEqual(["two"]);
+    expect(next!.removed).toEqual([]);
+    expect(f.reads.gets).toBe(2); // the manifest and the one new chunk
+    f.reads.gets = 0;
+    expect(await tail.poll(signal)).toBeNull();
+    expect(f.reads.gets).toBe(0);
+  });
+
+  test("a resumed cursor returns exactly what was stored while nobody was connected", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { tail } = await opened(f);
+    const cursor = tail.cursor();
+    expect(cursor.startsWith(LIVE_CURSOR_PREFIX)).toBe(true);
+    await f.put("r2", "two"); await f.put("r3", "three");
+    expect(texts((await opened(f, cursor)).first.events)).toEqual(["two", "three"]);
+    const current = (await opened(f, cursor)).tail.cursor();
+    expect((await opened(f, current)).first.events).toEqual([]);
+  });
+
+  test("a revision replaces its event and a delete names it", async () => {
+    const f = await fixture();
+    await f.put("r1", "draft"); await f.put("r2", "kept"); await f.index();
+    const { tail, first } = await opened(f);
+    await f.put("r1", "final", { revision: 2 }, { ts_ms: T0 });
+    const revised = await tail.poll(signal);
+    expect(texts(revised!.events)).toEqual(["final"]);
+    expect(revised!.events[0]!.eventId).toBe(first.events.find((e) => e.content === "draft")!.eventId);
+    await f.put("r1", "", { revision: 3, operation: "delete" }, null);
+    const gone = await tail.poll(signal);
+    expect(gone!.events).toEqual([]);
+    expect(gone!.removed.map((k) => k.eventId)).toEqual([revised!.events[0]!.eventId]);
+  });
+
+  test("a delete of an event the tail never held is a resync, not silence", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { tail } = await opened(f);
+    await f.put("never-seen", "", { operation: "delete" }, null);
+    await expect(tail.poll(signal)).rejects.toThrow("deleted_earlier_event");
+  });
+
+  test("refuses a pointer whose generation the manifest does not contain, or that names another owner", async () => {
+    for (const over of [{ content_sha256: "a".repeat(64) }, { user_id: "someone-else" }, { machine_id: "other" }, { revision: 99 }]) {
+      const f = await fixture();
+      await f.put("r1", "one"); await f.index();
+      f.state.pointers = f.state.pointers.map((p) => ({ ...p, ...over }));
+      const tail = f.tail();
+      await tail.refresh(signal);
+      await expect(tail.open(signal)).rejects.toMatchObject({ reason: "manifest_mismatch" });
+    }
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    f.state.pointers = f.state.pointers.map((p) => ({ ...p, workspace_id: "ws-b" }));
+    await expect(f.tail().refresh(signal)).rejects.toMatchObject({ reason: "tenant_mismatch" });
+  });
+
+  test("a cursor from another session, a forged one, and one the manifest no longer contains are refused", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { tail } = await opened(f);
+    const [scope, at] = JSON.parse(Buffer.from(tail.cursor().slice(LIVE_CURSOR_PREFIX.length), "base64url").toString()) as [string, unknown[][]];
+    const encode = (v: unknown) => LIVE_CURSOR_PREFIX + Buffer.from(JSON.stringify(v)).toString("base64url");
+    for (const bad of ["nope", encode(["f".repeat(32), at]), encode([scope, [["zz", 1, "a"]]]), encode([scope, [[at[0]![0], -1, ""]]])])
+      await expect(opened(f, bad)).rejects.toMatchObject({ reason: "cursor_scope", status: 400 });
+    for (const stale of [encode([scope, [[at[0]![0], 1, "a".repeat(64)]]]), encode([scope, [[at[0]![0], 9, at[0]![2]]]])])
+      await expect(opened(f, stale)).rejects.toThrow("cursor_superseded");
+  });
+
+  test("a manifest that loses its pointer while watched is a resync", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { tail } = await opened(f);
+    f.state.pointers = [];
+    expect(await tail.refresh(signal)).toBe(false);
+    await expect(tail.poll(signal)).rejects.toBeInstanceOf(LiveResync);
+  });
+});
+
+describe("liveFrames", () => {
+  const collect = async (f: Awaited<ReturnType<typeof fixture>>, step: (n: number) => Promise<void> | void, allowed = async () => true, maxMs = 400) => {
+    const { tail, first } = await opened(f);
+    const stats: LiveStats = { frames: 0, events: 0, lagMs: [], reason: "closed" };
+    const out: string[] = [];
+    const stop = new AbortController();
+    for await (const text of liveFrames({ tail, identity: ID, allowed, signal: stop.signal, maxMs, refreshMs: 50, pollMs: () => 5 }, first, stats)) {
+      out.push(text);
+      await step(out.length);
+    }
+    return { out, stats };
+  };
+
+  test("ready, snapshot, live activity, then an end frame whose cursor resumes", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { out, stats } = await collect(f, (n) => n === 2 ? f.put("r2", "two") : undefined);
+    expect(out.map((x) => x.split("\n")[0])).toEqual(["event: ready", "event: events", "event: events", "event: end"]);
+    expect(out[0]).toContain(`"complete":true`);
+    expect(out[2]).toContain(`"two"`); expect(out[2]).not.toContain(`"one"`);
+    expect(stats).toMatchObject({ frames: 2, events: 2, reason: "renew" });
+    expect(stats.lagMs).toHaveLength(1);
+    const cursor = (JSON.parse(out[3]!.split("data: ")[1]!) as { cursor: string }).cursor;
+    expect((await opened(f, cursor)).first.events).toEqual([]);
+  });
+
+  test("a fence that lands after the chunk was read keeps its content from leaving", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    let open = true;
+    const { out, stats } = await collect(f, async (n) => { if (n === 2) { await f.put("r2", "secret-after-fence"); open = false; } }, async () => open);
+    expect(out.join("")).not.toContain("secret-after-fence");
+    expect(out.at(-1)).toBe(`event: resync\ndata: {"reason":"not_available"}\n\n`);
+    expect(stats.reason).toBe("not_available");
+  });
+
+  test("cancelling the body stops the tail", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { tail, first } = await opened(f);
+    const stop = new AbortController();
+    const stats: LiveStats = { frames: 0, events: 0, lagMs: [], reason: "open" };
+    const reader = liveBody(liveFrames({ tail, identity: ID, allowed: async () => true, signal: stop.signal, pollMs: () => 10_000 }, first, stats), () => stop.abort()).getReader();
+    await reader.read(); await reader.read();
+    const waiting = reader.read();
+    await reader.cancel();
+    expect((await waiting).done).toBe(true);
+    expect(stop.signal.aborted).toBe(true);
+  });
+
+  test("looks often while a session moves and less once it is quiet", () => {
+    expect([0, 59_999, 60_000, 600_000].map(livePollMs)).toEqual([150, 150, 500, 1000]);
+  });
+  test("slots are bounded per user and released once", () => {
+    const slots = new LiveSlots(3, 2);
+    const a = slots.take("u")!; slots.take("u");
+    expect(slots.take("u")).toBeNull();
+    a(); a();
+    expect(slots.take("u")).not.toBeNull();
+    expect(slots.take("v")).not.toBeNull();
+    expect(slots.take("w")).toBeNull();
+  });
+});
+
+describe("GET /v1/sessions/:id/live", () => {
+  function app(f: Awaited<ReturnType<typeof fixture>>, over: Partial<ReadApiDeps> = {}) {
+    const logs: Record<string, unknown>[] = [];
+    const liveness = { async erased() { return new Set(f.state.erased ? ["claude\u0000sess-1"] : []); } } as unknown as Liveness;
+    const deps: ReadApiDeps = {
+      verify: async () => ({ orgId: ID.orgId, workspaceId: ID.workspaceId, userId: "viewer", scopes: ["rth:read"] }),
+      adapter: { index: { backend: "postgres" } } as unknown as SearchServiceBinding, liveness, completeSinceMs: 0, directoryWorkspaces: "*",
+      operatorErased: async () => f.state.fenced, log: (x) => logs.push(x),
+      live: { tail: () => f.tail(), slots: new LiveSlots(10, 1) }, ...over,
+    };
+    return { api: createReadApi(deps), logs };
+  }
+  const path = "/v1/sessions/sess-1/live?workspace=ws-a&source=claude";
+  const auth = { headers: { authorization: "Bearer synthetic" } };
+
+  test("refuses before opening: no bearer, other workspace, no source, unknown, fenced, erased, not wired, not enabled", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const status = async (p = path, over: Partial<ReadApiDeps> = {}, init: RequestInit = auth) => (await app(f, over).api.request(p, init)).status;
+    expect(await status(path, {}, {})).toBe(401);
+    expect(await status("/v1/sessions/sess-1/live?workspace=ws-b&source=claude")).toBe(403);
+    expect(await status("/v1/sessions/sess-1/live?workspace=ws-a")).toBe(400);
+    expect(await status(`${path}&cursor=nope`)).toBe(400);
+    expect(await status(path, { live: undefined })).toBe(501);
+    expect(await status(path, { directoryWorkspaces: new Set() })).toBe(501);
+    f.state.fenced = true; expect(await status()).toBe(404); f.state.fenced = false;
+    f.state.erased = true; expect(await status()).toBe(404); f.state.erased = false;
+    f.state.pointers = []; expect(await status()).toBe(404);
+  });
+
+  test("over real HTTP: activity arrives while connected, and a client that leaves frees its slot", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { api, logs } = app(f);
+    const server = readApiHttpServer(api);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanup.push(() => server.close());
+    const { port } = server.address() as AddressInfo;
+    let seen = "", sentAt = 0, arrivedAt = 0;
+    const client = httpRequest({ host: "127.0.0.1", port, path, headers: { authorization: "Bearer synthetic" } });
+    await new Promise<void>((resolve, reject) => {
+      client.on("error", (e) => arrivedAt ? undefined : reject(e));
+      client.on("response", (res) => {
+        expect(res.headers["content-type"]).toBe("text/event-stream; charset=utf-8");
+        expect(res.headers["x-accel-buffering"]).toBe("no");
+        res.on("error", () => {});
+        res.on("data", (chunk: Buffer) => {
+          seen += chunk.toString();
+          if (seen.includes(`"one"`) && !sentAt) { sentAt = Date.now(); void f.put("r2", "two"); }
+          if (seen.includes(`"two"`) && !arrivedAt) { arrivedAt = Date.now(); resolve(); }
+        });
+      });
+      client.end();
+    });
+    expect(arrivedAt - sentAt).toBeLessThan(1000);
+    expect((await api.request(path, auth)).status).toBe(503); // the one slot is held
+    client.destroy();
+    for (let i = 0; i < 100 && !logs.some((l) => l.reason === "live_closed"); i++) await Bun.sleep(10);
+    expect(logs.find((l) => l.reason === "live_closed")).toMatchObject({ events: 2, frames: 2 });
+    const again = await api.request(path, auth);
+    expect(again.status).toBe(200);
+    await again.body!.cancel();
+  });
+});
