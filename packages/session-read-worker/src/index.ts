@@ -907,8 +907,12 @@ function workerCanonicalReads(env: Env, pointers: ReturnType<typeof sqlCanonical
   };
 }
 
-/** Streams per isolate (128 MB): each holds up to about 1 MiB of records. Counts only, so requests can share it. */
-const LIVE_SLOTS = new LiveSlots(32, 8);
+/**
+ * Streams per isolate (128 MB). Each holds its window of records and its own parsed manifests (each stream reads
+ * them itself here), so together they are held to 48 MiB: a few long sessions take the room of many short ones.
+ * Counts only, so requests can share it.
+ */
+const LIVE_SLOTS = new LiveSlots(32, 8, Date.now, 48 * 1024 * 1024);
 
 /**
  * GET /v1/sessions/:id/live on the timing pointers and raw-store secrets, for the workspaces on

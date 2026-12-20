@@ -10,7 +10,8 @@ before it acknowledges the upload. That manifest is the live log: nothing is cop
 can only show what is durably stored.
 
 1. The read API checks the manifest's ETag (every 150 ms while the session moves, 500 ms after a
-   minute of quiet, 1 s after ten). Viewers of one session share the check.
+   minute of quiet, 1 s after ten minutes; quiet counts from the session's last stored upload, not from when
+   the stream opened). Viewers of one session share the check.
 2. When it changes, only the new chunks are read and projected with the same code as `/events`.
 3. A bounded window of recent records (up to 1 MiB or 128 uploads when the stream opens, 256 to
    512 KiB while it follows) is projected before and after. The difference is what the viewer gets: new, revised and
@@ -37,21 +38,33 @@ written, for measuring latency; it is null on the opening frame.
 | Status | Meaning |
 | --- | --- |
 | 404 | not found, not visible, or not indexed yet (`Retry-After: 1`) |
-| 409 `live_resync` | the cursor no longer fits; open again without it |
+| 409 `live_resync` | the cursor no longer fits; open again without it. With `Retry-After: 2` (reason `index_behind`): the index is more than 512 uploads or 8 MiB behind the newest upload, so open again after the wait |
 | 501 | this deployment or workspace has no live stream; use `/events` |
-| 503 `live_busy` | too many open streams (256 per process and 32 per user; hosted, 32 per isolate and 8 per user); use `/events` |
+| 503 `live_busy` | too many open streams, or too much held by them (256 per process, 32 per user and 128 MiB; hosted, 32 per isolate, 8 per user and 48 MiB); `Retry-After: 5`, use `/events` meanwhile |
 
 The stream is on wherever the self-host service has a canonical store, for the workspaces in
 `READ_API_DIRECTORY_WORKSPACES`. The hosted read Worker serves it the same way wherever its raw store
 is configured and `READ_API_RAW_STORE_OTHER_READS` is not `off`. There each stream checks the manifest
 for itself, because one Worker request cannot wait on another's read.
 
+Without a cursor, the stream opens at the newest uploads but never later than the session's pointer, the
+generation `/events` reads: if the index is behind, the opening reaches back to it (within the 512-upload,
+8 MiB catch-up bound), so nothing falls between the two. `complete: false` then means only what `/events`
+already shows is left out.
+
+Clients read the stream with a streaming `fetch` and the bearer header, not `EventSource`, which can send
+neither the header nor the cursor: frames carry no `id:` or `retry:` lines. The client keeps the last
+`cursor`, reconnects on `end` (`renew`) and reloads on `resync`. The stream follows one session whose id the
+client already has; the session list is still read from `/v1/sessions`.
+
 A proxy in front must not buffer the response (`X-Accel-Buffering: no` is set) and must allow an
 idle time above 10 seconds.
 
 ## When access ends
 
-A stream lasts at most 30 seconds, and a reconnect runs every check again. While it is open, the live
+A stream lasts at most 30 seconds, and a reconnect runs every check again. A client that stops reading
+without leaving has its slot taken back after 60 seconds, and its connection is closed after 65 seconds
+without progress, which frees what the stream held. While it is open, the live
 pointer of every machine the content came from, the erasure fences and the operator fence are read again
 right before each frame with content, and every 5 seconds in between. If any of them changed, the frame
 is not sent and the stream ends with a `resync`. A revoked token can stay accepted for as long as its
@@ -62,7 +75,12 @@ introspection is cached (up to 60 seconds) plus one stream, so about 90 seconds 
 Every upload adds one chunk, and about 400 bytes to the manifest, which is written whole each time.
 Session reads accept a manifest of up to 4 MiB, about 10,000 uploads to one session from one machine;
 past that the session's canonical reads, this stream included, are refused. Nothing merges old chunks
-yet. A resume that is more than 512 uploads behind is a `resync`.
+yet. A resume or an advance that is more than 512 uploads or 8 MiB behind is a `resync`.
+
+Each open stream holds its window and the parsed manifest of every machine it reads, about 640 bytes per
+upload: some 6 MiB for a session at the manifest limit. Streams are charged that once they open, and one
+that would take the total past the budget (128 MiB per self-host process, 48 MiB per hosted isolate, where
+each stream reads its manifests for itself) is refused with `live_busy`.
 
 ## New sessions
 
@@ -93,10 +111,17 @@ statement that never answers is given up on after 8 seconds, and at most two can
 
 The indexer's pool is 12 connections (it was 4), plus one held open for `LISTEN`. `LISTEN` needs a
 direct or session-mode connection; behind a transaction-mode pooler the hints do not arrive and
-sessions appear at the next scan.
+sessions appear at the next scan. Every indexer replica listens and handles every hint; with several,
+the extra passes are harmless. Size the database for 13 connections per indexer replica.
+
+Only the self-host services send the hint. On the hosted path a new session becomes live when its hosted
+pointer is written, as fast as it becomes readable through `/events` today.
 
 ## Measuring
 
 Each closed stream logs one line with `frames`, `events`, `live_lag_p50_ms` and `live_lag_max_ms`:
 the time from the manifest being stored to its events being sent. That leaves out the client's own
-capture and upload, which must be measured from the writing machine.
+capture and upload, which must be measured from the writing machine. The stored time is S3 Last-Modified,
+whole seconds on S3, so the logged lag cannot resolve below a second there. Sub-second latency is measured
+end to end: the pipeline e2e step `read.live` reports sent-to-seen and stored-to-seen p50/p95 over 20
+uploads (it gates only on a median under 5 s, as a loaded CI machine is no latency benchmark).

@@ -78,7 +78,8 @@ export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance
   const { tail, identity, signal } = options;
   const now = options.now ?? Date.now, pollMs = options.pollMs ?? livePollMs;
   const opened = now(), refreshMs = options.refreshMs ?? LIVE_REFRESH_MS;
-  let movedAt = opened, refreshedAt = opened, sentAt = opened;
+  // Quiet since the session last moved, not since this stream opened: a stream is shorter than the first slow-down.
+  let movedAt = first.storedAtMs === null ? opened : Math.min(opened, first.storedAtMs), refreshedAt = opened, sentAt = opened;
   const deadline = () => AbortSignal.any([signal, AbortSignal.timeout(READ_MS)]);
   const maxMs = options.maxMs ?? LIVE_MAX_MS;
   /** The last position the client was given: an advance cut short is sent again from here. */
@@ -146,18 +147,24 @@ export function liveBody(generator: AsyncGenerator<string>, close: () => void): 
         if (next.done) { close(); controller.close(); } else controller.enqueue(encoder.encode(next.value));
       } catch (error) { close(); controller.error(error); }
     },
-    cancel() { close(); },
+    cancel() { close(); void generator.return(undefined).catch(() => {}); },
   }, { highWaterMark: 0 });
 }
 
+/** A slot: release it once, and charge it what the stream holds once that is known. */
+export type LiveLease = (() => void) & { charge(bytes: number): boolean };
+
 /**
- * Bounds open streams, each of which holds a window of up to about 1 MiB; a refused one falls back to polling.
+ * Bounds open streams by count and by what they hold in memory: each keeps a window of recent records and its
+ * parsed manifests (LiveTail.heldBytes). A refused one falls back to polling /events.
  * A slot is a lease a little longer than any stream lives: a Worker request that is killed releases nothing.
  */
 export class LiveSlots {
-  private readonly open = new Map<symbol, { user: string; until: number }>();
-  constructor(private readonly max = 256, private readonly perUser = 32, private readonly now: () => number = Date.now) {}
-  take(user: string): (() => void) | null {
+  private readonly open = new Map<symbol, { user: string; until: number; bytes: number }>();
+  constructor(private readonly max = 256, private readonly perUser = 32, private readonly now: () => number = Date.now,
+    // A quarter of the charts' 512Mi read API limit; streams of one session share its manifest here, so this overcounts.
+    private readonly budgetBytes = 128 * 1024 * 1024) {}
+  take(user: string): LiveLease | null {
     const at = this.now();
     let held = 0;
     for (const [id, slot] of this.open) {
@@ -166,7 +173,19 @@ export class LiveSlots {
     }
     if (this.open.size >= this.max || held >= this.perUser) return null;
     const id = Symbol();
-    this.open.set(id, { user, until: at + LIVE_STALLED_MS + 5_000 });
-    return () => { this.open.delete(id); };
+    this.open.set(id, { user, until: at + LIVE_STALLED_MS + 5_000, bytes: 0 });
+    const release = () => { this.open.delete(id); };
+    return Object.assign(release, {
+      /** False, and nothing charged: the stream would take the open streams past the budget. */
+      charge: (bytes: number) => {
+        const slot = this.open.get(id);
+        if (!slot) return false;
+        let total = 0;
+        for (const [other, s] of this.open) if (other !== id) total += s.bytes;
+        if (total + bytes > this.budgetBytes) return false;
+        slot.bytes = bytes;
+        return true;
+      },
+    });
   }
 }

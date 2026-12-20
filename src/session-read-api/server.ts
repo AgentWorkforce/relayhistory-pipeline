@@ -133,10 +133,19 @@ function readCappedBody(req: IncomingMessage, cap: number): Promise<Buffer | "to
 }
 
 /**
- * Copies a response body at the client's pace. A client that leaves cancels the body at once
- * (a live stream would otherwise go on reading for nobody), and a slow one pauses it.
+ * How long a response may wait for a client that stopped reading but did not leave. Past it the
+ * connection is destroyed: otherwise the socket, the body and everything it holds (a live stream's
+ * window and manifests) would stay in memory after its slot was taken back. Longer than
+ * LIVE_STALLED_MS, so a live stream's own stall handling runs first.
  */
-async function writeBody(res: ServerResponse, body: ReadableStream<Uint8Array>): Promise<void> {
+export const WRITE_STALL_MS = 65_000;
+
+/**
+ * Copies a response body at the client's pace. A client that leaves cancels the body at once
+ * (a live stream would otherwise go on reading for nobody), a slow one pauses it, and one that
+ * accepts nothing for `stallMs` is disconnected.
+ */
+export async function writeBody(res: ServerResponse, body: ReadableStream<Uint8Array>, stallMs = WRITE_STALL_MS): Promise<void> {
   const reader = body.getReader();
   const gone = () => { void reader.cancel().catch(() => {}); };
   res.once("close", gone);
@@ -146,11 +155,15 @@ async function writeBody(res: ServerResponse, body: ReadableStream<Uint8Array>):
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return;
-      if (!res.write(value) && !res.destroyed)
-        await new Promise<void>((resolve) => {
-          const next = () => { res.off("drain", next).off("close", next); resolve(); };
+      if (!res.write(value) && !res.destroyed) {
+        const drained = await new Promise<boolean>((resolve) => {
+          const finish = (ok: boolean) => { clearTimeout(timer); res.off("drain", next).off("close", next); resolve(ok); };
+          const next = () => finish(true);
+          const timer = setTimeout(() => finish(false), stallMs);
           res.on("drain", next).on("close", next);
         });
+        if (!drained) { gone(); res.destroy(); return; }
+      }
     }
   } finally { res.off("close", gone); }
 }
@@ -162,7 +175,7 @@ async function writeBody(res: ServerResponse, body: ReadableStream<Uint8Array>):
  * request the body is drained, never read. Bodies and header values are never
  * logged.
  */
-export function readApiHttpServer(handler: FetchApp, options: { readLoginBody?: boolean; tokenRoutes?: boolean; advisoryAck?: boolean } = {}): Server {
+export function readApiHttpServer(handler: FetchApp, options: { readLoginBody?: boolean; tokenRoutes?: boolean; advisoryAck?: boolean; writeStallMs?: number } = {}): Server {
   return createServer((req, res) => {
     void (async () => {
       try {
@@ -193,7 +206,7 @@ export function readApiHttpServer(handler: FetchApp, options: { readLoginBody?: 
         const out: Record<string, string> = {};
         response.headers.forEach((v, k) => (out[k] = v));
         res.writeHead(response.status, out);
-        if (response.body && req.method !== "HEAD") await writeBody(res, response.body);
+        if (response.body && req.method !== "HEAD") await writeBody(res, response.body, options.writeStallMs);
         else await response.body?.cancel();
         res.end();
       } catch (err) {

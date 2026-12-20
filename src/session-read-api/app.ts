@@ -96,7 +96,7 @@ import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace
 import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
 import { LiveResync, type LiveTail } from "./live-tail.ts";
-import { LIVE_STALLED_MS, liveBody, liveFrames, type LiveSlots, type LiveStats } from "./live-stream.ts";
+import { LIVE_STALLED_MS, liveBody, liveFrames, type LiveLease, type LiveSlots, type LiveStats } from "./live-stream.ts";
 import { CANONICAL_CURSOR_PREFIX, canonicalEventPage, type CanonicalEventsDeps } from "./canonical-events.ts";
 import { AnalysisReadError, admitResponse, assembleAnalyses, type AdmitRpc, type ReadRpc } from "../session-analysis/read.ts";
 import type { StoredAnalysisResult } from "../session-analysis/processor.ts";
@@ -1278,7 +1278,7 @@ export function createReadApi(deps: ReadApiDeps) {
   });
 
   app.get("/v1/sessions/:sessionId/live", async (c) => {
-    let release: (() => void) | null = null;
+    let release: LiveLease | null = null;
     const closed = new AbortController();
     try {
       const identity = c.get("identity");
@@ -1315,10 +1315,18 @@ export function createReadApi(deps: ReadApiDeps) {
       try { first = await tail.open(deadline(), cursor); }
       catch (error) {
         if (error instanceof CanonicalReadError) throw error.status === 400 ? bad("live cursor is not valid") : unsupported(`live_${error.reason}`);
-        if (error instanceof LiveResync) throw new HttpError(409, "live_resync", "reload the session, then open a new live stream", error.reason);
+        if (error instanceof LiveResync) {
+          // The index is too far behind for the window to meet it: the same request works once it catches up.
+          if (error.reason === "index_behind") c.header("Retry-After", "2");
+          throw new HttpError(409, "live_resync", "reload the session, then open a new live stream", error.reason);
+        }
         throw error;
       }
       if (!(await tail.refresh(deadline())) || !(await allowed())) throw new HttpError(404, "not_found", "Session not found");
+      if (!release.charge(tail.heldBytes())) {
+        c.header("Retry-After", "5");
+        return c.json({ error: { code: "live_busy", message: "too many live streams are open" }, correlationId: c.get("correlationId") }, 503);
+      }
       const stats: LiveStats = { frames: 0, events: 0, lagMs: [], reason: "closed" };
       const opened = Date.now(), correlationId = c.get("correlationId"), done = release;
       release = null;

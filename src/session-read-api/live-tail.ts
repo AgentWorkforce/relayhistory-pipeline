@@ -58,6 +58,8 @@ export const LIVE_CATCHUP_BYTES = 8 * 1024 * 1024;
 /** Each upload is an object of its own, often under 1 KiB, so reads are bounded by count as well. */
 export const LIVE_WINDOW_CHUNKS = 128;
 export const LIVE_CATCHUP_CHUNKS = 512;
+/** What one parsed manifest chunk entry and its chain link cost in memory (measured: about 570 bytes; rounded up). */
+export const LIVE_MANIFEST_ENTRY_BYTES = 640;
 const READ_CONCURRENCY = 16;
 const digest = (value: string) => value.replace(/^\\x/u, "").toLowerCase();
 const keyTag = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 16);
@@ -172,7 +174,7 @@ export class LiveTail {
   /** Opens at the newest chunks, or just after `cursor`. Returns what the client has not seen. */
   async open(signal: AbortSignal, cursor?: string): Promise<LiveAdvance> {
     const resume = cursor === undefined ? undefined : decodeLiveCursor(cursor, this.identity);
-    let complete = true;
+    let complete = true, stretched = false;
     const heads = await this.heads();
     if (resume) {
       const tags = new Set(heads.map(({ key }) => keyTag(key)));
@@ -190,12 +192,27 @@ export class LiveTail {
       while (start > 0 && end - start < LIVE_WINDOW_CHUNKS && bytes + size(chunks[start - 1]!) <= LIVE_WINDOW_BYTES) bytes += size(chunks[--start]!);
       // One chunk larger than the window is still the newest activity: show it.
       if (start === end && end > 0) start = end - 1;
+      if (!at) {
+        // /events shows the session only as far as its pointer (the indexed generation). The window must reach back
+        // to it, or what was stored in between would come from neither; past the catch-up caps the client waits.
+        const pointer = this.pointers.find((p) => p.manifest_key === key)!;
+        const indexed = head.chain.indexOf(digest(pointer.content_sha256)) + 1;
+        if (indexed < start) {
+          const gap = chunks.slice(indexed, end);
+          if (gap.length > LIVE_CATCHUP_CHUNKS || gap.reduce((n, c) => n + size(c), 0) > LIVE_CATCHUP_BYTES) throw new LiveResync("index_behind");
+          start = indexed; stretched = true;
+        }
+      }
       if (start > 0) complete = false;
       this.sources.set(key, { key, manifest: head.manifest, position: position(head, end), window: await this.read(head.manifest, start, end, signal) });
     }
     this.complete = resume === undefined && complete && !this.skipped;
     if (resume) return this.advance(signal);
-    const now = this.projected = this.project();
+    const now = this.project();
+    // A window stretched back to the pointer is shown once, then kept only as large as following needs.
+    let trimmed = false;
+    if (stretched) for (const source of this.sources.values()) trimmed = trim(source) || trimmed;
+    this.projected = trimmed ? undefined : now;
     return { events: [...now.values()].map((e) => e.event), removed: [], storedAtMs: newest(heads) };
   }
 
@@ -205,6 +222,13 @@ export class LiveTail {
     if (heads.every(({ key, head }) => this.sources.get(key)?.position.chunks === head.manifest.raw.chunks.length)
       && heads.length === this.sources.size && heads.every(({ key, head }) => this.same(key, head))) return null;
     return this.advance(signal, heads);
+  }
+
+  /** About what this tail holds in memory: its windows and the parsed manifests (with chains) they came from. */
+  heldBytes(): number {
+    let bytes = 0;
+    for (const s of this.sources.values()) bytes += s.window.reduce((n, w) => n + w.bytes, 0) + s.manifest.raw.chunks.length * LIVE_MANIFEST_ENTRY_BYTES;
+    return bytes;
   }
 
   cursor(): string {

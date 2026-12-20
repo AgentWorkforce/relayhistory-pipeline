@@ -7,7 +7,9 @@ import { createReadApi, type ReadApiDeps } from "../app.ts";
 import type { CanonicalDeps, CanonicalIdentity, CanonicalPointer } from "../canonical.ts";
 import { LiveSlots, liveBody, liveFrames, livePollMs, type LiveStats } from "../live-stream.ts";
 import { LIVE_CATCHUP_CHUNKS, LIVE_CURSOR_PREFIX, LIVE_FOLLOW_BYTES, LIVE_WINDOW_CHUNKS, LiveResync, LiveTail, sharedManifests } from "../live-tail.ts";
-import { readApiHttpServer } from "../server.ts";
+import { readApiHttpServer, writeBody } from "../server.ts";
+import { EventEmitter } from "node:events";
+import type { ServerResponse } from "node:http";
 import type { Liveness, ShapedEvent } from "../page.ts";
 import type { SearchServiceBinding } from "../../session-pipeline/search-adapter.ts";
 import { canonicalManifestIdentity } from "../../shared/manifest-identity.ts";
@@ -109,6 +111,7 @@ describe("LiveTail", () => {
     for (let i = 1; i < total; i++) await f.put(`r${i}`, `t${i}`);
     const resumed = await opened(f, start); // exactly the bound
     expect(texts(resumed.first.events)).toEqual(Array.from({ length: total - 1 }, (_, i) => `t${i + 1}`));
+    await f.index(); // a fresh stream opens no further back than its pointer: here the newest chunk
     f.reads.gets = 0;
     const { tail, first } = await opened(f);
     expect(tail.complete).toBe(false);
@@ -116,6 +119,22 @@ describe("LiveTail", () => {
     expect(f.reads.gets).toBeLessThanOrEqual(LIVE_WINDOW_CHUNKS + 1);
     await f.put("last", "one too many");
     await expect(opened(f, start)).rejects.toThrow("too_far_behind");
+  }, 60_000);
+
+  test("opening reaches back to the indexed generation, so nothing falls between /events and the stream", async () => {
+    const f = await fixture();
+    await f.put("r0", "indexed"); await f.index();
+    const behind = LIVE_WINDOW_CHUNKS + 40;
+    for (let i = 1; i <= behind; i++) await f.put(`r${i}`, `t${i}`); // stored, but the index still names r0
+    const { tail, first } = await opened(f);
+    expect(texts(first.events)).toEqual(Array.from({ length: behind }, (_, i) => `t${i + 1}`));
+    expect(tail.complete).toBe(false); // r0 itself comes from /events
+    await f.put("next", "after");
+    expect(texts((await tail.poll(signal))!.events)).toEqual(["after"]);
+    for (let i = behind + 1; i <= LIVE_CATCHUP_CHUNKS + 1; i++) await f.put(`r${i}`, `t${i}`);
+    await expect(opened(f)).rejects.toThrow("index_behind");
+    await f.index();
+    expect(texts((await opened(f)).first.events).length).toBe(LIVE_WINDOW_CHUNKS);
   }, 60_000);
 
   test("a second machine that joins while nobody was connected is sent in full; one that leaves is a resync", async () => {
@@ -304,6 +323,19 @@ describe("liveFrames", () => {
   test("looks often while a session moves and less once it is quiet", () => {
     expect([0, 59_999, 60_000, 600_000].map(livePollMs)).toEqual([150, 150, 500, 1000]);
   });
+  test("quiet is counted from the session's last activity, not from when the stream opened", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { tail, first } = await opened(f);
+    const stop = new AbortController(), asked: number[] = [];
+    const stats: LiveStats = { frames: 0, events: 0, lagMs: [], reason: "open" };
+    const at = 1_000_000_000;
+    const frames = liveFrames({ tail, identity: ID, allowed: async () => true, signal: stop.signal, now: () => at,
+      pollMs: (quiet) => { asked.push(quiet); stop.abort(); return 1; } }, { ...first, storedAtMs: at - 120_000 }, stats);
+    for await (const _ of frames) { /* ready, snapshot */ }
+    expect(asked).toEqual([120_000]);
+    expect(livePollMs(asked[0]!)).toBe(500);
+  });
   test("slots are bounded per user and released once", () => {
     const slots = new LiveSlots(3, 2);
     const a = slots.take("u")!; slots.take("u");
@@ -312,6 +344,29 @@ describe("liveFrames", () => {
     expect(slots.take("u")).not.toBeNull();
     expect(slots.take("v")).not.toBeNull();
     expect(slots.take("w")).toBeNull();
+  });
+  test("slots are bounded by what the open streams hold", () => {
+    const slots = new LiveSlots(10, 10, Date.now, 100);
+    const a = slots.take("u")!, b = slots.take("u")!;
+    expect(a.charge(60)).toBe(true);
+    expect(b.charge(41)).toBe(false); // nothing charged: b holds 0
+    expect(b.charge(40)).toBe(true);
+    a();
+    expect(slots.take("u")!.charge(60)).toBe(true);
+    b(); expect(b.charge(1)).toBe(false); // a released slot takes no charge
+  });
+  test("a client that accepts nothing is disconnected, and its body cancelled", async () => {
+    let cancelled = false, destroyed = false;
+    const res = Object.assign(new EventEmitter(), {
+      destroyed: false, flushHeaders() {}, write: () => false,
+      destroy() { destroyed = true; this.destroyed = true; this.emit("close"); },
+    }) as unknown as ServerResponse;
+    const body = new ReadableStream<Uint8Array>({ pull(c) { c.enqueue(new Uint8Array(1024)); }, cancel() { cancelled = true; } });
+    const startedAt = Date.now();
+    await writeBody(res, body, 50);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(45);
+    expect(destroyed).toBe(true);
+    expect(cancelled).toBe(true);
   });
 });
 
@@ -378,6 +433,27 @@ describe("GET /v1/sessions/:id/live", () => {
     expect(again.status).toBe(200);
     await again.body!.cancel();
   });
+
+  test("a stream that would hold more than the budget allows is refused, and gives its slot back", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const slots = new LiveSlots(10, 1, Date.now, 10);
+    const { api } = app(f, { live: { tail: () => f.tail(), slots } });
+    const refused = await api.request(path, auth);
+    expect(refused.status).toBe(503);
+    expect(refused.headers.get("retry-after")).toBe("5");
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("live_busy");
+    expect(slots.take(JSON.stringify([ID.orgId, "viewer"]))).not.toBeNull();
+  });
+
+  test("an index too far behind for the window is a 409 the client retries", async () => {
+    const f = await fixture();
+    await f.put("r0", "indexed"); await f.index();
+    for (let i = 1; i <= LIVE_CATCHUP_CHUNKS + 1; i++) await f.put(`r${i}`, `t${i}`);
+    const res = await app(f).api.request(path, auth);
+    expect(res.status).toBe(409);
+    expect(res.headers.get("retry-after")).toBe("2");
+  }, 60_000);
 
   test("a client that stops reading without leaving does not keep its slot", async () => {
     const f = await fixture();
