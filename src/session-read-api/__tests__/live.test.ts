@@ -38,9 +38,9 @@ async function fixture() {
     },
   }) as ObjectStore;
   let n = 0;
-  const put = async (id: string, text: string, over: Record<string, unknown> = {}, payload: Record<string, unknown> | null = {}) => {
+  const put = async (id: string, text: string, over: Record<string, unknown> = {}, payload: Record<string, unknown> | null = {}, origin?: string) => {
     const p = await prepareDelivery(TENANT, await batch(
-      [record({ record_id: id, payload: payload === null ? null : { role: "assistant", text, ts_ms: T0 + ++n * 1000, ...payload }, ...over } as never)], { batch_id: `b-${++n}` }));
+      [record({ record_id: id, payload: payload === null ? null : { role: "assistant", text, ts_ms: T0 + ++n * 1000, ...payload }, ...over } as never)], { batch_id: `b-${++n}`, ...(origin ? { origin_id: origin } : {}) } as never));
     await writeBatchObjects({ store: fs.store, keyRoot: "96bulls", sleep: async () => {} },
       { orgId: TENANT.orgId, workspaceId: TENANT.workspaceId, userId: TENANT.userId, originId: p.originId, batchDigest: p.batchDigest, records: p.records });
   };
@@ -99,6 +99,23 @@ describe("LiveTail", () => {
     expect(texts((await opened(f, cursor)).first.events)).toEqual(["two", "three"]);
     const current = (await opened(f, cursor)).tail.cursor();
     expect((await opened(f, current)).first.events).toEqual([]);
+  });
+
+  test("a second machine that joins while nobody was connected is sent in full; one that leaves is a resync", async () => {
+    const f = await fixture();
+    await f.put("r1", "from A"); await f.index();
+    const onlyA = (await opened(f)).tail.cursor();
+    await f.put("r2", "from B", {}, {}, "origin-2"); await f.put("r3", "more from B", {}, {}, "origin-2"); await f.index();
+    expect(f.state.pointers).toHaveLength(2);
+    const joined = await opened(f, onlyA);
+    expect(texts(joined.first.events)).toEqual(["from B", "more from B"]);
+    const both = joined.tail.cursor();
+    expect((await opened(f, both)).first.events).toEqual([]);
+    const all = f.state.pointers;
+    for (const left of all) {
+      f.state.pointers = [left];
+      await expect(opened(f, both)).rejects.toThrow("source_removed");
+    }
   });
 
   test("a revision replaces its event and a delete names it", async () => {
@@ -161,12 +178,13 @@ describe("LiveTail", () => {
 });
 
 describe("liveFrames", () => {
-  const collect = async (f: Awaited<ReturnType<typeof fixture>>, step: (n: number) => Promise<void> | void, allowed = async () => true, maxMs = 400) => {
-    const { tail, first } = await opened(f);
+  const collect = async (f: Awaited<ReturnType<typeof fixture>>, step: (n: number) => Promise<void> | void, allowed = async () => true,
+    over: { maxMs?: number; refreshMs?: number; cursor?: string } = {}) => {
+    const { tail, first } = await opened(f, over.cursor);
     const stats: LiveStats = { frames: 0, events: 0, lagMs: [], reason: "closed" };
     const out: string[] = [];
     const stop = new AbortController();
-    for await (const text of liveFrames({ tail, identity: ID, allowed, signal: stop.signal, maxMs, refreshMs: 50, pollMs: () => 5 }, first, stats)) {
+    for await (const text of liveFrames({ tail, identity: ID, allowed, signal: stop.signal, maxMs: 400, refreshMs: 50, pollMs: () => 5, ...over }, first, stats)) {
       out.push(text);
       await step(out.length);
     }
@@ -201,11 +219,34 @@ describe("liveFrames", () => {
     for (const n of [1, 2, 3]) await f.put(`r${n}`, `part-${n} ${"x".repeat(150_000)}`);
     await f.index();
     let open = true;
-    const { out, stats } = await collect(f, async (n) => { if (n === 2) { open = false; await Bun.sleep(80); } }, async () => open);
+    const { out, stats } = await collect(f, (n) => { if (n === 2) open = false; }, async () => open, { refreshMs: 60_000 });
     expect(out).toHaveLength(3); // ready, the first frame, then the resync in place of the rest
     expect(out[1]).toContain("part-1"); expect(out.join("")).not.toContain("part-3");
     expect(out[2]).toBe(`event: resync\ndata: {"reason":"not_available"}\n\n`);
     expect(stats.reason).toBe("not_available");
+  });
+
+  test("losing one of two machines stops the next frame, though the session still has a pointer", async () => {
+    const f = await fixture();
+    await f.put("r1", `from A ${"x".repeat(150_000)}`);
+    for (const n of [2, 3]) await f.put(`r${n}`, `from B ${"x".repeat(150_000)}`, {}, {}, "origin-2");
+    await f.index();
+    const { out } = await collect(f, (n) => { if (n === 2) f.state.pointers = f.state.pointers.slice(1); }, async () => true, { refreshMs: 60_000 });
+    expect(out).toHaveLength(3);
+    expect(out[2]).toBe(`event: resync\ndata: {"reason":"source_removed"}\n\n`);
+  });
+
+  test("a stream past its time ends between frames, at the last cursor the client was given", async () => {
+    const f = await fixture();
+    await f.put("r0", "start"); await f.index();
+    const cursor = (await opened(f)).tail.cursor();
+    for (const n of [1, 2, 3]) await f.put(`r${n}`, `part-${n} ${"x".repeat(150_000)}`);
+    const slow = async (n: number) => { if (n === 2) await Bun.sleep(80); };
+    const resumed = await collect(f, slow, async () => true, { maxMs: 60, cursor });
+    expect(resumed.out.map((x) => x.split("\n")[0])).toEqual(["event: ready", "event: events", "event: end"]);
+    expect(resumed.out[2]).toBe(`event: end\ndata: ${JSON.stringify({ reason: "renew", cursor })}\n\n`);
+    expect(texts((await opened(f, cursor)).first.events)).toHaveLength(3); // nothing of the cut advance is lost
+    expect((await collect(f, slow, async () => true, { maxMs: 60 })).out.at(-1)).toBe(`event: end\ndata: {"reason":"renew"}\n\n`);
   });
 
   test("cancelling the body stops the tail", async () => {

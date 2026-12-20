@@ -69,8 +69,13 @@ session's lock, so a lost, repeated or forged message cannot change what is inde
 scan stays the authority, with its retries and dead letters, and covers a dropped listener and
 batches large enough to be staged. There is no new table, grant or migration.
 
+Postgres cannot restrict who listens on a channel. Any role that can log in to the database can see the
+keys, so the org, machine and session ids of every workspace in the install, but no content. Only the
+self-host services use the channel.
+
 With `INGEST_LEDGER=s3` this is the only statement an admission sends to Postgres. It goes out after the
-commit and nothing waits for it, so uploads are accepted the same when Postgres is slow or down.
+commit and nothing waits for it, so uploads are accepted the same when Postgres is slow or down. A
+statement that never answers is given up on after 8 seconds, and at most two can be stuck at once.
 
 The indexer's pool is 12 connections (it was 4), plus one held open for `LISTEN`. `LISTEN` needs a
 direct or session-mode connection; behind a transaction-mode pooler the hints do not arrive and

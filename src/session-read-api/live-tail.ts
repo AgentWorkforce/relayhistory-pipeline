@@ -151,14 +151,34 @@ export class LiveTail {
     return this.pointers.length > 0;
   }
 
+  /**
+   * Run right before content leaves. Throws unless every source that content came from still has its live
+   * pointer and its manifest still holds what was read: one of two machines losing its copy is enough to stop.
+   */
+  async verify(signal: AbortSignal): Promise<void> {
+    if (!(await this.refresh(signal))) throw new LiveResync("not_available");
+    const current = new Map((await this.heads()).map(({ key, head }) => [key, head]));
+    for (const key of this.sources.keys()) {
+      const head = current.get(key);
+      if (!head) throw new LiveResync("source_removed");
+      if (!this.same(key, head)) throw new LiveResync("source_replaced");
+    }
+  }
+
   /** Opens at the newest chunks, or just after `cursor`. Returns what the client has not seen. */
   async open(signal: AbortSignal, cursor?: string): Promise<LiveAdvance> {
     const resume = cursor === undefined ? undefined : decodeLiveCursor(cursor, this.identity);
     let complete = true;
     const heads = await this.heads();
+    if (resume) {
+      const tags = new Set(heads.map(({ key }) => keyTag(key)));
+      for (const tag of resume.keys()) if (!tags.has(tag)) throw new LiveResync("source_removed");
+    }
     for (const { key, head } of heads) {
       const chunks = head.manifest.raw.chunks;
       const at = resume?.get(keyTag(key));
+      // A machine that joined since the cursor: advance() below reads all of it as new.
+      if (resume && !at) continue;
       if (at && (at.chunks > chunks.length || (at.chunks > 0 && head.chain[at.chunks - 1] !== at.chain)))
         throw new LiveResync("cursor_superseded");
       const end = at ? at.chunks : chunks.length;

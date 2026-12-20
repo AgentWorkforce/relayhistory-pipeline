@@ -7,6 +7,10 @@
  * notification can cost a little work but cannot change what is indexed. The scheduled scan
  * stays the authority and finds whatever a hint missed. No table, grant or migration.
  *
+ * Postgres cannot restrict who listens: any role that can log in to this database sees the keys, so
+ * the org, machine and session ids of every workspace in the install, never content. Only the
+ * self-host services send them; the hosted path does not use this.
+ *
  * With INGEST_LEDGER=s3 this is the only statement an admission sends to Postgres. It goes out
  * after the commit and nothing waits for it, so uploads are accepted the same with Postgres down.
  */
@@ -19,19 +23,34 @@ export const MANIFEST_ADVANCED_SQL = "SELECT pg_notify($1, k) FROM unnest($2::te
 const MAX_PAYLOAD_BYTES = 7_900;
 const MAX_WAITING = 1_000;
 
+/** Longer than the pool's own connect and statement limits, so only a connection that stopped answering meets it. */
+const SEND_MS = 8_000;
+/** Statements given up on but not settled. At this many, hints are dropped until one settles: never a third connection. */
+const MAX_STUCK = 2;
+
 type Run = (text: string, params: unknown[]) => Promise<unknown>;
 
-/** Sends after the commit, off the request path: one statement in flight, keys that repeat meanwhile sent once. */
-export function manifestAdvancedNotifier(run: Run): (keys: readonly string[]) => void {
+/**
+ * Sends after the commit, off the request path: one statement in flight, keys that repeat meanwhile sent once.
+ * A statement that never answers is given up on after `sendMs`, so the hints after it still go out.
+ */
+export function manifestAdvancedNotifier(run: Run, sendMs = SEND_MS): (keys: readonly string[]) => void {
   const waiting = new Set<string>();
-  let sending = false;
+  let sending = false, stuck = 0;
+  const send = (keys: string[]) => new Promise<void>((resolve, reject) => {
+    let late = false;
+    const timer = setTimeout(() => { late = true; stuck++; reject(new Error("manifest advance hint timed out")); }, sendMs);
+    const settle = (done: () => void) => { clearTimeout(timer); if (late) stuck--; else done(); };
+    run(MANIFEST_ADVANCED_SQL, [MANIFEST_ADVANCED_CHANNEL, keys]).then(() => settle(resolve), (error: unknown) => settle(() => reject(error)));
+  });
   const drain = async () => {
     sending = true;
     try {
       while (waiting.size > 0) {
         const keys = [...waiting].slice(0, 100);
         for (const key of keys) waiting.delete(key);
-        try { await run(MANIFEST_ADVANCED_SQL, [MANIFEST_ADVANCED_CHANNEL, keys]); }
+        if (stuck >= MAX_STUCK) { log.warn("manifest advance hint not sent", { count: keys.length, reason: "postgres_not_answering" }); continue; }
+        try { await send(keys); }
         catch (error) { log.warn("manifest advance hint not sent", { count: keys.length, ...errorFields(error) }); }
       }
     } finally { sending = false; }

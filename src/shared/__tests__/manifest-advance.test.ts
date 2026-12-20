@@ -22,6 +22,22 @@ describe("manifestAdvancedNotifier", () => {
     release(); await Bun.sleep(5);
     notify([]); expect(sent).toHaveLength(2);
   });
+  test("a statement that never answers is given up on; after two, nothing is sent until one settles", async () => {
+    const sent: string[] = [], release: Array<() => void> = [];
+    let hang = true;
+    const notify = manifestAdvancedNotifier(async (_sql, [, keys]) => {
+      sent.push(...keys as string[]);
+      if (hang) await new Promise<void>((resolve) => release.push(resolve));
+    }, 20);
+    notify(["a"]); notify(["b"]);
+    await until(() => sent.length === 2); // b went out although a never answered
+    await Bun.sleep(40);
+    notify(["c"]); await Bun.sleep(40);
+    expect(sent).toEqual(["a", "b"]); // both connections are stuck: no third
+    hang = false; release[0]!(); await Bun.sleep(5);
+    notify(["d"]); await until(() => sent.length === 3);
+    expect(sent).toEqual(["a", "b", "d"]);
+  });
 });
 
 describe("AdvanceLane", () => {

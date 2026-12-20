@@ -4,7 +4,7 @@
  *   ready   {sessionId, source, complete}         the stream is open
  *   events  {events, removed, cursor?, storedAt}  merge by (machineId, source, kind, eventId)
  *   resync  {reason}                              drop the cursor, reload from /events
- *   end     {reason, cursor}                      reconnect now with `cursor`
+ *   end     {reason, cursor?}                     reconnect now with `cursor`, or the last one given
  *
  * `cursor` is only on the last frame of an advance, so a client that resumes from
  * the last one it saw can repeat events but never miss one. `complete: true` means
@@ -13,8 +13,8 @@
  *
  * A stream is short (LIVE_MAX_MS): reconnecting runs the whole bearer, workspace
  * and proxy visibility check again, so no grant outlives it by more than that.
- * Within it, the live pointer, the erasure fences and the operator fence are read
- * again after the objects and before any content leaves.
+ * Within it, the live pointer of every source, the erasure fences and the operator
+ * fence are read again right before each content frame, after its objects were read.
  */
 import type { CanonicalIdentity } from "./canonical.ts";
 import { CanonicalReadError } from "./canonical.ts";
@@ -80,30 +80,40 @@ export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance
   const opened = now(), refreshMs = options.refreshMs ?? LIVE_REFRESH_MS;
   let movedAt = opened, refreshedAt = opened, sentAt = opened;
   const deadline = () => AbortSignal.any([signal, AbortSignal.timeout(READ_MS)]);
+  const maxMs = options.maxMs ?? LIVE_MAX_MS;
+  /** The last position the client was given: an advance cut short is sent again from here. */
+  let given = options.cursor;
   const recheck = async () => {
-    if (!(await tail.refresh(deadline())) || !(await options.allowed())) throw new LiveResync("not_available");
+    await tail.verify(deadline());
+    if (!(await options.allowed())) throw new LiveResync("not_available");
     refreshedAt = now();
   };
   const emit = async function* (advance: LiveAdvance) {
     stats.frames++; stats.events += advance.events.length;
     if (advance.storedAtMs !== null && stats.lagMs.length < 256) stats.lagMs.push(Math.max(0, now() - advance.storedAtMs));
-    for (const next of frames(advance, tail.cursor())) {
-      // A slow reader can ask for the rest of a large advance long after it was read: check again first.
-      if (now() - refreshedAt >= refreshMs) await recheck();
-      if (signal.aborted) return;
+    const cursor = tail.cursor();
+    let first = true;
+    for (const next of frames(advance, cursor)) {
+      // Pulled one at a time, so a slow reader can ask for a frame long after it was read.
+      if (!first && now() - opened >= maxMs) return false;
+      first = false;
+      await recheck();
+      if (signal.aborted) return false;
       yield next;
     }
+    given = cursor;
+    return true;
   };
+  const renew = () => { stats.reason = "renew"; return frame("end", { reason: "renew", ...(given === undefined ? {} : { cursor: given }) }); };
   try {
     yield frame("ready", { sessionId: identity.sessionId, source: identity.source, complete: tail.complete });
     // The opening snapshot's age says nothing about latency: it is as old as the session's last activity.
-    yield* emit({ ...first, storedAtMs: options.cursor === undefined ? null : first.storedAtMs });
+    if (!(yield* emit({ ...first, storedAtMs: options.cursor === undefined ? null : first.storedAtMs }))) {
+      if (!signal.aborted) yield renew();
+      return;
+    }
     while (!signal.aborted) {
-      if (now() - opened >= (options.maxMs ?? LIVE_MAX_MS)) {
-        stats.reason = "renew";
-        yield frame("end", { reason: "renew", cursor: tail.cursor() });
-        return;
-      }
+      if (now() - opened >= maxMs) { yield renew(); return; }
       await sleep(pollMs(now() - movedAt), signal);
       if (signal.aborted) break;
       if (now() - refreshedAt >= refreshMs) await recheck();
@@ -112,10 +122,11 @@ export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance
         if (now() - sentAt >= LIVE_HEARTBEAT_MS) { sentAt = now(); yield ": keep-alive\n\n"; }
         continue;
       }
-      // An erasure or fence that committed during the object read wins before any content leaves.
-      await recheck();
       movedAt = sentAt = now();
-      yield* emit(advance);
+      if (!(yield* emit(advance))) {
+        if (!signal.aborted) yield renew();
+        return;
+      }
     }
     stats.reason = "closed";
   } catch (error) {
