@@ -861,3 +861,6 @@ workspace, the shared `coordination` canary must admit it, and `READ_API_WORK_GR
 `20261220150000_session_visibility.sql` installs the read-role-only `sessions.session_visibility_v1` boundary; an
 uninstalled reader is 404 `session_visibility_not_configured`. Every other read failure is non-200, so the Cloud
 caller hides the whole batch. The route logs only asked and visible counts.
+
+The review-time client contract is pinned to the still-open Cloud PR #7091 at
+`e0812deef979671af667f5c80cdd480c7b4a9f2a`; re-pin this note to its landed merge commit before activation.
