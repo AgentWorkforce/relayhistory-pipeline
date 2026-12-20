@@ -105,12 +105,12 @@ function rotate(names: readonly string[], after: string | null): string[] {
   return [...names.slice(start), ...names.slice(0, start)];
 }
 
-function requirement(count: number, dueCount: number, envelope: DiscoveryEnvelope): ProbeCapacity | null {
+function requirement(count: number, envelope: DiscoveryEnvelope): ProbeCapacity | null {
   const startsPerSecond = Math.ceil(count * 1_000 / envelope.periodMs * envelope.maxAttemptsPerLookup);
   const averageConcurrent = Math.ceil(count * envelope.maxLookupMs / envelope.periodMs * envelope.maxAttemptsPerLookup);
-  // Average rate alone cannot cover keys that become due together. Reserve
-  // enough immediately available starts and slots for the whole due burst.
-  const burstStarts = dueCount * envelope.maxAttemptsPerLookup;
+  // Any unresolved keys can align at the next deadline. Reserving only for
+  // the currently due set would falsely admit a burst just before it is due.
+  const burstStarts = count * envelope.maxAttemptsPerLookup;
   const concurrent = Math.max(averageConcurrent, burstStarts);
   return Number.isSafeInteger(startsPerSecond) && Number.isSafeInteger(concurrent) &&
     Number.isSafeInteger(burstStarts)
@@ -181,7 +181,6 @@ export function planBoundedDiscovery(
 
   const seen = new Set<string>();
   const counts = new Map<string, number>();
-  const dueCounts = new Map<string, number>();
   const due: DiscoveryProbe[] = [];
   for (const key of keys) {
     if (!record(key) || !id(key.tenantId) || !id(key.originId) ||
@@ -207,7 +206,6 @@ export function planBoundedDiscovery(
     if (key.lastProbeOutcome === "uncertain") reasons.add("uncertain_probe");
     if (nowMs > dueAtMs + envelope.maxInterruptionMs) reasons.add("coverage_gap");
     if (dueAtMs <= nowMs || key.lastProbeOutcome === "uncertain") {
-      dueCounts.set(key.tenantId, (dueCounts.get(key.tenantId) ?? 0) + 1);
       due.push({ tenantId: key.tenantId, originId: key.originId,
         objectKey: key.objectKey, grantIds: key.grantIds, dueAtMs });
     }
@@ -215,7 +213,7 @@ export function planBoundedDiscovery(
 
   const requiredByTenant: Record<string, ProbeCapacity> = Object.create(null);
   for (const [tenant, count] of counts) {
-    const required = requirement(count, dueCounts.get(tenant) ?? 0, envelope);
+    const required = requirement(count, envelope);
     const available = Object.hasOwn(envelope.tenants, tenant)
       ? envelope.tenants[tenant] : undefined;
     if (!required || !capacity(available) ||
@@ -225,12 +223,13 @@ export function planBoundedDiscovery(
       reasons.add("capacity");
     if (required) requiredByTenant[tenant] = required;
   }
-  const requiredGlobal = requirement(keys.length, due.length, envelope);
+  const requiredGlobal = requirement(keys.length, envelope);
   if (!requiredGlobal || envelope.global.startsPerSecond < requiredGlobal.startsPerSecond ||
       envelope.global.concurrent < requiredGlobal.concurrent ||
       envelope.global.burstStarts < requiredGlobal.burstStarts)
     reasons.add("capacity");
-  if (due.length > envelope.maxDispatch) reasons.add("dispatch_backlog");
+  // A future simultaneous burst must fit a single dispatch as well.
+  if (keys.length > envelope.maxDispatch) reasons.add("dispatch_backlog");
 
   const ordered = fairOrder(due, cursor);
   const probes = ordered.slice(0, envelope.maxDispatch);
