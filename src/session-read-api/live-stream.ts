@@ -80,10 +80,19 @@ export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance
   const opened = now(), refreshMs = options.refreshMs ?? LIVE_REFRESH_MS;
   let movedAt = opened, refreshedAt = opened, sentAt = opened;
   const deadline = () => AbortSignal.any([signal, AbortSignal.timeout(READ_MS)]);
-  const emit = function* (advance: LiveAdvance) {
+  const recheck = async () => {
+    if (!(await tail.refresh(deadline())) || !(await options.allowed())) throw new LiveResync("not_available");
+    refreshedAt = now();
+  };
+  const emit = async function* (advance: LiveAdvance) {
     stats.frames++; stats.events += advance.events.length;
     if (advance.storedAtMs !== null && stats.lagMs.length < 256) stats.lagMs.push(Math.max(0, now() - advance.storedAtMs));
-    yield* frames(advance, tail.cursor());
+    for (const next of frames(advance, tail.cursor())) {
+      // A slow reader can ask for the rest of a large advance long after it was read: check again first.
+      if (now() - refreshedAt >= refreshMs) await recheck();
+      if (signal.aborted) return;
+      yield next;
+    }
   };
   try {
     yield frame("ready", { sessionId: identity.sessionId, source: identity.source, complete: tail.complete });
@@ -97,18 +106,15 @@ export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance
       }
       await sleep(pollMs(now() - movedAt), signal);
       if (signal.aborted) break;
-      if (now() - refreshedAt >= refreshMs) {
-        if (!(await tail.refresh(deadline())) || !(await options.allowed())) throw new LiveResync("not_available");
-        refreshedAt = now();
-      }
+      if (now() - refreshedAt >= refreshMs) await recheck();
       const advance = await tail.poll(deadline());
       if (!advance) {
         if (now() - sentAt >= LIVE_HEARTBEAT_MS) { sentAt = now(); yield ": keep-alive\n\n"; }
         continue;
       }
       // An erasure or fence that committed during the object read wins before any content leaves.
-      if (!(await tail.refresh(deadline())) || !(await options.allowed())) throw new LiveResync("not_available");
-      refreshedAt = movedAt = sentAt = now();
+      await recheck();
+      movedAt = sentAt = now();
       yield* emit(advance);
     }
     stats.reason = "closed";

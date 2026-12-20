@@ -196,6 +196,18 @@ describe("liveFrames", () => {
     expect(stats.reason).toBe("not_available");
   });
 
+  test("a slow reader gets no further frame of a large advance once the session is fenced", async () => {
+    const f = await fixture();
+    for (const n of [1, 2, 3]) await f.put(`r${n}`, `part-${n} ${"x".repeat(150_000)}`);
+    await f.index();
+    let open = true;
+    const { out, stats } = await collect(f, async (n) => { if (n === 2) { open = false; await Bun.sleep(80); } }, async () => open);
+    expect(out).toHaveLength(3); // ready, the first frame, then the resync in place of the rest
+    expect(out[1]).toContain("part-1"); expect(out.join("")).not.toContain("part-3");
+    expect(out[2]).toBe(`event: resync\ndata: {"reason":"not_available"}\n\n`);
+    expect(stats.reason).toBe("not_available");
+  });
+
   test("cancelling the body stops the tail", async () => {
     const f = await fixture();
     await f.put("r1", "one"); await f.index();
