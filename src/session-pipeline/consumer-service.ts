@@ -46,7 +46,8 @@ import {
   prefixAllowed,
   prefixOrgResolver,
 } from "../shared/vendor.ts";
-import { postgresTlsOptions } from "../shared/postgres-tls.ts";
+import { postgresConnectionString, postgresTlsOptions } from "../shared/postgres-tls.ts";
+import { AdvanceLane, listenManifestAdvanced } from "../shared/manifest-advance.ts";
 import { createOpenSearchSearchComposition } from "../shared/opensearch-composition.ts";
 import {
   composeSearchService,
@@ -1188,7 +1189,8 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
 
   const expected = await expectedSchema();
   const tls = postgresTlsOptions();
-  const db = supabasePool(config.secret.hoopdb_url, 4, tls);
+  // The scheduled tick uses up to 4; each of the two advance lanes below runs one key at a time beside it.
+  const db = supabasePool(config.secret.hoopdb_url, 12, tls);
   await assertRuntimeIdentity(db);
   await assertServiceSchema(db);
   await assertSearchTenantGate(db);
@@ -1271,6 +1273,21 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
     ...(config.searchPreRead ? { preRead: true as const } : {}),
   };
 
+  // Sessions ingest has just stored (shared/manifest-advance.ts), indexed now instead of at the next tick. The
+  // pointer is cheap and makes a new session readable and live; the search pass re-reads the session, so it is
+  // paced by its own cost. A failed or busy pass is left to the tick, which owns retries and dead letters.
+  const pass = async (key: string, deps: ConsumerDeps) => {
+    const result = await processBatch([{ messageId: "advance", body: reconcileBody(key) }], { ...deps, requeue: async () => {} });
+    if (result.batchItemFailures.length > 0) throw new Error("advance pass failed");
+  };
+  const searchLane = new AdvanceLane((key) => pass(key, { pointer, search }), { gapMs: 1_000, duty: 10, restMs: 60_000 });
+  const pointerLane = new AdvanceLane(async (key) => { await pass(key, { pointer }); searchLane.hint(key); }, { gapMs: 250, duty: 4, restMs: 5_000 });
+  const advances = listenManifestAdvanced({ connectionString: postgresConnectionString(config.secret.hoopdb_url), ssl: tls, application_name: "96bulls-manifest-advance" },
+    (key) => { if (key.startsWith(`${config.keyPrefix}/`)) pointerLane.hint(key); });
+  // Bounded: a pass cut off by the exit rolls back, and the next tick runs it again.
+  const stopAdvances = () => Promise.race([
+    Promise.all([advances.close(), pointerLane.close(), searchLane.close()]), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
+
   let lastRun = 0;
   let consecutiveFailures = 0;
   const analytics = createAnalyticsSink(config.analytics ?? ANALYTICS_OFF, "session-pipeline-consumer", "service", {
@@ -1284,7 +1301,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
       ...CONSUMER_WORKER,
       handlers: () => ({}),
       // runWorker exits the process itself after a SIGTERM drain, so the flush rides its cleanup.
-      onShutdown: () => analytics.shutdown(),
+      onShutdown: async () => { await Promise.all([stopAdvances(), analytics.shutdown()]); },
       tick: async () => {
         const now = Date.now();
         if (now - lastRun < config.everyMinutes * 60_000) return;
@@ -1474,7 +1491,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
   } finally {
     // runWorker failed to start or threw: flush here (bounded by SERVICE_LIMITS.shutdownMs, never rejecting,
     // a no-op after onShutdown already ran).
-    await analytics.shutdown();
+    await Promise.all([stopAdvances(), analytics.shutdown()]);
     try {
       await db.end();
     } catch {}

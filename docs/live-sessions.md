@@ -1,0 +1,79 @@
+# Live sessions
+
+A session's new activity reaches every open viewer as soon as ingest has stored it. This page
+covers the read API's stream and the hint that makes a new session readable early.
+
+## How it works
+
+Ingest already seals each batch into scrubbed chunks and advances the session's `manifest.json`
+before it acknowledges the upload. That manifest is the live log: nothing is copied, and the stream
+can only show what is durably stored.
+
+1. The read API checks the manifest's ETag (every 150 ms while the session moves, 500 ms after a
+   minute of quiet, 1 s after ten). Viewers of one session share the check.
+2. When it changes, only the new chunks are read and projected with the same code as `/events`.
+3. A bounded window of recent records (1 MiB) is projected before and after. The difference is what
+   the viewer gets: new, revised and removed events.
+
+Anything that cannot be answered exactly this way ends in a `resync`, never in a guess.
+
+## `GET /v1/sessions/:sessionId/live`
+
+Query: `workspace` and `source` (required), `cursor`, `maxContent` (as on `/events`). The same bearer,
+workspace and visibility rules as `/events` apply. The answer is `text/event-stream`:
+
+| Frame | Data | What the client does |
+| --- | --- | --- |
+| `ready` | `sessionId`, `source`, `complete` | `complete: true`: the first `events` frames hold the whole session |
+| `events` | `events`, `removed`, `cursor?`, `storedAt` | merge by (`machineId`, `source`, `kind`, `eventId`); keep the last `cursor` |
+| `resync` | `reason` | drop the cursor and load `/events` again |
+| `end` | `reason`, `cursor?` | `renew`: reconnect now with the cursor; otherwise back off first |
+
+Lines that start with `:` are keep-alives. `cursor` comes only on the last frame of an advance, so a
+client that resumes can see an event twice but never miss one. `storedAt` is when the manifest was
+written, for measuring latency; it is null on the opening frame.
+
+| Status | Meaning |
+| --- | --- |
+| 404 | not found, not visible, or not indexed yet (`Retry-After: 1`) |
+| 409 `live_resync` | the cursor no longer fits; open again without it |
+| 501 | this deployment or workspace has no live stream; use `/events` |
+| 503 `live_busy` | too many open streams (1000 per process, 32 per user); use `/events` |
+
+The stream is on wherever the self-host service has a canonical store, for the workspaces in
+`READ_API_DIRECTORY_WORKSPACES`. The hosted read Worker does not serve it yet.
+
+A proxy in front must not buffer the response (`X-Accel-Buffering: no` is set) and must allow an
+idle time above 10 seconds.
+
+## When access ends
+
+A stream lasts at most 30 seconds, and a reconnect runs every check again. While it is open, the live
+pointer, the erasure fences and the operator fence are read again every 5 seconds, and always after
+new objects are read and before their content is sent. A revoked token can stay accepted for as long
+as its introspection is cached (up to 60 seconds) plus one stream, so about 90 seconds at worst.
+
+## New sessions
+
+The stream needs the session's row in `sessions.session_index`, and the self-host indexer's scan runs
+once a minute. So after each commit ingest sends the advanced manifest keys on the Postgres channel
+`sessions_manifest_advanced`, and the indexer handles them at once:
+
+- **pointer lane:** writes the pointer, which makes the session readable and live;
+- **search lane:** indexes the content for search. It reads the session again, so each session rests
+  for ten times as long as its last pass took (1 to 60 seconds).
+
+The message is a hint and holds only a manifest key. The indexer reads the manifest itself, under the
+session's lock, so a lost, repeated or forged message cannot change what is indexed. The scheduled
+scan stays the authority, with its retries and dead letters, and covers a dropped listener and
+batches large enough to be staged. There is no new table, grant or migration.
+
+The indexer's pool is 12 connections (it was 4), plus one held open for `LISTEN`. `LISTEN` needs a
+direct or session-mode connection; behind a transaction-mode pooler the hints do not arrive and
+sessions appear at the next scan.
+
+## Measuring
+
+Each closed stream logs one line with `frames`, `events`, `live_lag_p50_ms` and `live_lag_max_ms`:
+the time from the manifest being stored to its events being sent. That leaves out the client's own
+capture and upload, which must be measured from the writing machine.

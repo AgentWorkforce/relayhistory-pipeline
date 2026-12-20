@@ -91,6 +91,7 @@ import { promoteUpload } from "./upload-admission.ts";
 import { assertWithinBudget, type DeliverDeps } from "./deliver.ts";
 import { selfhostAdmissionConsumer, type SelfhostAdmissionConsumer, type SelfhostAdmissionOptions, type SelfhostAdmissionStatus } from "./selfhost-admission.ts";
 import { sqlLedger } from "./ledger-sql.ts";
+import { manifestAdvancedNotifier } from "../shared/manifest-advance.ts";
 import { s3Ledger, serverLedgerParallel, withSqlControlMirror } from "./ledger-s3.ts";
 import { tenantLimiter, type TenantLimiter } from "./tenant-limiter.ts";
 import type { Ledger, LedgerTenant } from "./ledger.ts";
@@ -306,6 +307,8 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
     : parts.close;
   const deliver: DeliverDeps = {
     ledger,
+    // Every admission mode delivers through these deps, so the indexer hears of each stored session at once.
+    advanced: manifestAdvancedNotifier(parts.run),
     ...(withSessionWrites ? { withSessionWrites } : {}),
     acceptanceMode: "canonical",
     // SCRUB_ENGINE=wasm-bindgen: the sealer bound to the verified instance; otherwise {} (unchanged).

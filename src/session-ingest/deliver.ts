@@ -101,6 +101,8 @@ export interface DeliverDeps {
   withSessionWrites?: import("../session-erase/runtime.ts").SessionWriteGuard;
   /** Verified private source packet, bound to this request only. */
   custody?:CurrentCustodyPacket;
+  /** Manifests this delivery advanced, once it is committed (shared/manifest-advance.ts). A hint: must not throw or wait. */
+  advanced?: (manifestKeys: readonly string[]) => void;
   ledger: Ledger;
   acceptanceMode?: IngestAcceptanceMode;
   target: WriteTarget;
@@ -966,6 +968,8 @@ async function writeAndCommit(
     }),
   );
   mark("commit");
+  // A replayed manifest is named too: an earlier attempt may have stored it and then lost its commit.
+  if (written?.manifests.length) deps.advanced?.(written.manifests.map((m) => m.key));
   return {
     receipt: withLimits(prepared, deps),
     outcome: staged ? "accepted_staged" : written ? "accepted" : "accepted_all_deleted",
