@@ -29,6 +29,7 @@ import { createHash } from "node:crypto";
 import { parseUploadGenerationPrefix } from "../../packages/object-store/src/layout.ts";
 import type { EraseCheckpoint, ListedVersion, PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
 import { layoutComponent } from "../shared/layout-component.ts";
+import { capturePolicySessionPatterns } from "../session-ingest/capture-policy-layout.ts";
 
 /** The fan-out redrive window (neon-s3-erasure/job.ts STAGED_ERASE_AFTER_MS, pinned by a test). */
 export const STAGED_MIN_AGE_MS = 48 * 60 * 60 * 1000;
@@ -178,6 +179,7 @@ export function planDiscoveryTargets(key: SessionEraseKey, opts: Pick<SessionEra
     { kind: "transcript", prefix: `${org}/v1/ws=${key.workspaceId}/`, match: new RegExp(`^${escapePattern(org)}/${transcript}$`) },
     { kind: "transcript", prefix: `${org}/upload-generations/`, match: new RegExp(`^${escapePattern(org)}/upload-generations/g=[0-9a-f-]{36}/${transcript}$`) },
     { kind: "pointer", prefix: `${org}/live-sessions/v1/ws=${key.workspaceId}/`, match: new RegExp(`^${escapePattern(org)}/live-sessions/v1/ws=${ws}/m=${machine}/h=${h}/s=${s}\\.json$`) },
+    ...capturePolicyTargets(opts.keyRoot, key),
   ];
 }
 
@@ -266,9 +268,20 @@ export function planTargets(req: SessionEraseBytesRequest, opts: Pick<SessionEra
     if (!stagedDirs.has(dir) || !STAGED_FILE.test(raw.slice(dir.length))) refuse("staged_outside_session");
     add({ kind: "staged", prefix: dir, exactKey: raw });
   }
+  for (const t of capturePolicyTargets(opts.keyRoot, key)) add(t);
   const list = [...targets.values()];
-  for (const t of list) assertAllowed(list, t.exactKey ? [t.exactKey] : [t.prefix + "x"]);
+  // A pattern target (the capture policy directories) admits only its own session's keys, not the bare prefix.
+  for (const t of list) assertAllowed(list, t.exactKey ? [t.exactKey] : t.match ? [] : [t.prefix + "x"]);
   return list;
+}
+
+/**
+ * The session's "new sessions only" verdicts and held records (session-ingest/capture-policy-layout.ts), every user's:
+ * held records are this session's bytes awaiting a verdict, so an erase removes them with the rest. Keyed by a hash of
+ * the canonical (source, session id) under each user's directory, so the pattern matches exactly this session.
+ */
+function capturePolicyTargets(keyRoot: string, key: Pick<SessionEraseKey, "orgId" | "workspaceId" | "source" | "sessionId">): EraseTarget[] {
+  return capturePolicySessionPatterns(keyRoot, key.orgId, key.workspaceId, key.source, key.sessionId).map(({ prefix, match }) => ({ kind: "transcript" as const, prefix, match }));
 }
 
 /**

@@ -73,6 +73,8 @@
  * included, which is stripped) can assert identity. Bodies, tokens and header
  * values are never logged.
  */
+import { capturePolicyRuntime } from "./capture-policy-hold.ts";
+import { relaycontrolCapturePolicyResolver } from "./capture-policy-resolve.ts";
 import { sqlUploadConsentStore } from "./upload-consent-sql.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -208,6 +210,12 @@ export interface RuntimeParts {
   analytics?: AnalyticsPort;
   withSessionWrites?: SessionWriteGuard;
   sessionEraseService?: SessionEraseService;
+  /**
+   * A user's "new sessions only" time from relay-control (capture-policy-resolve.ts), for a queued upload that carries
+   * no judgment of its own (a presigned direct upload). Absent: such an upload is retried under enforce, never stored
+   * unjudged.
+   */
+  capturePolicyResolve?: (tenant: LedgerTenant) => Promise<number | undefined>;
 }
 
 /** Test seams for the async consumer; production passes none. */
@@ -255,7 +263,7 @@ export function selfhostS3Ledger(keyRoot: string, parts: Pick<RuntimeParts, "run
 }
 
 /** The ingest app over the given parts. Canonical acceptance, inline writes, no fan-out, no replica, no custody. */
-export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "keyRoot" | "maxPerUser" | "maxPerOrg" | "admission"> & Partial<Pick<SelfhostIngestSettings, "sessionSelection" | "sessionErase" | "heartbeatAccept" | "claimLockBusy" | "uploadDirect" | "capturePolicyUploads" | "uploadConsent" | "ledger" | "ledgerLogCommit" | "ledgerLogErase" | "s3TenantLimit" | "s3EraseFence">>, parts: RuntimeParts, options: SelfhostRuntimeOptions = {}): SelfhostIngestRuntime {
+export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "keyRoot" | "maxPerUser" | "maxPerOrg" | "admission"> & Partial<Pick<SelfhostIngestSettings, "sessionSelection" | "sessionErase" | "heartbeatAccept" | "claimLockBusy" | "uploadDirect" | "capturePolicyUploads" | "capturePolicyHoldHours" | "uploadConsent" | "ledger" | "ledgerLogCommit" | "ledgerLogErase" | "s3TenantLimit" | "s3EraseFence">>, parts: RuntimeParts, options: SelfhostRuntimeOptions = {}): SelfhostIngestRuntime {
   const sessionSelection = settings.sessionSelection === true;
   const verified = new WeakMap<Request, IngestIdentity>();
   // INGEST_LEDGER=s3 (decision 0005, selfhost-config.ts): ONE S3 ledger for the synchronous path, the async
@@ -330,7 +338,13 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
   // ANALYTICS_SINK=collector: the same port in every admission mode.
   const analytics = parts.analytics ? { analytics: parts.analytics } : {};
   // RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS (capture-policy.ts): the same check in every admission mode.
-  const capturePolicyUploads = { capturePolicyUploads: settings.capturePolicyUploads ?? "report" as const };
+  const capturePolicyMode = settings.capturePolicyUploads ?? "report" as const;
+  // "New sessions only" per session (capture-policy-hold.ts): verdicts and holds in the Locker bucket, judged in every
+  // admission mode (report: log only, no store call).
+  const capturePolicyRt = capturePolicyRuntime({ store: parts.store, keyRoot: settings.keyRoot, holdHours: settings.capturePolicyHoldHours,
+    ...(options.nowMs ? { nowMs: options.nowMs } : {}), log: (fields) => log.info("session ingest", fields) });
+  const capturePolicyUploads = { capturePolicyUploads: capturePolicyMode, capturePolicyRuntime: capturePolicyRt };
+  const consumerCapturePolicy = { capturePolicy: { runtime: capturePolicyRt, mode: capturePolicyMode, ...(parts.capturePolicyResolve ? { resolve: parts.capturePolicyResolve } : {}) } };
   // INGEST_UPLOAD_CONSENT (upload-consent.ts): the same check on the request path and in the consumer.
   const uploadConsentConfig = settings.uploadConsent && settings.uploadConsent !== "off"
     ? { enforcement: settings.uploadConsent, store: sqlUploadConsentStore(parts.run), ...(options.nowMs ? { nowMs: options.nowMs } : {}) }
@@ -378,6 +392,7 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
     mode, deliver: consumerDeliver, concurrency: admission.concurrency, scanIntervalMs: admission.scanIntervalMs, maxAttempts: admission.maxAttempts,
     ...(options.nowMs ? { nowMs: options.nowMs } : {}), ...(options.log ? { log: options.log } : {}), ...(uploadInbox ? { uploadInbox } : {}),
     ...uploadConsent,
+    ...consumerCapturePolicy,
     // INGEST_S3_TENANT_LIMIT=on: the per-replica tenant limit defers an object (never dead-letters it). Off: unchanged.
     ...(asyncLimiter ? { deferTenantLimit: true } : {}),
     // SELFHOST_ADMISSION_AWAIT_AUTHORITY=on: an org still waiting for its fence-authority marker defers (never
@@ -398,7 +413,7 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
     ...(logCommit
       ? { logStreams: new LogStreams({ store: parts.store, keyRoot: settings.keyRoot, writer: `w_${randomUUID()}`, ...(options.nowMs ? { nowMs: options.nowMs } : {}),
             budget: (records, receivedAt) => assertWithinBudget(deliver, records, receivedAt) }),
-          logMaterializer: new LogMaterializer({ store: parts.store, keyRoot: settings.keyRoot, ...(options.nowMs ? { nowMs: options.nowMs } : {}), ...uploadConsent,
+          logMaterializer: new LogMaterializer({ store: parts.store, keyRoot: settings.keyRoot, ...(options.nowMs ? { nowMs: options.nowMs } : {}), ...uploadConsent, ...consumerCapturePolicy,
             deliver: { ...withoutSlots(deliver), ledger: selfhostS3Ledger(settings.keyRoot, parts, undefined, { logModeGuard: false }) },
             // INGEST_LEDGER_LOG_ERASE=on: a gone payload of a batch a reset superseded answers privacy superseded.
             ...(settings.ledgerLogErase === true ? { logErase: true } : {}),
@@ -667,6 +682,8 @@ export const productionRuntime: RuntimeBuilder = async (settings, env) => {
       close: async () => { await operator?.close(); await analytics.shutdown(); await pool.end(); },
       ...(analytics.destination !== "noop" ? { analytics } : {}),
       ...(operator ? { withSessionWrites: operator.withSessionWrites, sessionEraseService: operator.service } : {}),
+      // Same Control and service secret as introspection; the route is relay-control's /internal/v1/auth/capture-policy.
+      capturePolicyResolve: relaycontrolCapturePolicyResolver({ url: settings.introspectUrl, secret: settings.introspectSecret }),
     });
     operator?.start();
     return runtime;

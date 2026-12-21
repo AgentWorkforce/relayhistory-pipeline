@@ -73,6 +73,9 @@ way:
   `{root}/{org}/{buffered-batches|live-batches|live-sessions}/v1/ws={ws}/m=srv_…/` and `{root}/{org}/v1/ws={ws}/m=srv_…/`,
   for each device origin captured at begin. The machine id is `sha256(ws \x1f origin \x1f user)`, per user, so a
   prefix never holds another user's objects.
+  Also the user's "new sessions only" verdicts and held records,
+  `{root}/{org}/capture-policy-{verdict,hold}/v1/ws={ws}/u={user hash}/` (`src/session-ingest/capture-policy-layout.ts`),
+  keyed by the same per-user admission hash.
 - **Refused (`RH040`)**: a user with published or canonical state: `session_index`, `ingest_publication_heads`,
   `ingest_publication_generations`, `ingest_custody_records`, `ingest_frozen_source_owned_sessions`,
   `ingest_frozen_source_records`, `ingest_record_revisions`, `ingest_history_scope_owners`,

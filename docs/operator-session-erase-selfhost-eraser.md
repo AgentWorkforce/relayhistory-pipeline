@@ -53,6 +53,7 @@ Every version and every delete marker, by version id, of:
 | Target | Key | Mode |
 | --- | --- | --- |
 | Transcript directory, per location and date | `{keyRoot}/{org}/v1/ws={ws}/m={machine}/h={harness}/d=yyyy/mm/dd/s={sid}/` (manifest, `raw/`, anything else under it) | prefix |
+| "New sessions only" verdicts and held records, every user | `{keyRoot}/{org}/capture-policy-{verdict,hold}/v1/ws={ws}/u=<32 hex>/s=<sha256(source, sid)[:32]>/` (`src/session-ingest/capture-policy-layout.ts`) | listed under `…/ws={ws}/`, only this session's `s=` directory matched |
 | Live location pointer, per location | `{keyRoot}/{org}/live-sessions/v1/ws={ws}/m={machine}/h={harness}/s={sid}.json` | exact key, erased **last** |
 | Staged batch objects supplied by the caller | `{keyRoot}/{org}/live-batches/v1/ws={ws}/m=srv_…/b=….staged.ndjson.zst` | exact key |
 

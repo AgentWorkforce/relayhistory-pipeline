@@ -152,6 +152,9 @@ export const ALLOWED_LOG_FIELDS = new Set([
   // The consumer's search debounce line (session-pipeline/consumer.ts, SEARCH_INDEX_DEBOUNCE_SECONDS): the requeue
   // delay in seconds; a bounded integer.
   "remaining_s",
+  // "New sessions only" per session (src/session-ingest/capture-policy-hold.ts): the upload check mode
+  // (CAPTURE_POLICY_MODE_VALUES) and, per batch, the sessions withheld and held (bounded counts).
+  "capture_policy_mode", "capture_policy_withheld", "capture_policy_held",
 ]);
 
 /**
@@ -172,6 +175,8 @@ export const BOUNDED_COUNT_FIELDS: ReadonlyMap<string, number> = new Map([
   ["upload_origins", 1_000_000],
   ["store_status", 599],
   ["fallback_until_ms", Number.MAX_SAFE_INTEGER],
+  ["capture_policy_withheld", 100_000],
+  ["capture_policy_held", 100_000],
   ["selected", 100_000],
   ["skipped_budget", 100_000],
   ["skipped_control", 100_000],
@@ -228,6 +233,8 @@ export const SUMMARY_PATH_VALUES: ReadonlySet<string> = new Set(["dedicated", "s
 export const UPLOAD_TS_SOURCE_VALUES: ReadonlySet<string> = new Set(["manifest_updated_at", "none"]);
 /** `queue_origin` mirrors session-pipeline s3-events.ts QueueOrigin (pinned equal in log.test.ts). */
 export const QUEUE_ORIGIN_VALUES: ReadonlySet<string> = new Set(["s3", "requeue", "sweep"]);
+/** capture-policy-hold.ts CapturePolicyMode (RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS). */
+export const CAPTURE_POLICY_MODE_VALUES: ReadonlySet<string> = new Set(["report", "enforce"]);
 const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["store_cause", STORE_CAUSE_VALUES], ["streaming", STREAMING_VALUES],
   ["db_refusal", DB_REFUSAL_VALUES], ["client_kind", CLIENT_KIND_VALUES], ["client_os", CLIENT_OS_VALUES],
@@ -235,6 +242,7 @@ const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["db_error_detail", DB_ERROR_DETAIL_VALUES], ["db_client_phase", DB_CLIENT_PHASE_VALUES],
   ["lock_retry_outcome", LOCK_RETRY_OUTCOME_VALUES], ["queue_origin", QUEUE_ORIGIN_VALUES],
   ["summary_path", SUMMARY_PATH_VALUES], ["upload_ts_source", UPLOAD_TS_SOURCE_VALUES],
+  ["capture_policy_mode", CAPTURE_POLICY_MODE_VALUES],
 ]);
 /** Shaped fields: emitted only when the string matches its pattern AND the scrubber leaves it unchanged (else
  * dropped). `client_version` is a release version (client-agent.ts CLIENT_VERSION, pinned equal in

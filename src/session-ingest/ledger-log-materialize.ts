@@ -44,7 +44,8 @@
  */
 import { createHash } from "node:crypto";
 import { isObjectStoreError, objectKey, readAll, type ObjectStore } from "../shared/vendor.ts";
-import { assertNoLaterPrivacyControl, INBOX_NAMESPACE, inboxConsentCap, outcomeKey, receiptDir, writeOutcome } from "./async-admission.ts";
+import { assertNoLaterPrivacyControl, INBOX_NAMESPACE, inboxCapturePolicy, inboxConsentCap, outcomeKey, receiptDir, writeOutcome, type InboxCapturePolicy } from "./async-admission.ts";
+import { consumerCapturePolicy, consumerGate, type ConsumerCapturePolicy } from "./admission-consumer.ts";
 import { deliverPrepared, type DeliverDeps } from "./deliver.ts";
 import { assertTenantSegment, IngestWriteError } from "./writer.ts";
 import { LedgerUnavailableError, type LedgerTenant } from "./ledger.ts";
@@ -288,7 +289,7 @@ export async function materializedAtLeast(store: ObjectStore, keys: LogKeys): Pr
  * collection could take between a retry's PUT and its append. No admission time inside: received_at is the entry's
  * own atMs (the append). `receivedAtMs` is still read from a slice-3-era payload.
  */
-interface StoredPayload { v: 1; journalSeq?: number; receivedAtMs?: number; consentCap?: unknown; receipt: PreparedDelivery["receipt"]; records: PreparedDelivery["records"] }
+interface StoredPayload { v: 1; journalSeq?: number; receivedAtMs?: number; consentCap?: unknown; capturePolicy?: unknown; receipt: PreparedDelivery["receipt"]; records: PreparedDelivery["records"] }
 /** The payload's consent cap: absent (undefined), valid, or malformed (null: the payload is refused as invalid). */
 const payloadConsentCap = (p: StoredPayload): OperatorSharingCap | undefined | null => {
   if (p.consentCap === undefined) return undefined;
@@ -329,6 +330,8 @@ export interface LogMaterializerDeps {
   deliver: DeliverDeps;
   /** INGEST_UPLOAD_CONSENT, as the admission consumer has it: consent is re-checked at apply time (with the payload's cap). */
   uploadConsent?: UploadConsentConfig;
+  /** "New sessions only" (capture-policy-hold.ts): the batch is judged at apply time under the policy its payload carries. */
+  capturePolicy?: ConsumerCapturePolicy;
   nowMs?: () => number;
   log?: (fields: Record<string, unknown>) => void;
   /**
@@ -422,6 +425,14 @@ export class LogMaterializer {
     return outcome;
   }
 
+  /** The capture policy gate for a batch: the payload's policy, else (none carried) relay-control's answer now. */
+  async #capturePolicy(tenant: LedgerTenant, originId: string, carried: InboxCapturePolicy | undefined, consentCap: OperatorSharingCap | undefined): Promise<Pick<DeliverDeps, "capturePolicy">> {
+    const cp = this.deps.capturePolicy;
+    const policy = await consumerCapturePolicy(cp, tenant, originId, carried);
+    return policy && cp ? { capturePolicy: consumerGate(cp, policy, this.deps.deliver,
+      { ...(this.deps.uploadConsent ? { uploadConsent: this.deps.uploadConsent } : {}), ...(consentCap ? { consentCap } : {}), ...(this.deps.log ? { log: this.deps.log } : {}) }) } : {};
+  }
+
   /** The snapshot rule alone (no pending / in-flight retry): a reset begun after the batch's admission dooms it. */
   async #superseded(tenant: LedgerTenant, b: Extract<LogEntry, { kind: "batches" }>["batches"][number]): Promise<boolean> {
     if (!b.admitted) return false;
@@ -436,6 +447,8 @@ export class LogMaterializer {
     let receivedAtMs: number | undefined;
     let consentCap: OperatorSharingCap | undefined;
     let uncapped = false;
+    let policy: InboxCapturePolicy | undefined;
+    let policyRead = false;
     for (const ref of b.payloads) {
       let p: unknown;
       try { p = await readJson(store, ref.key); } catch (error) { if (error instanceof SyntaxError) return "skipped:payload_invalid"; throw error; }
@@ -452,6 +465,12 @@ export class LogMaterializer {
       if ((cap && uncapped) || (!cap && consentCap)) return "skipped:payload_invalid";
       if (!cap) uncapped = true;
       consentCap ??= cap;
+      // One batch, one policy: payloads of one batch that disagree are not something admission writes.
+      let carried: InboxCapturePolicy | undefined;
+      try { carried = inboxCapturePolicy(p.capturePolicy); } catch { return "skipped:payload_invalid"; }
+      if (policyRead && JSON.stringify(carried) !== JSON.stringify(policy)) return "skipped:payload_invalid";
+      policy = carried;
+      policyRead = true;
       receipt ??= p.receipt;
       receivedAtMs ??= p.receivedAtMs;
       // The snapshot's journal seq first; a payload without one (a slice-2-era payload) judges as seq 0, the
@@ -496,6 +515,7 @@ export class LogMaterializer {
         // The journal re-check at write time: a reset completed after the upload began refuses the batch.
         admissionGate: () => assertNoLaterPrivacyControl(store, keyRoot, tenant, journalSeq, now()),
         consentGate,
+        ...(await this.#capturePolicy(tenant, originId, policy, consentCap)),
       }, tenant, prepared);
       return r.outcome as MaterializedOutcome;
     } catch (error) {

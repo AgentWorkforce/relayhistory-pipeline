@@ -1,5 +1,6 @@
 import type {CurrentCustodyPacket,CurrentCustodyAck} from "./custody-protocol.ts";
 import { sessionKey } from "./upload-consent.ts";
+import { enforcing, holdJournalSeq, judgeBatch, settleJudged, sweepHolds, writeHolds, type CapturePolicyGate } from "./capture-policy-hold.ts";
 import {validatedCustodyAck} from "./custody-ack.ts";
 /**
  * `POST /v1/delivery/batches` without Neon: every accepted batch is in S3
@@ -209,6 +210,11 @@ export interface DeliverDeps {
    * claim never calls it: those admit nothing new.
    */
   consentGate?: (dropped: ReadonlySet<string>, phase: "admit" | "commit") => Promise<void>;
+  /**
+   * The caller's capture policy (capture-policy-hold.ts), self-host only: judged after the claim and the deletion
+   * fence, before consent and any write. Absent: nothing is judged (the hosted Worker, or no policy).
+   */
+  capturePolicy?: CapturePolicyGate;
 }
 
 /** Whether this deployment routes Babysitter upserts to retention buckets (see `DeliverDeps.babysitterRetention`). */
@@ -264,7 +270,12 @@ export interface DeliverResult {
     timing_ms: Record<string, number>;
     /** Present only with `lockRetryBudgetMs` (buffered): this delivery's lock retry fields. */
     lock_retry?: LockRetryFields;
+    /** Present only with `capturePolicy`: sessions acknowledged and not stored, and sessions held, by count. */
+    capture_policy_withheld?: number;
+    capture_policy_held?: number;
   };
+  /** With `capturePolicy` (enforce): the (source, session id) pairs withheld as predating the policy. */
+  capturePolicyWithheld?: [string, string][];
 }
 
 /** Code only: storage and ledger messages can quote keys. */
@@ -807,33 +818,59 @@ async function deliverPreparedInner(deps: DeliverDeps, tenant: LedgerTenant, pre
   if (claim.kind === "replay_fast")
     return { custodyAck:claim.custodyAck,receipt: withLimits(prepared, deps), outcome: "replay_fast", stats: { ...base, deleted_sessions: claim.deleted.length, stale: claim.stale.length, timing_ms: timing } };
 
+  // Enforcing "new sessions only": the privacy journal seq its holds record, read BEFORE the admission check, so a
+  // reset or re-enable that completes after this read refuses a later release of what this batch holds.
+  const holdSeq = enforcing(deps.capturePolicy) ? await stage("capture_policy", () => holdJournalSeq(deps.capturePolicy!, tenant)) : 0;
   if (deps.admissionGate) { await stage("admission_gate", deps.admissionGate); mark("admission_gate"); }
-  const dropped: ReadonlySet<string> = new Set(claim.deleted.map(([s, id]) => sessionKey(s, id)));
+  const fenced: ReadonlySet<string> = new Set(claim.deleted.map(([s, id]) => sessionKey(s, id)));
+  // Capture policy "new sessions only" (capture-policy-hold.ts): a session that predates the policy is acknowledged
+  // and never stored; one whose start is not known yet is held. Before consent, so consent never refuses (and so
+  // stalls) a batch over sessions that store nothing; like fenced sessions, they are passed to it as dropped.
+  const policy = deps.capturePolicy;
+  const judged = policy ? await stage("capture_policy", () => judgeBatch(policy, tenant, prepared, fenced)) : undefined;
+  const withheld = judged ? new Set([...judged.withheld, ...judged.held.keys()]) : new Set<string>();
+  const dropped: ReadonlySet<string> = withheld.size ? new Set([...fenced, ...withheld]) : fenced;
   if (deps.consentGate) await consentStage(deps, dropped, "admit");
   // The deletion filter (records of sessions the user deleted from this origin are
   // acknowledged, not stored) and the replay fast path (records already stored at or
   // above their revision are acknowledged, not written again).
   const deleted = new Set(claim.deleted.map(([s, id]) => pair(s, id)));
+  const unwritten = withheld.size ? new Set([...deleted, ...withheld]) : deleted;
   const stale = new Set(claim.stale);
   const keep: number[] = [];
   prepared.records.forEach((r, i) => {
-    if (!stale.has(i) && !(r.session_id && deleted.has(pair(r.source, r.session_id)))) keep.push(i);
+    if (!stale.has(i) && !(r.session_id && unwritten.has(pair(r.source, r.session_id)))) keep.push(i);
   });
-  const write = () => writeAndCommit(deps, tenant, prepared, sessions, deleted, keep, claim.resets, claim.claimToken, { ...base, stale: stale.size }, timing, mark, now, tally);
+  // Held records reach their hold before the commit: a failure here is a 503 and the retry resumes the claim.
+  if (policy && judged && judged.held.size) await stage("capture_policy_hold", () => writeHolds(policy, tenant, prepared, judged, prepared.records.filter((_, i) => !stale.has(i)), holdSeq));
+  const write = () => writeAndCommit(deps, tenant, prepared, sessions, unwritten, keep, claim.resets, claim.claimToken, { ...base, stale: stale.size }, timing, mark, now, tally);
   const work = () => deps.withSessionWrites && keep.length
     ? deps.withSessionWrites(tenant, groupRecords(keep.map(i => prepared.records[i]!), now()).groups.map(g => [g.source, g.sessionId] as [string, string]), write)
     : write();
-  if (!deps.slots) return work();
-  const holder = (deps.requestId ?? (() => crypto.randomUUID()))();
-  const slot = await stage("slot", () => deps.ledger.acquireSlot({ tenant, holder, ...deps.slots! }));
-  // The claim stays pending: the retry resumes it.
-  if (!slot.ok) throw new DeliveryBusyError("tenant_slots", slot.retryAfterSeconds);
-  try {
-    return await work();
-  } finally {
-    // A lost release expires by TTL.
-    await deps.ledger.releaseSlot(tenant, holder).catch(() => {});
-  }
+  const slotted = async () => {
+    if (!deps.slots) return work();
+    const holder = (deps.requestId ?? (() => crypto.randomUUID()))();
+    const slot = await stage("slot", () => deps.ledger.acquireSlot({ tenant, holder, ...deps.slots! }));
+    // The claim stays pending: the retry resumes it.
+    if (!slot.ok) throw new DeliveryBusyError("tenant_slots", slot.retryAfterSeconds);
+    try {
+      return await work();
+    } finally {
+      // A lost release expires by TTL.
+      await deps.ledger.releaseSlot(tenant, holder).catch(() => {});
+    }
+  };
+  const result = await slotted();
+  if (!policy) return result;
+  // After the commit, best effort: settle the holds of sessions this batch decided, and now and then sweep the org's.
+  if (judged) await settleJudged(policy, tenant, judged);
+  void sweepHolds(policy, tenant.orgId);
+  const policyWithheld = judged ? [...judged.withheld].map((k) => JSON.parse(k) as [string, string]) : [];
+  return {
+    ...result,
+    stats: { ...result.stats, deleted_sessions: deleted.size, capture_policy_withheld: judged?.withheld.size ?? 0, capture_policy_held: judged?.held.size ?? 0 },
+    ...(policyWithheld.length ? { capturePolicyWithheld: policyWithheld } : {}),
+  };
 }
 
 async function writeAndCommit(

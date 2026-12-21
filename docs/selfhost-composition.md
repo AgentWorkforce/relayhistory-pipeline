@@ -350,9 +350,7 @@ the original sketch below in four ways:
   deletes stay as before.
   Uploads (`/v1/delivery/batches`, `/v1/turns/batches`): Agent Relay Desktop
   names the policy revision it applies in `X-Agent-Relay-Capture-Policy-Revision`.
-  When the policy sets any key, a missing or older revision, or (under
-  `sharing_mode: new`) a `session` record whose `first_activity_ms` is before
-  the policy's `sharing_mode_since`, is logged with
+  When the policy sets any key, a missing or older revision is logged with
   `metric: capture_policy_upload_violation`.
   An All-only policy, optionally accompanied by `user_retroactive_delete`, does
   not require a revision header: it places no restriction on upload content,
@@ -363,11 +361,66 @@ the original sketch below in four ways:
   without the person's confirmed choice still holds before storage.
   `RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS=report` (default) accepts it;
   `enforce` refuses it 409 `capture_policy_stale` (Desktop retries and sends
-  the new revision after its next policy read) or 422
-  `capture_policy_session_predates_policy`. Roll out in report, watch the log
-  for violations from current Desktops, then switch to enforce. Direct-to-S3
-  uploads are gated at Control's credentials route
-  (`SELFHOST_CAPTURE_POLICY_UPLOADS`), not here.
+  the new revision after its next policy read). Roll out in report, watch the
+  log for violations from current Desktops, then switch to enforce. Control's
+  credentials route (`SELFHOST_CAPTURE_POLICY_UPLOADS`) checks the revision of
+  a direct-to-S3 upload.
+
+  **Sharing only new sessions** (`sharing_mode: new` with a saved
+  `sharing_mode_since`; `src/session-ingest/capture-policy-hold.ts`). Judged
+  per session, never per batch, in every admission path: the synchronous
+  route, HTTP-queued admissions, presigned direct uploads and log-mode
+  materialization all pass through `deliverPrepared`, where the check runs
+  after the claim and the deletion fence and before consent and any write.
+  A session predates the policy when the start Desktop recorded for it at
+  capture (a `session` record's `first_activity_ms`) is earlier than
+  `sharing_mode_since`. When the upload arrives does not matter: an offline
+  laptop, or a batch retried after the policy was saved, carries its true
+  start. Turn batches (relay turns) are not captured sessions and are never
+  judged; records with no session ride along.
+  - `enforce`: a predating session's records are acknowledged in the receipt
+    and never stored, in that batch and in every later one, whether or not
+    the later batch carries a `session` record. Nothing refuses the batch, so
+    no Desktop build (including those that block their upload job on a
+    refusal) stalls. The synchronous response lists the withheld sessions in
+    the additive field `capture_policy_withheld: [{source, session_id}]`.
+    Desktop can send a session's events before the record that carries its
+    start (history rows are ingested apart from the session row, and the
+    start is set after the events), so the records of a session whose start is
+    not known yet are **held**: written to a per-session hold area,
+    acknowledged and not stored. When the start arrives, the hold is released
+    through the ordinary delivery path (new) or deleted (predates). A reset or
+    re-enable completed after the hold refuses its release, and the hold is
+    deleted. A hold whose start never arrives is deleted after
+    `RELAYHISTORY_SELFHOST_CAPTURE_POLICY_HOLD_HOURS` (default 72, 1..336):
+    fail closed. The first verdict for a (user, session, since) is written
+    create-once and stands while the policy keeps that `since`. A later
+    record claiming an earlier start is logged (`start_moved`), not acted on.
+  - `report` (default): nothing is read, written or withheld. The log line
+    `route: ingest.capture_policy` counts the sessions enforce would withhold
+    (`session_predates`) or hold (`start_unknown`).
+  - An inbox written by the request path carries its judgment of the caller's
+    policy. A presigned direct upload carries none, so the consumer asks
+    relay-control for the user's policy (`POST <RELAYCONTROL_INTROSPECT_URL>/internal/v1/auth/capture-policy`,
+    the introspection service secret, a 60 s cache). Under `enforce`, an
+    upload it cannot judge (an older Control without the route, a member no
+    longer in the organization, Control unreachable) is retried, and the inbox
+    keeps the bytes; it is never stored unjudged. Upgrade relay-control first.
+  - Verdicts and holds live in the Locker bucket under the organization's own
+    prefix, `<root>/<org>/capture-policy-{verdict,hold}/v1/ws=<ws>/u=<user hash>/s=<session hash>/`.
+    Removing the organization's prefix removes them with the rest, the
+    per-session operator erase removes the session's directory under every
+    user, and the operator user erase removes the user's. Held records are scrubbed at rest, as an
+    admission inbox object is.
+  - A hold left by an earlier `new` policy is settled when its session's start
+    arrives under a later `new`, or it expires. A caller with no new-session
+    restriction (another mode, or an override role, which is served no sharing
+    mode) never releases a hold.
+  - Not covered: with `INGEST_LEDGER_LOG_COMMIT=on` and
+    `INGEST_UPLOAD_CONSENT` on, the admit-time consent check runs before the
+    materializer judges the batch, so consent can hold a batch over a session
+    the policy would withhold. Both are off by default; the materializer
+    still never stores the withheld session.
 - Operator session erase: `/internal/v1/session-erase/...`
   (`docs/operator-session-erase-contract.md`) is reachable only from inside the
   cluster, for relay-control. The wrapper forwards GET and POST (other methods: 405) to the app without
@@ -496,7 +549,7 @@ the sibling routes admitted by `READ_API_DIRECTORY_WORKSPACES`.
 | `coordination-advisor` | `COORDINATION_ADVISOR_ENABLED` (exactly `true`; default off) | `READ_API_DIRECTORY_WORKSPACES` (the same canary allowlist as the read API; unset or empty scans no workspace), `COORDINATION_ADVISOR_FACTS_BACKEND` (`clickhouse` default, `postgres` needs migration `062070`), optional `COORDINATION_ADVISOR_INTERVAL_SECONDS` (default `120`), `COORDINATION_ADVISOR_PAIR_COOLDOWN_SECONDS` (default `21600`, per urgency), `COORDINATION_ADVISOR_SESSION_HOURLY_CAP` (default `3`), `COORDINATION_ADVISOR_RELAY_DM_ENABLED` (exactly `true`; default off) with `COORDINATION_ADVISOR_RELAY_URL` (https, http only on loopback; no credentials, query or fragment), `WORKER_HEALTH_PORT`; cooldown and cap survive a restart only with `062070` applied (see `docs/coordination-live-advisories.md`). `HOOPDB_URL` as the `HOOPDB_RUNTIME_ROLE` login (section 4): like every worker it waits on `/readyz` for the full migration set, and the migrator grants that role the advisor's functions (`src/hoopdb/migrate-guards.ts` `RUNTIME_APPLICATION_FUNCTIONS`); on plain Postgres those migrations also name the Supabase roles (`service_role` and others), which `HOOPDB_SUPABASE_SHIM=true` creates (`supabase/tests/supabase_shim.sql`) and which must otherwise exist before the migrate Job. The startup Locker and tenant check every worker runs (`src/shared/env.ts` `vendorBindings`; the advisor never reads a Locker object): `LOCKER_BUCKET` with `LOCKER_PROVIDER` unset/`s3`/`gcs` and their settings as for the other workers, or `azure` (`LOCKER_AZURE_ACCOUNT`, optional `LOCKER_ENDPOINT`) or `fs` (`LOCKER_FS_ROOT` and one of `RELAYHISTORY_SELFHOST_INGEST`, `_READ_API` or `_PIPELINE_CONSUMER` set to `true`; in this process only the Locker check reads it), and `TENANT_ORG_ID` or `PIPELINE_ORG_FROM_PREFIX=true` (checked only; the scan takes each org from the directory rows). Optional `SESSION_INTEL_CONFLICTS_ENABLED`, `COORDINATION_ADVISOR_INCARNATION_ENABLED` (both exactly `true`; default off; the latter is refused with the DM flag). Operator control rows in `sessions.session_intel_controls` (migration `062160`, deny by default): a `global` row and a `workspace` row per workspace (`org_id`, `workspace_id`), both enabled, for `advisor` before a workspace is scanned, for `dm` before it is DMed and for `conflicts` before conflict rows; a missing row or a failed read is off ([session-intel-controls.md](session-intel-controls.md)) | `HOOPDB_URL` password, `SESSION_PIPELINE_SECRET_JSON` (with `clickhouse`, only for the ClickHouse backend), `COORDINATION_ADVISOR_RELAY_TOKEN` (only read when the DM flag is on), the Locker keys the startup check requires (`LOCKER_AZURE_ACCOUNT_KEY` for `azure`; none for `fs`) |
 | `work-groups-producer` | `WORK_GROUPS_PRODUCER_ENABLED` (exactly `true`; default off) | `READ_API_DIRECTORY_WORKSPACES` (`*` or the canary workspace list; empty publishes nothing), optional `WORK_GROUPS_PRODUCER_INTERVAL_SECONDS` (default `120`), optional `WORK_GROUPS_PRODUCER_RUN_ONCE` (unset/empty/`false` = continuous; exactly `true` = one gated tick for exactly one allowlisted workspace; anything else refuses startup), `WORKER_HEALTH_PORT`, `HOOPDB_URL`, the normal worker Locker/startup bindings, and both effective M3-1 `work_groups` control rows. The continuous workspace census advances a bytewise `(org_id, workspace_id)` keyset by at most 1,000 workspaces per tick and restarts after its final page. One-shot mode exits successfully only after one non-empty, non-truncated publish. Both modes write only through `sessions.work_groups_publish_v1`; missing evidence, a truncated input or a failed control read publishes nothing for that workspace. | `HOOPDB_URL` password and the Locker key required by the selected provider; no model, relay or cursor-signing secret |
 | `session-publication` | `INGEST_PUBLISH_ENABLED` | `INGEST_PUBLISH_{BUCKET,EXPECT_GENERATION,AWS_ACCOUNT_ID,SUPABASE_PROJECT_REF,INSTANCE_ID,SECRET_ARN,KMS_KEY_ARN,INSTANCE_PROFILE_ARN,ROLE_NAME}`, `AWS_REGION=us-east-1`, `HOOPDB_DB_MODE=supabase`, optional `INGEST_PUBLISH_BUDGET_MS`, `INGEST_PUBLISH_BATCH_LIMIT`, `WORKER_HEALTH_PORT` | none in env: IMDSv2 plus Secrets Manager (see the caveat in section 1) |
-| `session-ingest` | `RELAYHISTORY_SELFHOST_INGEST` | `RELAYHISTORY_INGEST_ORIGIN`, `RELAYCONTROL_INTROSPECT_URL`, `RELAYHISTORY_INGEST_DATABASE_URL`, `SESSION_POSTGRES_TLS_PROFILE`, `LOCKER_BUCKET` (+ Locker endpoint/region or Pod Identity/GCS), optional `RELAYHISTORY_INGEST_PORT`, `INGEST_KEY_ROOT`, `INGEST_MAX_PER_USER`, `INGEST_MAX_PER_ORG`, `RELAYHISTORY_INGEST_PG_POOL_MAX`, `ALLOW_IN_CLUSTER_HTTP`, `SELFHOST_INGEST_ADMISSION` (`sync` default, `async`, `drain`) with `SELFHOST_ADMISSION_CONCURRENCY` / `_SCAN_MS` / `_MAX_ATTEMPTS` / `_AWAIT_AUTHORITY` (`on`; default off), `SESSION_ERASE_API_ENABLED` (`1`; default off), `RELAYHISTORY_SELFHOST_SESSION_SELECTION`, `RELAYHISTORY_SELFHOST_HEARTBEAT_ACCEPT` (both `true`; default off), `RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS` (`report` default, `enforce`; the capture policy upload check, section 2), `RELAYHISTORY_SELFHOST_INTROSPECT_POSITIVE_TTL_MS` (positive introspection cache in ms, `0`-`60000`; default `0` = off; revocation lag = the TTL), `INGEST_CLAIM_LOCK_BUSY` (`on`; default off; a claim lock wait is a 429 with Retry-After 5-10 s, section 3), `INGEST_LEDGER` (`sql` default, `s3`; requires the fence-authority marker, section 5 "session-ingest upload ledger"), `INGEST_S3_TENANT_LIMIT` (`on`; default off; needs `s3`) with `INGEST_ASYNC_MAX_PER_ORG` (section 5), `INGEST_LEDGER_BUCKET` (+ `INGEST_LEDGER_REGION`, default `LOCKER_REGION`, and `INGEST_LEDGER_ENDPOINT`, default `LOCKER_ENDPOINT` only in the same region; default unset = the ledger stays in `LOCKER_BUCKET`; needs `s3`), `INGEST_LEDGER_HOME_GUARD` (`on`; default off; needs `s3`; [ledger-relocation.md](ledger-relocation.md)), `INGEST_S3_ERASE_FENCE` (`on`; default off; needs `s3`; section 5 "session-ingest upload ledger"), `INGEST_LEDGER_LOG_COMMIT` (`on`; default off; needs `s3`; non-production only, section 5), `INGEST_LEDGER_LOG_ERASE` (`on`; default off; needs `s3` and `INGEST_LEDGER_LOG_COMMIT=on`; section 5), `INGEST_SEAL_WORKERS` (`0`-`32`; default `0` = off; the raw-chunk seal (scrub, zstd, sha256) on that many worker threads, capped at the CPUs available; byte-identical output, refused with `SCRUB_ENGINE=wasm-bindgen`; `src/session-ingest/seal-pool.ts`) | `RELAYCONTROL_INTROSPECT_SECRET`, `RELAYHISTORY_INGEST_DATABASE_URL` (password), Locker keys, `SESSION_ERASE_API_SECRET` (+ `_PREVIOUS` during a rotation; at least 32 characters; only read when the erase flag is on) |
+| `session-ingest` | `RELAYHISTORY_SELFHOST_INGEST` | `RELAYHISTORY_INGEST_ORIGIN`, `RELAYCONTROL_INTROSPECT_URL`, `RELAYHISTORY_INGEST_DATABASE_URL`, `SESSION_POSTGRES_TLS_PROFILE`, `LOCKER_BUCKET` (+ Locker endpoint/region or Pod Identity/GCS), optional `RELAYHISTORY_INGEST_PORT`, `INGEST_KEY_ROOT`, `INGEST_MAX_PER_USER`, `INGEST_MAX_PER_ORG`, `RELAYHISTORY_INGEST_PG_POOL_MAX`, `ALLOW_IN_CLUSTER_HTTP`, `SELFHOST_INGEST_ADMISSION` (`sync` default, `async`, `drain`) with `SELFHOST_ADMISSION_CONCURRENCY` / `_SCAN_MS` / `_MAX_ATTEMPTS` / `_AWAIT_AUTHORITY` (`on`; default off), `SESSION_ERASE_API_ENABLED` (`1`; default off), `RELAYHISTORY_SELFHOST_SESSION_SELECTION`, `RELAYHISTORY_SELFHOST_HEARTBEAT_ACCEPT` (both `true`; default off), `RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS` (`report` default, `enforce`; the capture policy upload check, section 2), `RELAYHISTORY_SELFHOST_CAPTURE_POLICY_HOLD_HOURS` (`1`-`336`; default `72`; how long the records of a session whose start is not known yet are held under an enforced "new sessions only" policy, section 2), `RELAYHISTORY_SELFHOST_INTROSPECT_POSITIVE_TTL_MS` (positive introspection cache in ms, `0`-`60000`; default `0` = off; revocation lag = the TTL), `INGEST_CLAIM_LOCK_BUSY` (`on`; default off; a claim lock wait is a 429 with Retry-After 5-10 s, section 3), `INGEST_LEDGER` (`sql` default, `s3`; requires the fence-authority marker, section 5 "session-ingest upload ledger"), `INGEST_S3_TENANT_LIMIT` (`on`; default off; needs `s3`) with `INGEST_ASYNC_MAX_PER_ORG` (section 5), `INGEST_LEDGER_BUCKET` (+ `INGEST_LEDGER_REGION`, default `LOCKER_REGION`, and `INGEST_LEDGER_ENDPOINT`, default `LOCKER_ENDPOINT` only in the same region; default unset = the ledger stays in `LOCKER_BUCKET`; needs `s3`), `INGEST_LEDGER_HOME_GUARD` (`on`; default off; needs `s3`; [ledger-relocation.md](ledger-relocation.md)), `INGEST_S3_ERASE_FENCE` (`on`; default off; needs `s3`; section 5 "session-ingest upload ledger"), `INGEST_LEDGER_LOG_COMMIT` (`on`; default off; needs `s3`; non-production only, section 5), `INGEST_LEDGER_LOG_ERASE` (`on`; default off; needs `s3` and `INGEST_LEDGER_LOG_COMMIT=on`; section 5), `INGEST_SEAL_WORKERS` (`0`-`32`; default `0` = off; the raw-chunk seal (scrub, zstd, sha256) on that many worker threads, capped at the CPUs available; byte-identical output, refused with `SCRUB_ENGINE=wasm-bindgen`; `src/session-ingest/seal-pool.ts`) | `RELAYCONTROL_INTROSPECT_SECRET`, `RELAYHISTORY_INGEST_DATABASE_URL` (password), Locker keys, `SESSION_ERASE_API_SECRET` (+ `_PREVIOUS` during a rotation; at least 32 characters; only read when the erase flag is on) |
 | `session-erase-bytes` (Job) | `SESSION_ERASE_BYTES_ENABLED` (exactly `1`; see below) | `SESSION_ERASE_S3_BUCKET`, `SESSION_ERASE_S3_REGION`, `SESSION_ERASE_REQUEST_FILE`, optional `SESSION_ERASE_S3_ENDPOINT` (bare origin; https, loopback, or a Service name with `ALLOW_IN_CLUSTER_HTTP`), `SESSION_ERASE_KEY_ROOT` (default `96bulls`, must equal `INGEST_KEY_ROOT`), `SESSION_ERASE_DRY_RUN` (`1` = list and count only), `SESSION_ERASE_CONCURRENCY` (1..16, default 4) | `SESSION_ERASE_S3_ACCESS_KEY_ID[_FILE]`, `SESSION_ERASE_S3_SECRET_ACCESS_KEY[_FILE]`: a separate eraser key (ListBucketVersions + DeleteObjectVersion on the key root), not the ingest writer's key |
 | `s3-ledger-rearm-sweeper` (Deployment) | `INGEST_REARM_SWEEPER_ENABLED` (exactly `true`) | `INGEST_REARM_BUCKET`, `INGEST_REARM_REGION`, optional `INGEST_REARM_ENDPOINT` (bare origin), `INGEST_REARM_KEY_ROOT` (default `96bulls`, must equal `INGEST_KEY_ROOT`), `INGEST_REARM_ORGS` (comma list; unset = every org), `INGEST_REARM_DRY_RUN` (`1` = classify and count only), `INGEST_REARM_CONCURRENCY` (1..16, default 4), `INGEST_REARM_MAX_MARKERS` (default 500 per pass), `INGEST_REARM_INTERVAL_MS` (default 600000), `INGEST_REARM_CREDENTIALS=keys`, `INGEST_REARM_LEDGER_BUCKET` (+ `INGEST_REARM_LEDGER_REGION`; must equal the edge's `INGEST_LEDGER_BUCKET`: markers, completion records and stubs are read there, fences stay in `INGEST_REARM_BUCKET`; [ledger-relocation.md](ledger-relocation.md)) | `INGEST_REARM_S3_ACCESS_KEY_ID[_FILE]`, `INGEST_REARM_S3_SECRET_ACCESS_KEY[_FILE]`: ListBucket on the bucket (unconditioned: a conditioned one turns a missing-object HEAD into a 403, which aborts the pass `access_denied`), Get on `.admission-inbox/*/ledger/rearm/*`, `*/ledger/owners/*`, `*/upload-fences.json`, `.ledger/rearm-sweeper/*` and the canonical `v1/ws=*/m=srv_*/h=*/d=*/s=*/manifest.json` (deriving an unstamped stub's machine), Put on `ledger/rearm/*.done/*`, `ledger/rearm/*.corrupt/*` and `.ledger/rearm-sweeper/*` (its durable cursor), ListBucketVersions + DeleteObjectVersion on the canonical layout. See `src/session-ingest/rearm-sweeper.ts` |
 | workers | per service (`docs/local-stack.md`) | `HOOPDB_URL`, `WORKER_HEALTH_PORT`, optional `HOOPDB_POOL_MAX` (shared pool size per replica; default `8`, `1`-`64`, anything else is refused at startup; lower it when a pooler caps clients per role) | `HOOPDB_URL` password |

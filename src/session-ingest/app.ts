@@ -7,7 +7,8 @@ import {orderedControl,orderedControlResult,type OrderedControl} from "./control
 import { registerSessionEraseRoutes, SESSION_ERASE_DISABLED, type SessionEraseConfig, type SessionEraseService } from "./session-erase.ts";
 import { checkUploadConsent, CONSENT_SCOPE, ConsentWriteRefused, sessionKey, UploadConsentRequired, validateConsentWrite, type ConsentWrite, type UploadConsentConfig } from "./upload-consent.ts";
 import { operatorSharingCap } from "./capture-policy.ts";
-import { assertUserDeleteAllowed, CAPTURE_POLICY_REVISION_HEADER, uploadPolicyError, uploadPolicyViolation, type CapturePolicySubject, type CapturePolicyUploadsMode } from "./capture-policy.ts";
+import { assertUserDeleteAllowed, CAPTURE_POLICY_REVISION_HEADER, capturePolicySince, uploadPolicyError, uploadPolicyViolation, type CapturePolicySubject, type CapturePolicyUploadsMode } from "./capture-policy.ts";
+import type { CapturePolicyGate, CapturePolicyRuntime } from "./capture-policy-hold.ts";
 /**
  * The 96Bulls session ingest: relayhistory's delivery write contract
  * (relayhistory-cloud packages/relayhistory/src/routes/delivery.ts), served
@@ -55,7 +56,7 @@ import type { DbErrorDiagnosis } from "./db-error-class.ts";
 import { advertisedDeliveryLimits } from "./advertised-limits.ts";
 import { DeliveryBusyError, DeliveryError, MAX_DELIVERY_BYTES, type HistoryExportBatch } from "./vendor/delivery/delivery-contracts.ts";
 import { AcquisitionRefusedError } from "./acquisition-refusal.ts";
-import { parseDeliveryRequest, requireDeliveryAccount, prepareDelivery } from "./vendor/delivery/prepare.ts";
+import { parseDeliveryRequest, requireDeliveryAccount, prepareDelivery, type PreparedDelivery } from "./vendor/delivery/prepare.ts";
 import { decodeRecoveryEnvelope, RECOVERY_CONTENT_TYPE } from "./recovery-protocol.ts";
 import { parseTurnBatch, TURN_ORIGIN_ID } from "./turns.ts";
 import { HttpAdmissionStopped } from "./http-admission-stop.ts";
@@ -179,6 +180,13 @@ export interface IngestAppDeps {
    * caller's capture policy and accepts it; enforce refuses it. Only identities carrying a policy (self-host) are checked.
    */
   capturePolicyUploads?: CapturePolicyUploadsMode;
+  /**
+   * The verdict and hold store for "new sessions only" (capture-policy-hold.ts), self-host only. With it, a delivery
+   * batch from an identity whose policy restricts uploads to new sessions is judged per session: report logs, enforce
+   * stores nothing of a session that predates the policy and holds a session whose start is not known yet. Absent:
+   * no session is judged (the hosted Worker).
+   */
+  capturePolicyRuntime?: CapturePolicyRuntime;
   /**
    * INGEST_UPLOAD_CONSENT (upload-consent.ts, docs/upload-consent.md). Absent or enforcement "off": nothing
    * is read. Otherwise every batch is checked against the verified principal's server-owned sharing choice
@@ -876,7 +884,7 @@ export function createIngestApp(deps: IngestAppDeps) {
       await assertHttpAdmissionOpen(identity.orgId);
       const batch = parse(await jsonOf(c, read), identity);
       // Capture policy (capture-policy.ts): self-host identities carry the org's policy. Report logs, enforce refuses.
-      const violation = uploadPolicyViolation(identity, c.req.header(CAPTURE_POLICY_REVISION_HEADER), batch);
+      const violation = uploadPolicyViolation(identity, c.req.header(CAPTURE_POLICY_REVISION_HEADER));
       if (violation) {
         emit({ ...fields, metric: "capture_policy_upload_violation", outcome: violation, mode: capturePolicyUploads, revision: identity.capturePolicy!.revision });
         if (capturePolicyUploads === "enforce") throw uploadPolicyError(violation, identity.capturePolicy!.revision);
@@ -912,7 +920,10 @@ export function createIngestApp(deps: IngestAppDeps) {
       if (queued) {
         const prepared = await prepareForAdmission(deps.deliver, tenant, batch, receivedAtMs);
         try {
-          await enqueueAdmission({ store: deps.deliver.target.store, keyRoot: deps.deliver.target.keyRoot, enqueue: deps.asyncAdmission!.enqueue }, tenant, prepared, receivedAtMs, witness.seq, operator);
+          await enqueueAdmission({ store: deps.deliver.target.store, keyRoot: deps.deliver.target.keyRoot, enqueue: deps.asyncAdmission!.enqueue }, tenant, prepared, receivedAtMs, witness.seq, operator,
+            // The edge's judgment of the caller's policy travels with the batch (null: no new-session restriction), so the
+            // consumer judges it as this request would have; an inbox without the field (a direct upload) asks Control.
+            deps.capturePolicyRuntime && identity.capturePolicy ? { sinceMs: capturePolicySince(identity) ?? null } : undefined);
         } catch (error) {
           if (error instanceof DeliveryError) throw error;
           throw new IngestUnavailable("admission_enqueue", "admission_enqueue_failed");
@@ -947,11 +958,25 @@ export function createIngestApp(deps: IngestAppDeps) {
       const consentGate = (deps.uploadConsent && deps.uploadConsent.enforcement !== "off") || operator
         ? async (dropped: ReadonlySet<string>, phase: "admit" | "commit") => { await checkUploadConsent(deps.uploadConsent, tenant, batch.origin_id, batch.records, { dropped, phase, route, ...(operator ? { operator } : {}) }, (f) => emit({ ...fields, ...f })); }
         : undefined;
-      const result = await deliverBatch({...deps.deliver,...(custody?{custody}:{}),...(consentGate?{consentGate}:{})}, { orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId }, batch);
-      emit({ ...fields, outcome: result.outcome, count: result.stats.records, manifests: result.stats.manifests_written, deleted: result.stats.deleted_sessions, state: result.stats.replica, ...lockRetryFieldsOf(result), duration_ms: Date.now() - started, bytes_raw: read.bytes });
+      const syncDeps: DeliverDeps = {...deps.deliver,...(custody?{custody}:{}),...(consentGate?{consentGate}:{})};
+      if (deps.capturePolicyRuntime && identity.capturePolicy && route === "delivery.batches") {
+        const sinceMs = capturePolicySince(identity);
+        // A released hold (possibly another user's, from the sweep) is consent-checked as its own batch for its own tenant.
+        const releaseConsent = (t: LedgerTenant, released: PreparedDelivery) => (deps.uploadConsent && deps.uploadConsent.enforcement !== "off") || operator
+          ? { consentGate: async (dropped: ReadonlySet<string>, phase: "admit" | "commit") => { await checkUploadConsent(deps.uploadConsent, t, released.originId, released.records, { dropped, phase, route: "capture_policy.release", ...(operator ? { operator } : {}) }, (f) => emit({ ...fields, ...f })); } }
+          : {};
+        const gate: CapturePolicyGate = { runtime: deps.capturePolicyRuntime, mode: capturePolicyUploads, ...(sinceMs !== undefined ? { sinceMs } : {}),
+          release: async (t, released, privacyGate) => { await deliverPrepared({ ...deps.deliver, capturePolicy: gate, admissionGate: privacyGate, ...releaseConsent(t, released) }, t, released); } };
+        syncDeps.capturePolicy = gate;
+      }
+      const result = await deliverBatch(syncDeps, { orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId }, batch);
+      emit({ ...fields, outcome: result.outcome, count: result.stats.records, manifests: result.stats.manifests_written, deleted: result.stats.deleted_sessions, state: result.stats.replica, ...(result.stats.capture_policy_withheld || result.stats.capture_policy_held ? { capture_policy_withheld: result.stats.capture_policy_withheld, capture_policy_held: result.stats.capture_policy_held } : {}), ...lockRetryFieldsOf(result), duration_ms: Date.now() - started, bytes_raw: read.bytes });
       completed({ outcome: result.outcome }, result.stats.records);
       custodyHeader(c,result.custodyAck);
-      return c.json({ ...result.receipt, limits: { ...result.receipt.limits, contentEncodings: contentEncodings() } });
+      // capture_policy_withheld (additive; Desktop builds that do not read it ignore it): sessions acknowledged and never
+      // stored because they started before the organization's "new sessions only" policy.
+      const withheld = result.capturePolicyWithheld?.map(([source, session_id]) => ({ source, session_id }));
+      return c.json({ ...result.receipt, limits: { ...result.receipt.limits, contentEncodings: contentEncodings() }, ...(withheld?.length ? { capture_policy_withheld: withheld } : {}) });
     } catch (error) {
       const code = error instanceof DeliveryError ? error.code : "delivery_unavailable";
       emit({
