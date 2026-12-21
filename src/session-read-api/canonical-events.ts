@@ -20,8 +20,17 @@ export interface CanonicalEventsDeps {
    */
   originLabels?: boolean;
 }
+/**
+ * `followGeneration` (READ_API_SESSION_OPEN_CANONICAL): a cursor from an older generation continues at its
+ * position in the current one instead of failing `source_generation_changed`. An active session gains a
+ * generation with every upload, so a strict cursor would break every second page while someone works. The
+ * position order is the same in every generation, so the next page starts after the last event shown; a
+ * record revised behind the cursor is not shown again (the live stream carries revisions). A missing source
+ * still fails.
+ */
 export async function canonicalEventPage(deps: CanonicalEventsDeps, liveness: Pick<Liveness, "erased">,
-  input: EventQuery & { sessionId: string; source: string }, rawCursor?: string): Promise<EventPage> {
+  input: EventQuery & { sessionId: string; source: string }, rawCursor?: string,
+  options: { followGeneration?: boolean } = {}): Promise<EventPage> {
   let generation: string | undefined;
   if (rawCursor) {
     if (!rawCursor.startsWith(CANONICAL_CURSOR_PREFIX) || rawCursor.length > 8192) throw new CanonicalReadError("cursor_scope", 400);
@@ -48,7 +57,8 @@ export async function canonicalEventPage(deps: CanonicalEventsDeps, liveness: Pi
         }, deps.deadlineMs ?? 3000);
       }),
     ]);
-    if (!snapshot.exists || !/^[a-f0-9]{64}$/.test(snapshot.generation) || generation !== undefined && generation !== snapshot.generation)
+    if (!snapshot.exists || !/^[a-f0-9]{64}$/.test(snapshot.generation) ||
+        generation !== undefined && generation !== snapshot.generation && options.followGeneration !== true)
       throw new CanonicalReadError("source_generation_changed");
     const rows = snapshot.rows.filter(r => r.table === "convergence_events").map(({ row }) => {
       if (row.session_id !== identity.sessionId || row.source !== identity.source ||

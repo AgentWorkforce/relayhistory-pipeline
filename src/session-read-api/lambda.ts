@@ -74,6 +74,8 @@ import { sqlRelayfacts } from "./relayfacts.ts";
  * fails startup on this entry, see searchSkipsPartialSessions).
  * READ_API_SESSION_PARTIAL_RETRYABLE (self-host service only; unset/""/"false" here, "true"
  * fails startup on this entry, see sessionPartialRetryable).
+ * READ_API_SESSION_OPEN_CANONICAL (self-host service only; unset/""/"false" here, "true"
+ * fails startup on this entry, see sessionOpenCanonical).
  *
  * Owner-only buffered reads (RELAYHISTORY_READ_OWNER_BUFFERED, owner-buffered.ts) are
  * Worker-only: they need the HISTORY_CONTROL_HEAD service binding. This entry never wires
@@ -110,7 +112,7 @@ import {
   READ_API_BRIEF_SUMMARY_ENABLED, READ_API_COORDINATION_ADVISORIES_ENABLED, READ_API_COORDINATION_OVERLAPS_BACKEND, READ_API_COORDINATION_OVERLAPS_ENABLED,
   READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SHARE_CHECK_ENABLED, READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED, READ_API_SHARE_VERIFIED_WORKSPACES, READ_API_SESSION_SOURCES_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED, READ_API_WORK_GROUPS_ENABLED, READ_API_WORK_GROUPS_WORKSPACES,
   READ_API_DIGEST_BACKEND, READ_API_OUTPUT_BACKEND, READ_API_ADVISORY_PRIORITY_ENABLED, READ_API_ADVISORY_INSTANCE_ENABLED,
-  READ_API_SESSION_PARTIAL_RETRYABLE, sessionPartialRetryableFlag,
+  READ_API_SESSION_PARTIAL_RETRYABLE, sessionPartialRetryableFlag, READ_API_SESSION_OPEN_CANONICAL, sessionOpenCanonicalFlag,
 } from "./config.ts";
 import { sqlSessionIntel } from "./session-intel-workspace.ts";
 import { sqlWorkGroups } from "./work-groups.ts";
@@ -263,6 +265,13 @@ export function searchSkipsPartialSessions(env: NodeJS.ProcessEnv, entry: ReadAp
 export function sessionPartialRetryable(env: NodeJS.ProcessEnv, entry: ReadAppEntry): boolean {
   const on = sessionPartialRetryableFlag(env[READ_API_SESSION_PARTIAL_RETRYABLE]);
   if (on && entry !== "service") throw new Error(`session read api: ${READ_API_SESSION_PARTIAL_RETRYABLE} is served only by the self-host service`);
+  return on;
+}
+
+/** READ_API_SESSION_OPEN_CANONICAL (config.ts): the self-host service only; on any other entry it fails startup. */
+export function sessionOpenCanonical(env: NodeJS.ProcessEnv, entry: ReadAppEntry): boolean {
+  const on = sessionOpenCanonicalFlag(env[READ_API_SESSION_OPEN_CANONICAL]);
+  if (on && entry !== "service") throw new Error(`session read api: ${READ_API_SESSION_OPEN_CANONICAL} is served only by the self-host service`);
   return on;
 }
 
@@ -672,6 +681,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   const sessionQuery = sessionQueryEnabled(env);
   const searchSkipPartial = searchSkipsPartialSessions(env, entry);
   const partialRetryable = sessionPartialRetryable(env, entry);
+  const openCanonical = sessionOpenCanonical(env, entry);
   const loginSync = parseSelfhostLoginSync(env);
   const facts = factsBackends(env, entry);
   const coordinationEnabled = coordinationOverlapsEnabled(env[READ_API_COORDINATION_OVERLAPS_ENABLED]);
@@ -832,6 +842,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     ...(sessionQuery ? { sessionQuery: true } : {}),
     ...(searchSkipPartial ? { searchSkipsPartialSessions: true } : {}),
     ...(partialRetryable ? { sessionPartialRetryable: true } : {}),
+    ...(openCanonical ? { sessionOpenCanonical: true } : {}),
     ...outputDeps,
     ...digestDeps,
     ...coordinationDeps,
