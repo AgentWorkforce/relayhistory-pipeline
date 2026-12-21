@@ -407,6 +407,46 @@ describe("LiveTail", () => {
     }
   });
 
+  test("simultaneous loads of distinct manifests leave the cache within its cap once they settle", async () => {
+    const f = await fixture();
+    for (let m = 0; m < 6; m++) for (let i = 0; i < 20; i++) await f.put(`m${m}r${i}`, "t", {}, {}, `origin-${m}`);
+    await f.index();
+    const one = 20 * LIVE_MANIFEST_ENTRY_BYTES;
+    const cache = new SharedManifests(f.canonical.store,
+      (max) => objectStoreManifestReader(f.canonical.store, { provider: "s3", bucket: "fixture", maxBytes: max }), 0, 3000, Date.now, one);
+    await Promise.all(f.state.pointers.map((p) => cache.head(p.manifest_key)));
+    await Bun.sleep(0);
+    expect(cache.cachedBytes()).toBeLessThanOrEqual(one); // without any further read
+  });
+
+  test("an advance reserves every source's growth before its first chunk is read", async () => {
+    const f = await fixture();
+    await f.put("a0", "from A"); await f.put("b0", "from B", {}, {}, "origin-2"); await f.index();
+    const { tail } = await opened(f);
+    tail.delivered();
+    const slots = new LiveSlots(10, 10, Date.now, tail.heldBytes() + 400_000);
+    const lease = slots.take("u")!; tail.reserve = (b) => lease.charge(b);
+    expect(lease.charge(tail.heldBytes())).toBe(true);
+    await f.put("a1", "small"); await f.put("b1", BIG, {}, {}, "origin-2"); // both grow
+    const store = f.canonical.store, get = store.getObject.bind(store);
+    let release!: () => void, blocked!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const reached = new Promise<void>((resolve) => { blocked = resolve; });
+    let first = true;
+    store.getObject = (async (...args: Parameters<typeof get>) => {
+      if (!String(args[0]).endsWith("manifest.json") && first) { first = false; blocked(); await gate; }
+      return get(...args);
+    }) as typeof store.getObject;
+    try {
+      const polling = tail.poll(signal);
+      await reached; // the first chunk read is blocked
+      const competitor = slots.take("v")!;
+      expect(competitor.charge(350_000)).toBe(false); // the whole advance is already charged, BIG included
+      release();
+      expect(texts((await polling)!.events).sort()).toEqual([BIG, "small"].sort());
+    } finally { store.getObject = get; }
+  }, 60_000);
+
   test("a failed chunk read is reported only once the reads beside it have ended", async () => {
     const f = await fixture();
     for (let i = 0; i < 4; i++) await f.put(`r${i}`, `t${i}`);
@@ -675,18 +715,21 @@ describe("liveFrames", () => {
     expect(slots.take("u")!.charge(60)).toBe(true);
     b(); expect(b.charge(1)).toBe(false); // a released slot takes no charge
   });
-  test("a slot stays held while its stream is still settling, however long that takes", () => {
+  test("a slot stays held while its stream is still settling, and lapses only far past any cleanup", () => {
     let at = 0;
     const slots = new LiveSlots(10, 1, () => at);
     const release = slots.take("u")!;
     expect(release.charge(1000)).toBe(true);
     at += 10 * 60_000; // far past any stall deadline: a blocked next has not settled yet
     expect(slots.take("u")).toBeNull();
-    const other = new LiveSlots(1, 1, () => at, 1500);
-    other.take("a")!.charge(1000);
-    expect(other.take("b")).toBeNull();
-    release();
+    const other = new LiveSlots(2, 2, () => at, 1500);
+    expect(other.take("a")!.charge(1000)).toBe(true);
+    at += 10 * 60_000; // the charge stays with the unreleased slot
+    expect(other.take("b")!.charge(1000)).toBe(false);
+    at -= 10 * 60_000;
+    at += 5 * 60_000; // 15 minutes: only a request the runtime killed outright still holds it
     expect(slots.take("u")).not.toBeNull();
+    release(); // late, harmless
   });
   test("stopping a live body errors it and returns its generator", async () => {
     let finished = false, closed = 0;

@@ -140,12 +140,15 @@ export class SharedManifests {
     return bytes;
   }
 
-  /** Oldest first, until the cache fits; `keep` (just read, and about to be charged to its stream) stays. */
-  private evict(keep: string): void {
+  /**
+   * Oldest first, until the cache fits, after every load has settled (a load still pending is swept when it
+   * settles). A stream holds its own reference to what it read: dropping it here frees only the cache's.
+   */
+  private evict(): void {
     let bytes = this.cachedBytes();
     for (const [k, e] of [...this.entries].sort((a, b) => a[1].at - b[1].at)) {
       if (bytes <= this.cacheBytes) return;
-      if (k === keep || e.pending || !e.head) continue;
+      if (e.pending || !e.head) continue;
       bytes -= headBytes(e.head);
       this.entries.delete(k);
     }
@@ -163,7 +166,7 @@ export class SharedManifests {
     for (const [k, e] of this.entries) if (!e.pending && at - e.at > 10_000) this.entries.delete(k);
     const next = entry ?? { at, etag: "" };
     this.entries.set(key, next);
-    const pending = this.load(key, next, admit).finally(() => { next.pending = undefined; });
+    const pending = this.load(key, next, admit).finally(() => { next.pending = undefined; this.evict(); });
     next.pending = pending;
     return pending;
   }
@@ -194,7 +197,6 @@ export class SharedManifests {
       entry.etag = tag;
     }
     entry.at = this.now();
-    this.evict(key);
     return entry.head;
   }
 }
@@ -361,6 +363,13 @@ export class LiveTail {
     // A manifest that lost its pointer took its events with it.
     for (const key of this.sources.keys()) if (!current.some((h) => h.key === key)) throw new LiveResync("source_removed");
     const before = this.projected ?? this.project();
+    // Charged once, before anything is read: every source's new chunks (window and batch) and manifest growth.
+    let grows = 0;
+    for (const { key, head } of current) {
+      const known = this.sources.get(key), from = known?.position.chunks ?? 0;
+      grows += 2 * head.manifest.raw.chunks.slice(from).reduce((n, c) => n + size(c), 0) + manifestGrowth(head, known);
+    }
+    if (!this.reserve(this.heldBytes() + grows)) throw new LiveResync("live_busy");
     let bytes = 0, count = 0, storedAtMs: number | null = null;
     for (const { key, head } of current) {
       const known = this.sources.get(key);
@@ -370,9 +379,6 @@ export class LiveTail {
       bytes += head.manifest.raw.chunks.slice(from).reduce((n, c) => n + size(c), 0);
       count += to - from;
       if (bytes > LIVE_CATCHUP_BYTES || count > LIVE_CATCHUP_CHUNKS) throw new LiveResync("too_far_behind");
-      // Charged before it is read: the new chunks and the manifest's growth, on top of what is held now.
-      const grows = 2 * head.manifest.raw.chunks.slice(from).reduce((n, c) => n + size(c), 0) + (to - (known?.manifest.raw.chunks.length ?? 0)) * LIVE_MANIFEST_ENTRY_BYTES;
-      if (!this.reserve(this.heldBytes() + grows)) throw new LiveResync("live_busy");
       const skipped = this.skipped;
       this.skipped = false;
       const added = await this.read(head.manifest, from, to, signal);
@@ -418,19 +424,21 @@ export class LiveTail {
     return false;
   }
 
-  /** Each manifest body this reads is admitted against the budget first, on top of what the tail holds. */
+  /**
+   * Every head is charged as it is taken, on top of what the tail holds and the heads taken before it: a body
+   * before it is read (its parse estimate), and any head (read, cached or joined) for the entries it holds beyond
+   * the tail's copy. The charge stays until the caller reserves again.
+   */
   private async heads(): Promise<Array<{ key: string; head: Head }>> {
     const canonical = this.deps.canonical(new AbortController().signal);
     const out: Array<{ key: string; head: Head }> = [];
-    let loading = 0;
+    let taken = 0;
     for (const p of this.pointers) {
-      const head = await this.deps.manifests.head(p.manifest_key, (bytes) => {
-        if (!this.reserve(this.heldBytes() + loading + bytes)) return false;
-        loading += bytes;
-        return true;
-      });
+      const head = await this.deps.manifests.head(p.manifest_key, (bytes) => this.reserve(this.heldBytes() + taken + bytes));
       if (!head) throw new LiveResync("source_removed");
       assertPointerOwns(p, head, this.identity, canonical.prefix);
+      taken += manifestGrowth(head, this.sources.get(p.manifest_key));
+      if (!this.reserve(this.heldBytes() + taken)) throw new LiveBusy();
       out.push({ key: p.manifest_key, head });
     }
     return out;
@@ -519,6 +527,9 @@ export class LiveTail {
   }
 }
 
+/** What a head holds beyond the tail's copy of that manifest (all of it for a source the tail has not read). */
+const manifestGrowth = (head: Head, known?: Source) =>
+  Math.max(0, head.manifest.raw.chunks.length - (known?.manifest.raw.chunks.length ?? 0)) * LIVE_MANIFEST_ENTRY_BYTES;
 const hiddenKey = (r: RelayhistoryStreamRecord) => JSON.stringify([r.origin_id, r.record_id, String(r.revision)]);
 function trim(source: Source): boolean {
   const had = source.window.length;
