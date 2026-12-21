@@ -111,6 +111,21 @@ const admitted = (u: { status: number; line?: Record<string, unknown> }) => u.st
 /** Answered 200 (the Desktop must not retry) but nothing was written: every record stale or of a deleted session. */
 const notWritten = (u: { status: number; line?: Record<string, unknown> }) => u.status === 200 && Number(u.line?.manifests) === 0;
 
+/** Server-sent events of one response, with the time each arrived. */
+async function* sse(res: Response): AsyncGenerator<{ event: string; data: any; at: number }> {
+  let held = "";
+  for await (const bytes of res.body!.pipeThrough(new TextDecoderStream() as never) as unknown as AsyncIterable<string>) {
+    const at = performance.now();
+    held += bytes;
+    for (let end = held.indexOf("\n\n"); end >= 0; end = held.indexOf("\n\n")) {
+      const match = /^event: (.+)\ndata: (.+)$/u.exec(held.slice(0, end));
+      held = held.slice(end + 2);
+      if (match) yield { event: match[1]!, data: JSON.parse(match[2]!), at };
+    }
+  }
+}
+const pct = (sorted: number[], p: number) => Math.round(sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * p) - 1)]!);
+
 async function listAll(store: ObjectStore, prefix: string): Promise<string[]> {
   const keys: string[] = [];
   let cursor: string | undefined;
@@ -301,6 +316,87 @@ export const STEPS: readonly Step[] = [
       const n = (events.json?.events ?? []).length;
       must(n >= 2, `events: ${n}`);
       return `anonymous=401 list=200 (session listed) events=200 (${n} events, marker present)`;
+    },
+  },
+  {
+    id: "read.live", title: "f. a new session streams live, and each upload reaches an open viewer without a reload", leg: "selfhost",
+    async run({ stack }) {
+      const path = `/v1/sessions/${FIXTURES.live.sessionId}/live?source=${SOURCE}`;
+      const open = (t: Tenant, token: string | null, cursor?: string) => fetch(`${stack.readUrl}${path}&${ws(t)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+        { headers: token ? { authorization: `Bearer ${token}` } : {}, signal: AbortSignal.timeout(60_000) });
+      const send = async (opts: { batch: string; next?: number }) => {
+        const body = await deliveryBatch(TENANT_A, FIXTURES.live, { revision: 1, ...opts });
+        const sent = performance.now();
+        const r = await call(stack.ingestUrl, "/v1/delivery/batches", { token: stack.tokens.a, body });
+        must(r.status === 200, `upload ${opts.batch}: ${r.status} ${r.text.slice(0, 160)}`);
+        return { sent, acked: performance.now() };
+      };
+      // A session the pipeline has never seen: readable from ingest's hint, long before the one-minute scan.
+      const first = await send({ batch: "live-first" });
+      let res!: Response;
+      await until<true>(20_000, 25, async () => {
+        res = await open(TENANT_A, stack.tokens.a);
+        return res.status === 200 ? { done: true } : { last: `${res.status} ${(await res.text()).slice(0, 120)}` };
+      });
+      const newSessionMs = Math.round(performance.now() - first.acked);
+      for (const [who, r, want] of [["anonymous", await open(TENANT_A, null), [401]], ["another tenant", await open(TENANT_B, stack.tokens.b), [404]]] as const) {
+        must((want as readonly number[]).includes(r.status), `${who}: ${r.status}`);
+        await r.body?.cancel();
+      }
+
+      const UPLOADS = 20;
+      const seen = new Map<string, number>();
+      let cursor: string | undefined, complete: boolean | undefined, renewals = 0, done = false, broke = "";
+      const reader = (async () => {
+        while (!done) {
+          for await (const f of sse(res)) {
+            if (f.event === "ready") complete ??= f.data.complete;
+            else if (f.event === "events") {
+              for (const e of f.data.events) if (!seen.has(String(e.content))) seen.set(String(e.content), f.at);
+              cursor = f.data.cursor ?? cursor;
+            } else if (f.event === "end" && f.data.reason === "renew") cursor = f.data.cursor;
+            else { broke = `${f.event} ${f.data.reason}`; return; }
+            if (done) return;
+          }
+          if (done) return;
+          renewals++;
+          res = await open(TENANT_A, stack.tokens.a, cursor);
+          if (res.status !== 200) { broke = `reconnect ${res.status}`; return; }
+        }
+      })();
+      const text = (n: number) => `${FIXTURES.live.marker} live ${n}`;
+      const fromSend: number[] = [], fromAck: number[] = [];
+      for (let n = 1; n <= UPLOADS; n++) {
+        const { sent, acked } = await send({ batch: `live-${n}`, next: n });
+        const at = await until<number>(15_000, 5, async () => {
+          must(!broke, `the stream ended: ${broke}`);
+          const t = seen.get(text(n));
+          return t === undefined ? { last: `upload ${n} has not arrived` } : { done: t };
+        });
+        fromSend.push(at - sent); fromAck.push(Math.max(0, at - acked));
+      }
+      done = true;
+      await res.body?.cancel().catch(() => {});
+      await Promise.race([reader.catch(() => {}), sleep(2_000)]);
+      must(complete === true && seen.has(`${FIXTURES.live.marker} assistant answer`), `the opening frames did not carry the whole new session (complete=${complete})`);
+      // What the stream showed is what an ordinary read returns once it is indexed.
+      const events = await until<any[]>(120_000, 1_000, async () => {
+        const r = await call(stack.readUrl, `/v1/sessions/${FIXTURES.live.sessionId}/events?source=${SOURCE}&limit=200&${ws(TENANT_A)}`, { token: stack.tokens.a });
+        return r.status === 200 && hasEvent(r, text(UPLOADS)) ? { done: r.json.events } : { last: `${r.status}` };
+      });
+      const read = new Set(events.map((e) => String(e.content)));
+      const missing = [...read].filter((c) => c.startsWith(FIXTURES.live.marker) && !seen.has(c));
+      must(missing.length === 0, `${missing.length} event(s) in the ordinary read never reached the stream`);
+      fromSend.sort((a, b) => a - b); fromAck.sort((a, b) => a - b);
+      must(pct(fromSend, 0.5) < 5_000, `median upload to viewer ${pct(fromSend, 0.5)}ms`);
+      // What this measures: an upload request leaving the test to its events frame arriving over SSE, and the upload's
+      // 200 to that frame. Desktop capture before the upload and a viewer rendering after the frame are not in it;
+      // those are measured on staging with a real Desktop and viewer.
+      const firstContentMs = Math.round(seen.get(`${FIXTURES.live.marker} assistant answer`)! - first.acked);
+      return `new session: stream open ${newSessionMs}ms and first content ${firstContentMs}ms after its first upload's 200; `
+        + `${UPLOADS} uploads, upload sent to SSE frame p50=${pct(fromSend, 0.5)}ms p95=${pct(fromSend, 0.95)}ms max=${pct(fromSend, 1)}ms; `
+        + `upload 200 to SSE frame p50=${pct(fromAck, 0.5)}ms p95=${pct(fromAck, 0.95)}ms; renewals=${renewals}; anonymous=401 other_tenant=404 `
+        + `(capture and render not measured here)`;
     },
   },
   {
