@@ -178,6 +178,34 @@ export function parseSearchTimeoutMs(raw: string | undefined): number | undefine
   return value;
 }
 
+/**
+ * Self-host SERVICE only, default off (ReadApiDeps.laggingMaxAgeMs): a session whose newest complete search pass is
+ * certified lag-safe for its current pointers (the consumer's SEARCH_INDEX_LAG_CERTIFY, lag-certify.ts: they only
+ * appended plain inserts since) and is at most READ_API_LAGGING_MAX_AGE_MS old is served from that pass's rows,
+ * reported as `incomplete.lagging`, instead of being left out of search (skip) or refused (refuse, session open).
+ * Strict: unset, "" or "false" is off, exactly "true" is on, anything else throws, naming the variable and never its
+ * value. The entry gate is the caller's (lambda.ts laggingAsComplete).
+ */
+export const READ_API_LAGGING_AS_COMPLETE = "READ_API_LAGGING_AS_COMPLETE";
+/** How old the served complete pass may be, in ms. Default 15 minutes; accepted 1 minute to 6 hours. */
+export const READ_API_LAGGING_MAX_AGE_MS = "READ_API_LAGGING_MAX_AGE_MS";
+export const LAGGING_MAX_AGE_MS_DEFAULT = 15 * 60_000, LAGGING_MAX_AGE_MS_MIN = 60_000, LAGGING_MAX_AGE_MS_MAX = 6 * 3_600_000;
+
+export function laggingAsCompleteFlag(raw: string | undefined): boolean {
+  if (raw === undefined || raw === "" || raw === "false") return false;
+  if (raw !== "true") throw new Error(`session read api: ${READ_API_LAGGING_AS_COMPLETE} must be unset, "", "true" or "false"`);
+  return true;
+}
+
+/** READ_API_LAGGING_MAX_AGE_MS, strict: the default when unset or "", else a whole number of ms in range; never clamps or echoes. */
+export function parseLaggingMaxAgeMs(raw: string | undefined): number {
+  if (raw === undefined || raw === "") return LAGGING_MAX_AGE_MS_DEFAULT;
+  const value = /^[1-9][0-9]{0,8}$/u.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(value) || value < LAGGING_MAX_AGE_MS_MIN || value > LAGGING_MAX_AGE_MS_MAX)
+    throw new Error(`session read api: ${READ_API_LAGGING_MAX_AGE_MS} must be a whole number of milliseconds in ${LAGGING_MAX_AGE_MS_MIN}..${LAGGING_MAX_AGE_MS_MAX}`);
+  return value;
+}
+
 /** READ_API_BRIEF_SUMMARY_ENABLED / READ_API_LIST_SHORT_SUMMARY_ENABLED / READ_API_LIST_READINESS_ENABLED: only the exact string "true" enables, as coordinationOverlapsEnabled. */
 export function exactTrueFlag(raw: unknown): boolean {
   return raw === "true";
