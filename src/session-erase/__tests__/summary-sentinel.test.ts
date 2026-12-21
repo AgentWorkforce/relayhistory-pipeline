@@ -501,22 +501,37 @@ describe("summary sentinel: known dirs and preflight", () => {
     expect(code(() => assertSentinelEncryption({ status: "none" }, true))).toBe("summary_sentinel_encryption_unsupported");
     const s = seed();
     s.encryption = { status: 200, body: `<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>aws:kms</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>` };
-    await expect(erase(s, port(s, locks(), { preflight: s3SentinelPreflight(s.eraser(), ROOT, false) }))).rejects.toMatchObject({ code: "summary_sentinel_encryption_unsupported" });
+    await expect(erase(s, port(s, locks(), { preflight: s3SentinelPreflight(s.eraser(), ROOT, false, "global") }))).rejects.toMatchObject({ code: "summary_sentinel_encryption_unsupported" });
     expect(s.puts).toBe(0);
     s.encryption = { status: 200, body: `<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>` };
-    expect((await erase(s, port(s, locks(), { preflight: s3SentinelPreflight(s.eraser(), ROOT, false) }))).verified).toBe(true);
+    expect((await erase(s, port(s, locks(), { preflight: s3SentinelPreflight(s.eraser(), ROOT, false, "global") }))).verified).toBe(true);
+  });
+
+  test("the S3 preflight exempts exactly the inbox lifecycle rules only when scoped", async () => {
+    const ncv = "<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>";
+    const inboxRules = `<LifecycleConfiguration><Rule><ID>a</ID><Filter><Prefix>${ROOT}/.admission-inbox/</Prefix></Filter><Status>Enabled</Status>${ncv}</Rule>`
+      + `<Rule><ID>u</ID><Filter><Prefix>${ROOT}/.upload-inbox/</Prefix></Filter><Status>Enabled</Status>${ncv}</Rule></LifecycleConfiguration>`;
+    const s = seed();
+    s.lifecycle = { status: 200, body: inboxRules };
+    await expect(erase(s, port(s, locks(), { preflight: s3SentinelPreflight(s.eraser(), ROOT, false, "global") }))).rejects.toMatchObject({ code: "lifecycle_expires_key_root" });
+    expect(s.puts).toBe(0);
+    expect((await erase(s, port(s, locks(), { preflight: s3SentinelPreflight(s.eraser(), ROOT, false, "scoped") }))).verified).toBe(true);
+    // Scoped still refuses anything beyond the exact inbox rules.
+    const t = seed();
+    t.lifecycle = { status: 200, body: inboxRules.replace("</LifecycleConfiguration>", `<Rule><ID>w</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status>${ncv.replace(">1<", ">30<")}</Rule></LifecycleConfiguration>`) };
+    await expect(erase(t, port(t, locks(), { preflight: s3SentinelPreflight(t.eraser(), ROOT, false, "scoped") }))).rejects.toMatchObject({ code: "lifecycle_expires_key_root" });
   });
 
   test("the S3 preflight reads versioning and lifecycle before any sentinel", async () => {
     const s = seed();
     s.lifecycle = { status: 200, body: `<LifecycleConfiguration><Rule><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>` };
-    await expect(erase(s, port(s, locks(), { preflight: s3SentinelPreflight(s.eraser(), ROOT, false) }))).rejects.toMatchObject({ code: "lifecycle_expires_key_root" });
+    await expect(erase(s, port(s, locks(), { preflight: s3SentinelPreflight(s.eraser(), ROOT, false, "global") }))).rejects.toMatchObject({ code: "lifecycle_expires_key_root" });
     expect(s.puts).toBe(0);
     s.lifecycle = { status: 404, body: "<Error><Code>NoSuchLifecycleConfiguration</Code></Error>" };
     s.versioning = { status: 200, body: `<?xml version="1.0"?><VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>` };
-    await expect(erase(s, port(s, locks(), { preflight: s3SentinelPreflight(s.eraser(), ROOT, false) }))).rejects.toMatchObject({ code: "store_not_versioned" });
+    await expect(erase(s, port(s, locks(), { preflight: s3SentinelPreflight(s.eraser(), ROOT, false, "global") }))).rejects.toMatchObject({ code: "store_not_versioned" });
     s.versioning = { status: 200, body: `<?xml version="1.0"?><VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>` };
-    expect((await erase(s, port(s, locks(), { preflight: s3SentinelPreflight(s.eraser(), ROOT, false) }))).verified).toBe(true);
+    expect((await erase(s, port(s, locks(), { preflight: s3SentinelPreflight(s.eraser(), ROOT, false, "global") }))).verified).toBe(true);
   });
 });
 

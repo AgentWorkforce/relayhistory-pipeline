@@ -213,8 +213,9 @@ noncurrent at consumption or promotion. This is not two days after the erase, an
 - uploads left in the prefix after direct upload is switched off.
 
 This release does not erase them. To remove one, either:
-- **redrive it:** the consumer refuses the session 409, and the copy becomes noncurrent and expires; or
-- **delete it manually**, every version.
+- **redrive it:** the consumer refuses the session 409, and the copy becomes noncurrent and expires (not for a
+  malformed `admission_invalid` attempt, which fails again on every redrive); or
+- **delete it manually**, every version (the only remedy for `admission_invalid`).
 
 The receipt stays `erased_unverified` (residual unverified).
 
@@ -239,7 +240,7 @@ The receipt stays `erased_unverified` (residual unverified).
   obligations and S3 tombstones as synchronous admission.
 - Async accept also refuses an erased session 409 before staging it:
   - it uses the same session identity as delivery, with every record counted;
-  - at most 16 tombstone reads are in flight.
+  - at most 64 tombstone reads are in flight.
 
 **Startup.** Scoped is refused unless all of these hold:
 - `SESSION_ERASE_BYTES_ENABLED=1`;

@@ -416,11 +416,6 @@ async function writeGroup(
   throw new IngestWriteError("manifest_contended");
 }
 
-/**
- * The batch's records as (source, session) groups of chunk lines. Records with
- * no session go to the origin's `_none/_origin` session. `index[g][l]` is the
- * input record at line l of group g.
- */
 /** A record's session identity, exactly as groupRecords groups it (a record without a session: the NO_SESSION pair). */
 export function recordSessionPair(record: Pick<PreparedDeliveryRecord, "source" | "session_id">): [string, string] {
   const none = record.session_id === null || record.session_id === "";
@@ -434,6 +429,11 @@ export function sessionPairs(records: readonly Pick<PreparedDeliveryRecord, "sou
   return [...map.values()];
 }
 
+/**
+ * The batch's records as (source, session) groups of chunk lines. Records with
+ * no session go to the origin's `_none/_origin` session. `index[g][l]` is the
+ * input record at line l of group g.
+ */
 export function groupRecords(records: PreparedDeliveryRecord[], receivedAt: Date): { groups: Group[]; index: number[][] } {
   const map = new Map<string, { group: Group; index: number[] }>();
   const stamp = receivedAt.toISOString();

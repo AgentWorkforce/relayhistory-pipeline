@@ -264,15 +264,19 @@ export function summaryLockPort(pool: Pick<pg.Pool, "connect">): SummarySentinel
  * sentinel, a noncurrent version or a delete marker under the key root (assertNoExpiryUnderRoot). Read-only; needs
  * s3:GetBucketVersioning and s3:GetLifecycleConfiguration on the eraser identity. Anything unreadable refuses.
  */
+/**
+ * `stages` is required (no default): a scoped install must pass "scoped" or the required inbox lifecycle rules make
+ * every erase and sweep fail at this preflight, and a global install must never exempt them.
+ */
 export function s3SentinelPreflight(eraser: ReturnType<typeof createS3Eraser>, keyRoot: string, writerKms: boolean,
-  opts: { exemptInboxRules?: boolean } = {}): (gate?: () => number) => Promise<void> {
+  stages: "global" | "scoped"): (gate?: () => number) => Promise<void> {
   // Each read is gated by the caller's protected deadline (review R3), like every data-plane request.
   return async (gate) => {
     const versioning = await eraser.bucketVersioning(gate);
     if (versioning.status !== "Enabled") throw new SessionEraseRefused(versioning.status === "unreadable" ? "versioning_unreadable" : "store_not_versioned");
     // SESSION_ERASE_STAGES=scoped: exactly the inbox lifecycle rules (noncurrent-only, the two dot prefixes) are allowed.
     assertNoExpiryUnderRoot(await eraser.bucketLifecycle(gate), keyRoot,
-      opts.exemptInboxRules ? { exempt: (rule) => isExactInboxRule(rule, keyRoot) } : {});
+      stages === "scoped" ? { exempt: (rule) => isExactInboxRule(rule, keyRoot) } : {});
     // Also needs s3:GetEncryptionConfiguration on the eraser identity.
     assertSentinelEncryption(await eraser.bucketEncryption(gate), writerKms);
   };
@@ -367,7 +371,7 @@ export async function buildSelfhostEraseRuntime(input: {
     eraser = s3;
     // The self-host Locker writer sends no request-level SSE (src/shared/locker.ts buildLockerStore: createS3Store
     // without serverSideEncryption / sseKmsKeyId), so the bucket default alone decides the ETag format.
-    sentinelPreflight = s3SentinelPreflight(s3, config.keyRoot, false, input.stagesScoped ? { exemptInboxRules: true } : {});
+    sentinelPreflight = s3SentinelPreflight(s3, config.keyRoot, false, input.stagesScoped ? "scoped" : "global");
     if (input.stagesScoped) {
       const keyRoot = config.keyRoot;
       // The same eraser read (1 MiB cap, strict UTF-8) and the same hardened parser as the preflight.
