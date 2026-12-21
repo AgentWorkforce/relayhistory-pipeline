@@ -326,7 +326,8 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
           return true;
         }
         // The SQL fence and the receipt are created in one transaction: requestedAt is the fence time.
-        const receipt = await ledger.receipt(work) as Pick<ErasureReceipt, "requestedAt"> | null;
+        // Exactly the erase key: the receipt parser refuses any other field the work carries (bucket, keyRoot, ...).
+        const receipt = await ledger.receipt({ orgId: work.orgId, workspaceId: work.workspaceId, source: work.source, sessionId: work.sessionId }) as Pick<ErasureReceipt, "requestedAt"> | null;
         const fenceAtMs = receipt && typeof receipt.requestedAt === "string" ? Date.parse(receipt.requestedAt) : Number.NaN;
         if (!Number.isFinite(fenceAtMs)) throw new SessionEraseServiceError();
         const staged = await options.bytes.stages(work, authorize, { fenceAtMs });
