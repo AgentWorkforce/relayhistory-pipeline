@@ -389,6 +389,13 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
     exist). The receipt's `rearm_refusals` shows why it refused; `rearm_sweeper_org_not_covered` means no receipt for
     the org at all. If the sweeper's org scope was narrowed recently, confirm the old template's Jobs were deleted and
     the max age has passed (above).
+    A whole-pass receipt is timed by the whole pass. An every-org pass longer than `BACKLOG_OPS_REARM_MAX_AGE_SECONDS`
+    (at most 1800 s), or one that resumes across invocations (the marker budget, a deadline), therefore never proves an
+    org: `rearm_refusals.stale`. With `INGEST_REARM_ORG_RECEIPTS=on` on the sweeper, each org whose whole key range
+    one invocation covered cleanly also gets its OWN receipt, timed by that org's range (`rearm-sweeper.ts`
+    `RearmOrgCoverage`). It uses the same schema and gates, and `freshSweeperPass` already reads the org's own receipt
+    first. It is default off: turning it on is a sweeper deployment change. It writes one receipt object per covered org per pass
+    under `.ledger/rearm-sweeper/passes/<org>/`.
   - *Backfills and revision layout* (proven): the bound FULL and catch-up receipts (sections, failed 0, t), the
     marker-dry receipt (`sql: unchanged`, `reshard` counts, `orgs_ready`) and its `bound_runs`, which the execute must
     bind exactly (`backlog_ops_marker_dry_bindings` otherwise).

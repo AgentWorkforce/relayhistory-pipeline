@@ -48,6 +48,13 @@
  * (GITHUB_SHA, INGEST_REARM_IMAGE_DIGEST, INGEST_REARM_CRONJOB_NAME, INGEST_REARM_JOB_NAME / _JOB_UID / _POD_NAME /
  * _POD_UID / _POD_NAMESPACE from the downward API).
  *
+ * Per-org receipts (INGEST_REARM_ORG_RECEIPTS, exactly "on"; unset or "off" is off, anything else fails startup): every org
+ * whose whole key range the invocation covered cleanly (rearm-sweeper.ts RearmOrgCoverage) also gets its OWN receipt
+ * under `passes/<org>/`, timed by that org's range, even when the pass as a whole resumed or did not finish. That is
+ * what lets an every-org sweeper whose passes outlast the marker's freshness limit prove an org at all. Same receipt
+ * schema and the same gates as the whole-pass receipt (not a dry run, own cursor saves). The pass line carries counts
+ * only: `orgReceipts: {written, contended, failed}`; org ids are never logged.
+ *
  * `--loop` runs a pass every interval until SIGTERM / SIGINT (the current pass finishes first); an incomplete pass's
  * next one continues where it stopped (the durable cursor in the bucket; a dry run keeps it in memory). Without it: one pass, exit 0 when complete (or dry run / disabled), 3 when
  * incomplete or any marker failed (rerun), 2 refused / misconfigured, 4 any other failure. One JSON line per pass, counts
@@ -95,6 +102,8 @@ export interface RearmSweeperConfig {
   maxMarkers: number;
   intervalMs: number;
   credentials: RearmCredentialMode;
+  /** INGEST_REARM_ORG_RECEIPTS=on: also write per-org coverage receipts (default off). */
+  orgReceipts: boolean;
 }
 export type RearmCredentialMode = "role" | "keys" | "podIdentity";
 
@@ -127,6 +136,8 @@ export function rearmSweeperConfig(env: NodeJS.ProcessEnv, argv: readonly string
   if (dry !== undefined && dry !== "" && dry !== "0" && dry !== "1") refuse("config_invalid");
   const at = argv.indexOf("--interval-ms");
   if (at >= 0 && (!argv[at + 1] || argv[at + 1]!.startsWith("--"))) refuse("config_invalid");
+  const orgReceipts = env.INGEST_REARM_ORG_RECEIPTS;
+  if (orgReceipts !== undefined && orgReceipts !== "" && orgReceipts !== "on" && orgReceipts !== "off") refuse("config_invalid");
   const credentials = env.INGEST_REARM_CREDENTIALS || "role";
   if (credentials !== "role" && credentials !== "keys" && credentials !== "podIdentity") refuse("config_invalid");
   let ledgerEndpoint: string | undefined;
@@ -147,6 +158,7 @@ export function rearmSweeperConfig(env: NodeJS.ProcessEnv, argv: readonly string
     maxMarkers: int(env.INGEST_REARM_MAX_MARKERS, 500, 1, 10_000),
     intervalMs: int(at >= 0 ? argv[at + 1] : env.INGEST_REARM_INTERVAL_MS, 600_000, 10_000, 86_400_000),
     credentials: credentials as RearmCredentialMode,
+    orgReceipts: orgReceipts === "on",
   };
 }
 
@@ -207,7 +219,10 @@ export type RearmReceiptOutcome =
   | { receipt: "written" }
   | { receipt: "skipped"; receiptSkip: RearmReceiptSkip }
   | { receipt: "failed"; receiptError: "access_denied" | "contended" | "store_error" };
-export type RearmPassOutput = { enabled: false } | ({ enabled: true; cursor: "saved" | "contended" | "memory" } & Omit<RearmSweepResult, "resume"> & RearmReceiptOutcome);
+/** Per-org coverage receipts of one pass (INGEST_REARM_ORG_RECEIPTS): counts only, never an org id. */
+export interface RearmOrgReceiptCounts { written: number; contended: number; failed: number }
+export type RearmPassOutput = { enabled: false } | ({ enabled: true; cursor: "saved" | "contended" | "memory" } & Omit<RearmSweepResult, "resume" | "orgCoverage">
+  & RearmReceiptOutcome & { orgReceipts?: RearmOrgReceiptCounts });
 
 /**
  * One pass with fresh credentials. With the flag off nothing else is read and no client is built. A real pass starts
@@ -283,7 +298,8 @@ async function passIn(env: NodeJS.ProcessEnv, argv: readonly string[], overrides
     keyRoot: cfg.keyRoot, bucket: cfg.bucket, dryRun: cfg.dryRun, concurrency: cfg.concurrency, maxMarkers: cfg.maxMarkers,
     ...(cfg.orgs ? { orgs: cfg.orgs } : {}), now, ...extra, ...(saved ? { onProgress: persist } : {}),
   }, saved ? saved.resume : resume);
-  const { resume: next, ...output } = r;
+  // orgCoverage holds org ids: it never reaches the pass line.
+  const { resume: next, orgCoverage, ...output } = r;
   phase.at = "cursor";
   if (saved) await persist(next);
   phase.at = "receipt";
@@ -310,7 +326,33 @@ async function passIn(env: NodeJS.ProcessEnv, argv: readonly string[], overrides
       }
     }
   }
-  return { output: { enabled: true, cursor, ...output, ...receipt }, resume: next };
+  let orgReceipts: RearmOrgReceiptCounts | undefined;
+  if (cfg.orgReceipts && !cfg.dryRun && !output.dryRun && cursor === "saved") {
+    orgReceipts = { written: 0, contended: 0, failed: 0 };
+    const shared: Omit<RearmPassReceipt, "org" | "startedAtMs" | "finishedAtMs" | "counts"> = {
+      v: 1, kind: "rearm-sweeper-pass", enabled: true, dryRun: false, complete: true, fromStart: true, failures: 0,
+      scopeHash: rearmScopeHash(scopes), scopes: scopes.length, keyRoot: cfg.keyRoot, bucketHash: rearmBucketHash(cfg.bucket),
+      ...(cfg.ledger ? { ledgerBucketHash: rearmBucketHash(cfg.ledger.bucket) } : {}),
+      revision: rearmPassRevision(env), workload: rearmPassWorkload(env),
+    };
+    // `concurrency` writes at once (the sweeper's own bound). Denied access is the role's problem for every org: the
+    // remaining writes stop. Any other error counts and the rest go on.
+    const counts = orgReceipts;
+    let nextOrg = 0, denied = false;
+    await Promise.all(Array.from({ length: Math.min(cfg.concurrency, orgCoverage.length) }, async () => {
+      while (nextOrg < orgCoverage.length && !denied) {
+        const c = orgCoverage[nextOrg++]!;
+        try {
+          const w = await writeRearmPassReceipt(store, { ...shared, org: c.org, startedAtMs: c.startedAtMs, finishedAtMs: c.finishedAtMs, counts: c.counts });
+          counts[w === "written" ? "written" : "contended"]++;
+        } catch (error) {
+          counts.failed++;
+          if (error instanceof RearmSweepRefused && error.code === "access_denied") denied = true;
+        }
+      }
+    }));
+  }
+  return { output: { enabled: true, cursor, ...output, ...receipt, ...(orgReceipts ? { orgReceipts } : {}) }, resume: next };
 }
 
 /** 0: complete (or disabled, or dry run) with no failed marker; 3: rerun (incomplete, or a marker failed). */
