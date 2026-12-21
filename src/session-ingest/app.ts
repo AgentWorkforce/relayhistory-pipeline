@@ -50,6 +50,7 @@ import { prepareForAdmission } from "./admission-core.ts";
 import { clientFields } from "./client-agent.ts";
 import { UPLOAD_DIRECT_OFF, uploadAdmissionStatus, uploadDirectAllows, type UploadDirectConfig } from "./upload-admission.ts";
 import { ADMISSION_ACCEPT_VALUE, ADMISSION_HEADER, ADMISSION_LEGACY_REPLAY, ADMISSION_QUEUED, abortPrivacyControl, admissionStatus, beginPrivacyControl, enqueueAdmission, enqueueShepherdAdmission, settlePrivacyControl, witnessPrivacyJournal, type AdmissionMessage, type AsyncAdmissionMode, type SyncAdmissionFrozenReceiptMode } from "./async-admission.ts";
+import { groupRecords } from "./writer.ts";
 import { LedgerUnavailableError, ORG_ADMISSION_HELD_CODE } from "./ledger.ts";
 import type { DbErrorDiagnosis } from "./db-error-class.ts";
 import { advertisedDeliveryLimits } from "./advertised-limits.ts";
@@ -213,7 +214,13 @@ export interface IngestAppDeps {
    * every reset / re-enable raises the privacy journal first. "drain": no new async ACK, the
    * journal is still raised (the consumer is still admitting). Buffered acceptance only.
    */
-  asyncAdmission?: { mode: AsyncAdmissionMode; enqueue: (message: AdmissionMessage, hint?: { orgId: string; userId: string }) => Promise<void>; nowMs?: () => number; selfhost?: SelfhostAdmissionHooks };
+  asyncAdmission?: { mode: AsyncAdmissionMode; enqueue: (message: AdmissionMessage, hint?: { orgId: string; userId: string }) => Promise<void>; nowMs?: () => number; selfhost?: SelfhostAdmissionHooks;
+    /**
+     * INGEST_S3_ERASE_FENCE=on (s3-erase-fence.ts s3EraseFenceGuard): refuses a batch with an erased session 409
+     * operator_session_erased BEFORE its payload is staged in the admission inbox, as the synchronous path does, so
+     * a re-upload of an erased session leaves no staged copy. Object-store reads only: no SQL on the accept path.
+     */
+    acceptGuard?: import("../session-erase/runtime.ts").SessionWriteGuard };
   /**
    * INGEST_SYNC_ADMISSION_FROZEN_RECEIPT (async-admission.ts). Absent or "off": nothing changes. "on":
    * under frozen-supabase custody, a batch whose SIGNED identity carries `admission: queued-v1` but did
@@ -970,7 +977,11 @@ export function createIngestApp(deps: IngestAppDeps) {
         }
         try {
           const enqueue = identity.shepherdBatch ? enqueueShepherdAdmission : enqueueAdmission;
-          await enqueue({ store: deps.deliver.target.store, keyRoot: deps.deliver.target.keyRoot, enqueue: deps.asyncAdmission!.enqueue }, tenant, prepared, receivedAtMs, witness.seq, operator);
+          const stage = async (): Promise<void> => { await enqueue({ store: deps.deliver.target.store, keyRoot: deps.deliver.target.keyRoot, enqueue: deps.asyncAdmission!.enqueue }, tenant, prepared, receivedAtMs, witness.seq, operator); };
+          const guard = deps.asyncAdmission!.acceptGuard;
+          // The same session pairs deliver's guard sees at consumption (deliver.ts withSessionWrites).
+          const sessions = guard ? groupRecords(prepared.records, new Date(receivedAtMs)).groups.map((g) => [g.source, g.sessionId] as [string, string]) : [];
+          await (guard && sessions.length ? guard(tenant, sessions, stage) : stage());
         } catch (error) {
           if (error instanceof DeliveryError) throw error;
           throw new IngestUnavailable("admission_enqueue", "admission_enqueue_failed");

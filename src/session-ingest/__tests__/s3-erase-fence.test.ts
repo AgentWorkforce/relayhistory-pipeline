@@ -149,14 +149,30 @@ describe("INGEST_S3_ERASE_FENCE=on: an operator erase blocks re-admission on the
     expect((await e.post("batch-3", "r3", "sess-2")).status).toBe(200);
   });
 
-  test("async consumer in another process (tombstones only, no SQL erase fence): the re-upload is refused terminally, never admitted", async () => {
+  test("async accept: an erased session is refused 409 before anything is staged in the admission inbox", async () => {
     const eraser = edge({ fence: true });
     await writeAuthority(eraser.base);
     expect((await eraser.erase("sess-1")).status).toBe(202);
+    const accepting = edge({ fence: true, base: eraser.base, sql: null, admission: { mode: "async", concurrency: 1, scanIntervalMs: 15_000, maxAttempts: 3 } });
+    const before = accepting.puts.length;
+    const refused = await accepting.post("batch-2", "r2", "sess-1");
+    expect(refused.status).toBe(409);
+    expect(await errorCode(refused)).toBe("operator_session_erased");
+    expect(accepting.puts.slice(before).filter(p => p.includes("/.admission-inbox/") && p.includes(".ndjson.zst"))).toEqual([]);
+    // Another session is still queued.
+    const other = await accepting.post("batch-3", "r3", "sess-2");
+    expect(other.status).toBe(200);
+    expect(other.headers.get("x-relay-admission")).toContain("queued");
+  });
+
+  test("async consumer in another process (tombstones only, no SQL erase fence): an attempt queued before the erase is refused terminally, never admitted", async () => {
+    const eraser = edge({ fence: true });
+    await writeAuthority(eraser.base);
     const consumerEdge = edge({ fence: true, base: eraser.base, sql: null, admission: { mode: "async", concurrency: 1, scanIntervalMs: 15_000, maxAttempts: 3 } });
     const accepted = await consumerEdge.post("batch-2", "r2", "sess-1");
     expect(accepted.status).toBe(200);
     expect(accepted.headers.get("x-relay-admission")).toContain("queued");
+    expect((await eraser.erase("sess-1")).status).toBe(202);
     const before = consumerEdge.puts.length;
     await consumerEdge.consumer().scan();
     await consumerEdge.consumer().settle();
