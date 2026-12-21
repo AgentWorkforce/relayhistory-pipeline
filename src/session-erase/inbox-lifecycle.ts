@@ -31,6 +31,8 @@
 import type { LifecycleRead } from "../migration/neon-s3-erasure/eraser.ts";
 import { INBOX_NAMESPACE } from "../session-ingest/async-admission.ts";
 import { INBOX_UPLOAD_NAMESPACE } from "../session-ingest/upload-inbox-contract.ts";
+import { DEAD_LETTER_NAMESPACE } from "../session-ingest/selfhost-admission.ts";
+import { layoutComponent } from "../shared/layout-component.ts";
 import { lifecycleRules, ruleTouchesKeyRoot, type LifecycleRule } from "./selfhost-eraser.ts";
 
 /** The only NoncurrentDays accepted. */
@@ -68,4 +70,18 @@ export function inboxLifecycleState(read: LifecycleRead, keyRoot: string): Inbox
   let rules: LifecycleRule[];
   try { rules = lifecycleRules(read); } catch { return "unreadable"; }
   return inboxLifecycleCovered(rules, keyRoot) ? "covered" : "missing";
+}
+
+/**
+ * The residual the lifecycle rule never covers, made visible: CURRENT dead-letter markers in the erased session's
+ * workspace (`<keyRoot>/.admission-dlq/<org>/v1/ws=<ws>/…json`, selfhost-admission.ts deadLetterKey). Each names a
+ * dead-lettered attempt whose payload stays current, so it never expires; it may or may not carry the erased session
+ * (attributing it would read payload content, which the eraser never does). Markers are content-free. One bounded
+ * strict version listing (the eraser's own, under its key-root grant); a listing failure is the caller's to report.
+ */
+export async function countDeadLetterMarkers(lister: { listVersions(prefix: string, opts?: { beforeRequest?: () => number }): Promise<readonly { key: string; latest: boolean; deleteMarker: boolean }[]> },
+  keyRoot: string, key: { orgId: string; workspaceId: string }, beforeRequest?: () => number): Promise<number> {
+  const prefix = `${keyRoot}/${DEAD_LETTER_NAMESPACE}/${key.orgId}/v1/ws=${layoutComponent(key.workspaceId)}/`;
+  const versions = await lister.listVersions(prefix, beforeRequest ? { beforeRequest } : undefined);
+  return versions.filter(v => v.latest && !v.deleteMarker && v.key.startsWith(prefix) && v.key.endsWith(".json")).length;
 }
