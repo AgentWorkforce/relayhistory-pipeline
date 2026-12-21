@@ -76,6 +76,8 @@ import { sqlRelayfacts } from "./relayfacts.ts";
  * fails startup on this entry, see sessionPartialRetryable).
  * READ_API_SESSION_OPEN_CANONICAL (self-host service only; unset/""/"false" here, "true"
  * fails startup on this entry, see sessionOpenCanonical).
+ * READ_API_SEARCH_TIMEOUT_MS (self-host service only; unset/"" here, any value fails startup on
+ * this entry, see searchTimeoutMs).
  *
  * Owner-only buffered reads (RELAYHISTORY_READ_OWNER_BUFFERED, owner-buffered.ts) are
  * Worker-only: they need the HISTORY_CONTROL_HEAD service binding. This entry never wires
@@ -112,7 +114,7 @@ import {
   READ_API_BRIEF_SUMMARY_ENABLED, READ_API_COORDINATION_ADVISORIES_ENABLED, READ_API_COORDINATION_OVERLAPS_BACKEND, READ_API_COORDINATION_OVERLAPS_ENABLED,
   READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SHARE_CHECK_ENABLED, READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED, READ_API_SHARE_VERIFIED_WORKSPACES, READ_API_SESSION_SOURCES_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED, READ_API_WORK_GROUPS_ENABLED, READ_API_WORK_GROUPS_WORKSPACES,
   READ_API_DIGEST_BACKEND, READ_API_OUTPUT_BACKEND, READ_API_ADVISORY_PRIORITY_ENABLED, READ_API_ADVISORY_INSTANCE_ENABLED,
-  READ_API_SESSION_PARTIAL_RETRYABLE, sessionPartialRetryableFlag, READ_API_SESSION_OPEN_CANONICAL, sessionOpenCanonicalFlag,
+  READ_API_SESSION_PARTIAL_RETRYABLE, sessionPartialRetryableFlag, READ_API_SESSION_OPEN_CANONICAL, sessionOpenCanonicalFlag, READ_API_SEARCH_TIMEOUT_MS, parseSearchTimeoutMs,
 } from "./config.ts";
 import { sqlSessionIntel } from "./session-intel-workspace.ts";
 import { sqlWorkGroups } from "./work-groups.ts";
@@ -273,6 +275,17 @@ export function sessionOpenCanonical(env: NodeJS.ProcessEnv, entry: ReadAppEntry
   const on = sessionOpenCanonicalFlag(env[READ_API_SESSION_OPEN_CANONICAL]);
   if (on && entry !== "service") throw new Error(`session read api: ${READ_API_SESSION_OPEN_CANONICAL} is served only by the self-host service`);
   return on;
+}
+
+/**
+ * READ_API_SEARCH_TIMEOUT_MS (self-host SERVICE only; config.ts parseSearchTimeoutMs): the index-backed read deadline,
+ * undefined (the routes' 3000 ms default) when unset or "". The hosted Lambda keeps its fixed deadline, so any value
+ * there refuses startup rather than being ignored (as sessionPartialRetryable does for "true").
+ */
+export function searchTimeoutMs(env: NodeJS.ProcessEnv, entry: ReadAppEntry): number | undefined {
+  const value = parseSearchTimeoutMs(env[READ_API_SEARCH_TIMEOUT_MS]);
+  if (value !== undefined && entry !== "service") throw new Error(`session read api: ${READ_API_SEARCH_TIMEOUT_MS} is served only by the self-host service`);
+  return value;
 }
 
 /**
@@ -627,6 +640,7 @@ async function buildApp(env: NodeJS.ProcessEnv = process.env, composition?: Sear
   summarySearchBackend(env, "lambda");
   searchSkipsPartialSessions(env, "lambda");
   sessionPartialRetryable(env, "lambda");
+  searchTimeoutMs(env, "lambda");
   postgresTlsOptions(env);
   searchBackend(env, composition); // reject unsupported selections before secret lookup
   const { SecretString } = await awsJsonCall<{ SecretString?: string }>({
@@ -682,6 +696,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   const searchSkipPartial = searchSkipsPartialSessions(env, entry);
   const partialRetryable = sessionPartialRetryable(env, entry);
   const openCanonical = sessionOpenCanonical(env, entry);
+  const searchTimeout = searchTimeoutMs(env, entry);
   const loginSync = parseSelfhostLoginSync(env);
   const facts = factsBackends(env, entry);
   const coordinationEnabled = coordinationOverlapsEnabled(env[READ_API_COORDINATION_OVERLAPS_ENABLED]);
@@ -843,6 +858,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     ...(searchSkipPartial ? { searchSkipsPartialSessions: true } : {}),
     ...(partialRetryable ? { sessionPartialRetryable: true } : {}),
     ...(openCanonical ? { sessionOpenCanonical: true } : {}),
+    ...(searchTimeout !== undefined ? { timeoutMs: searchTimeout } : {}),
     ...outputDeps,
     ...digestDeps,
     ...coordinationDeps,
