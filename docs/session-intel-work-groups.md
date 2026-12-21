@@ -35,6 +35,38 @@ reference is retained only as ephemeral input to the private catalog/event join 
 rows. The current canonical readers give the resolver catalog rows without projected tool calls, so the spawn tier
 remains fail-closed in this slice: it publishes task-title groups but no spawn tree.
 
+### Reference tier (task IDs and pull requests)
+
+A third tier, default off, groups sessions that name the same task ID or pull request. It is meant for long
+coordinator sessions (Grok Bot and other leader agents), which touch many workstreams and spawn no local children,
+but it applies to every source alike. It has two switches and a migration:
+
+- `WORK_GROUP_REFS_ENABLED=true` (exact) on the consumer, hosted or self-host: each complete directory pass also
+  collects the session's references (`src/hoopdb/work-group-refs.ts`) from the already-scrubbed `content` of its
+  canonical events. A reference is a lower-case task UUID that the text labels as a task (`task <uuid>`,
+  `task_id: <uuid>`), a GitHub pull request URL, or an `owner/repo#123` reference. It keeps the identifier and the
+  locator of the earliest event naming it, never the text. Each event's first 65,536 characters are scanned, and a
+  session keeps at most 256 references, the smallest by key, so the result does not depend on read order. The
+  writer stores them in `session_directory.work_group_refs` only while that column exists (migration
+  `20261221010000_work_group_refs.sql`); with the flag off it sends exactly the statements it sent before. Index rows,
+  the canonical projection and every other directory column are unchanged.
+- The migration's guard clears the references whenever readiness is invalidated or the session is tombstoned, as
+  it clears the task-title locator, and clears a value that is not exactly `{kind, value, event}` instead of failing
+  the pass. `sessions.work_groups_ref_rows_v1` (service role only) returns one row per live session and reference,
+  only for references at least two live sessions of the workspace share, with the task-title reader's live-pointer
+  check.
+- `WORK_GROUPS_REF_TIERS_ENABLED=true` (exact) on the producer: each workspace tick also reads those rows (at most
+  10,000; more publishes nothing for the workspace, as for the other tiers) and adds one **suggested** group per
+  shared reference: `wg_suggested_task_<hash>` or `wg_suggested_pr_<hash>`. Members cite their earliest naming
+  event as `mention` evidence with role `unknown`; a pull request group also lists the pull request with one
+  `mention` relation per member and no owner. These stay suggestions: a mention is not a declaration. An explicit
+  Task Ledger tier needs the ledger's own declarations, which the pipeline does not receive.
+
+References are written only by a pass that runs: after the flag is turned on, a session gets them on its next
+change, or on a re-index (a pass that `SEARCH_INDEX_SKIP_CURRENT_ENABLED` proves current writes nothing). Turning
+`WORK_GROUP_REFS_ENABLED` off later leaves the last written references in place until the next readiness
+invalidation clears them. The rollback drops the reader, the guard and the column; turn both flags off first.
+
 For a bounded first snapshot, set `WORK_GROUPS_PRODUCER_RUN_ONCE=true` together with
 `WORK_GROUPS_PRODUCER_ENABLED=true` and exactly one `READ_API_DIRECTORY_WORKSPACES` entry. This mode uses the same
 schema/readiness/live gate and workspace control as the continuous producer, refuses `*`, empty or multi-workspace

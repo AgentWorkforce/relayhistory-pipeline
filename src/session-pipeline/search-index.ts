@@ -134,6 +134,13 @@ export interface SearchIndexDeps {
    */
   originLabels?: boolean;
   /**
+   * WORK_GROUP_REFS_ENABLED=true only: each complete pass also collects the scope's work-group references
+   * (hoopdb/work-group-refs.ts) and writes them to session_directory.work_group_refs, once migration
+   * 20261221010000 added that column. Absent or false: nothing is collected and the column is not written.
+   * Index rows and every other directory column are unchanged either way.
+   */
+  workGroupRefs?: boolean;
+  /**
    * The managed search-jobs pass only (search-jobs.ts runSearchJob sets it; design §4.2): before erasing a scope
    * with no live keys, require committed state (a session_index row of the scope, live or tombstoned, or an erasure
    * fence), checked under the final locks; otherwise acknowledge NOT_COMMITTED and write nothing. Absent or false
@@ -903,7 +910,7 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
     // Metadata and CH describe the same validated canonical source union.
     if(complete){
       const directoryKey={orgId:scope.orgId,workspaceId:scope.workspaceId,harness:scope.harness,sessionId:pointerSnapshot.canonicalId};
-      const written=await (deps.writeEvents??writeDirectoryEvents)(tx,directoryKey,{sourceSessionId:scope.sessionId,expectedEpoch:pointerSnapshot.epoch,sources:s3.sources,events:s3.events});
+      const written=await (deps.writeEvents??writeDirectoryEvents)(tx,directoryKey,{sourceSessionId:scope.sessionId,expectedEpoch:pointerSnapshot.epoch,sources:s3.sources,events:s3.events,...(s3.workGroupRefs?{workGroupRefs:s3.workGroupRefs}:{})});
       if(written.written)await (deps.writeCatalog??directoryCatalogWriter(deps.desktopCatalog===true))(tx,directoryKey,s3.catalog,{expectedEpoch:pointerSnapshot.epoch,sourceSessionId:scope.sessionId});
       else {complete=false;s3.reasons.push("directory_event_sources_changed");await invalidateDirectoryEvents(tx,scope);}
     }
@@ -1058,6 +1065,7 @@ async function stagedSearchScopeRun(
         {
           readerMaxRuleset: deps.readerMaxRuleset, store: deps.store, prefixFor: deps.prefixFor.bind(deps), decompress: deps.decompress ?? defaultDecompress,
           ...(deps.originLabels ? { originLabels: true as const } : {}),
+          ...(deps.workGroupRefs ? { workGroupRefs: true as const } : {}),
           // The same deadline as the in-transaction stream (between chunks of every pass, the facts pass included).
           ...(deps.streamDeadline ? { deadline: deps.streamDeadline } : {}),
           perPass: { keyedRecordsCap: staged.keyedRecordsCap },
@@ -1102,7 +1110,7 @@ async function stagedSearchScopeRun(
       if (!complete) await invalidateDirectoryEvents(tx, scope);
       else {
         const directoryKey = { orgId: scope.orgId, workspaceId: scope.workspaceId, harness: scope.harness, sessionId: canonicalId };
-        const written = await (deps.writeEvents ?? writeDirectoryEvents)(tx, directoryKey, { sourceSessionId: scope.sessionId, expectedEpoch: h.epoch, sources: r.sources, events: r.events! });
+        const written = await (deps.writeEvents ?? writeDirectoryEvents)(tx, directoryKey, { sourceSessionId: scope.sessionId, expectedEpoch: h.epoch, sources: r.sources, events: r.events!, ...(r.workGroupRefs ? { workGroupRefs: r.workGroupRefs } : {}) });
         if (written.written) await (deps.writeCatalog ?? directoryCatalogWriter(deps.desktopCatalog === true))(tx, directoryKey, r.catalog, { expectedEpoch: h.epoch, sourceSessionId: scope.sessionId });
         else {
           complete = false;
@@ -1552,6 +1560,7 @@ async function streamedReconcile(
       keepalive: { everyMs: 0, ping: () => keepalive() }, // throttled here, shared with the scan and deletes
       // The same labels as the whole read (readCanonicalScope gets them through `deps`).
       ...(deps.originLabels ? { originLabels: true as const } : {}),
+      ...(deps.workGroupRefs ? { workGroupRefs: true as const } : {}),
       // Staged: each pass on its own budget, its keyed records capped.
       ...(deps.staged ? { perPass: { keyedRecordsCap: deps.staged.keyedRecordsCap } } : {}),
     },
@@ -1653,7 +1662,7 @@ async function streamedReconcile(
       deletedCount += await io.remove(scope, deletes.slice(i, i + limits.insertBatch));
     }
     const directoryKey = { orgId: scope.orgId, workspaceId: scope.workspaceId, harness: scope.harness, sessionId: pointerSnapshot.canonicalId };
-    const written = await (deps.writeEvents ?? writeDirectoryEvents)(tx, directoryKey, { sourceSessionId: scope.sessionId, expectedEpoch: pointerSnapshot.epoch, sources: read.sources, events: read.events });
+    const written = await (deps.writeEvents ?? writeDirectoryEvents)(tx, directoryKey, { sourceSessionId: scope.sessionId, expectedEpoch: pointerSnapshot.epoch, sources: read.sources, events: read.events, ...(read.workGroupRefs ? { workGroupRefs: read.workGroupRefs } : {}) });
     if (written.written) await (deps.writeCatalog ?? directoryCatalogWriter(deps.desktopCatalog === true))(tx, directoryKey, read.catalog, { expectedEpoch: pointerSnapshot.epoch, sourceSessionId: scope.sessionId });
     else {
       complete = false;

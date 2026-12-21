@@ -766,8 +766,9 @@ test("real tree: the prefix-scoped ACL check excuses only absent functions a hel
   ];
   const isMissingCleanup = (diagnostic: string) =>
     heldCleanupFunctions.some((fn) => diagnostic.startsWith(`${fn}: missing (expected `));
-  // 20261206210000-20261208011000 (work groups through hosted evidence catch-up) create these exact signatures in held
-  // steps. Closed inventory, like the two above: a different name suffix or arity is not excused.
+  // 20261206210000-20261208011000 (work groups through hosted evidence catch-up) and 20261221010000 (work-group
+  // references) create these exact signatures in held steps. Closed inventory, like the two above: a different name
+  // suffix or arity is not excused.
   const heldWorkGroupsFunctions = [
     "sessions.work_groups_erase_directory_v1()",
     "sessions.work_groups_page_v1(text,text,text,text,text,integer)",
@@ -778,6 +779,8 @@ test("real tree: the prefix-scoped ACL check excuses only absent functions a hel
     "sessions.session_directory_work_group_evidence_guard()",
     "sessions.work_group_evidence_catch_up_v1(integer)",
     "sessions.work_group_evidence_catch_up_run_v1(integer)",
+    "sessions.session_directory_work_group_refs_guard()",
+    "sessions.work_groups_ref_rows_v1(text,text,integer)",
   ];
   const isMissingWorkGroups = (diagnostic: string) =>
     heldWorkGroupsFunctions.some((fn) => diagnostic.startsWith(`${fn}: missing (expected `));

@@ -4,13 +4,17 @@ import {
   explicitSpawnGroups,
   explicitTaskTitleGroups,
   produceWorkGroupsOnce,
+  REF_ROWS_SQL,
   sqlWorkGroupsProducerStore,
   spawnSnapshot,
+  suggestedRefGroups,
+  WORK_GROUPS_MAX_REF_ROWS,
   WORK_GROUPS_MAX_SPAWN_ROWS,
   WORK_GROUPS_MAX_WORKSPACES,
   workGroupsProducerOnceTick,
   workGroupsProducerTick,
   workGroupsSnapshot,
+  type RefRow,
   type SpawnRow,
   type TaskRow,
   type WorkGroupsProducerStore,
@@ -511,5 +515,104 @@ describe("one-shot producer tick", () => {
       expect(published).toEqual([]);
     }
     warn.mockRestore();
+  });
+});
+
+describe("reference tiers (WORK_GROUPS_REF_TIERS_ENABLED)", () => {
+  const TASK_ID = "0b9c2f5e-7a41-4c3d-9e8f-1a2b3c4d5e6f";
+  const ref = (source: string, sessionId: string, refKind: RefRow["refKind"], refValue: string, n: number,
+    over: Partial<RefRow> = {}): RefRow => ({
+    orgId: "org-a", workspaceId: "ws-a", source, sessionId, refKind, refValue,
+    eventId: `ref-event-${sessionId}-${n}`, observedAt: `2026-12-06T12:${String(n).padStart(2, "0")}:00.000Z`,
+    displayName: `Agent ${sessionId}`, state: "active", ...over,
+  });
+
+  test("a coordinator session joins one suggested group per task ID or pull request it shares with another session", () => {
+    const rows = [
+      ref("grok-bot", "bot-week", "task", TASK_ID, 1),
+      ref("codex", "coder-1", "task", TASK_ID, 2),
+      ref("grok-bot", "bot-week", "pr", "example-org/widget#42", 3),
+      ref("grok-bot", "bot-week", "pr", "example-org/widget#42", 9),
+      ref("claude", "coder-2", "pr", "example-org/widget#42", 4),
+      ref("claude", "coder-2", "pr", "example-org/widget#43", 5),
+    ];
+    const groups = suggestedRefGroups(rows);
+    expect(groups.map((group) => group.id)).toEqual(groups.map((group) => group.id).sort());
+    expect(groups.every((group) => group.kind === "suggested" && group.memberCount === 2)).toBe(true);
+    const pr = groups.find((group) => group.summary === "Pull request example-org/widget#42")!;
+    const task = groups.find((group) => group.summary === `Task ${TASK_ID}`)!;
+    expect(groups).toHaveLength(2);
+    expect(pr.id).toMatch(/^wg_suggested_pr_[0-9a-f]{32}$/u);
+    expect(task.id).toMatch(/^wg_suggested_task_[0-9a-f]{32}$/u);
+    expect(pr.members.map((member) => [member.session.source, member.session.sessionId, member.membershipEvidence[0]!.eventId]))
+      .toEqual([["claude", "coder-2", "ref-event-coder-2-4"], ["grok-bot", "bot-week", "ref-event-bot-week-3"]]);
+    expect(pr.members.every((member) => member.role === "unknown" && member.membershipEvidence[0]!.kind === "mention")).toBe(true);
+    expect(pr.ownerSessions).toEqual([]);
+    expect(pr.pullRequests).toEqual([{
+      repository: "example-org/widget",
+      number: 42,
+      relations: pr.members.map((member) => ({ session: member.session, relation: "mention", evidence: member.membershipEvidence })),
+    }]);
+    expect(task.pullRequests).toEqual([]);
+    // Members are ordered by source, then session: codex before grok-bot.
+    expect(task.members.map((member) => member.session.sessionId)).toEqual(["coder-1", "bot-week"]);
+    // Stable identity: the same references in another order give the same groups.
+    expect(suggestedRefGroups([...rows].reverse())).toEqual(groups);
+    const page = workGroupsSnapshot("ws-a", [], [], new Date(at), "snapshot-refs", rows);
+    expect(page.groups).toEqual(groups);
+    expect(page.sourceCoverage.map((coverage) => coverage.source)).toEqual(["claude", "codex", "grok-bot"]);
+  });
+
+  test("the store reads references only when the tier flag is on, and refuses malformed or cross-tenant rows", async () => {
+    const queries: string[] = [];
+    const db = (rows: Record<string, unknown>[]) => ({
+      query: async <R>(sql: string) => { queries.push(sql); return { rows: rows as R[] }; },
+    });
+    const good = {
+      org_id: "org-a", workspace_id: "ws-a", source: "grok-bot", session_id: "bot", ref_kind: "pr",
+      ref_value: "example-org/widget#42", evidence_event_id: "e1", evidence_observed_at: at, display_name: null, state: null,
+    };
+    expect(sqlWorkGroupsProducerStore(db([good])).refRows).toBeUndefined();
+    const on = sqlWorkGroupsProducerStore(db([good]), { refTiers: true });
+    expect(await on.refRows!("org-a", "ws-a", 5)).toEqual([{
+      orgId: "org-a", workspaceId: "ws-a", source: "grok-bot", sessionId: "bot", refKind: "pr",
+      refValue: "example-org/widget#42", eventId: "e1", observedAt: at, displayName: null, state: null,
+    }]);
+    expect(queries).toEqual([REF_ROWS_SQL]);
+    for (const bad of [
+      { ...good, ref_kind: "issue" },
+      { ...good, ref_value: "Example-Org/widget#42" },
+      { ...good, ref_kind: "task", ref_value: "not-a-uuid" },
+    ])
+      await expect(sqlWorkGroupsProducerStore(db([bad]), { refTiers: true }).refRows!("org-a", "ws-a", 5))
+        .rejects.toThrow("work_groups_candidate_invalid");
+    await expect(sqlWorkGroupsProducerStore(db([{ ...good, workspace_id: "ws-b" }]), { refTiers: true })
+      .refRows!("org-a", "ws-a", 5)).rejects.toThrow("work_groups_cross_tenant_candidate");
+  });
+
+  test("a truncated reference input publishes nothing for that workspace", async () => {
+    const published: string[] = [];
+    const limits: number[] = [];
+    const store: WorkGroupsProducerStore = {
+      controls: { read: async () => new Map([["work_groups", true]]) },
+      workspaces: async () => [{ orgId: "org-a", workspaceId: "ws-a" }],
+      spawnRows: async () => [],
+      taskRows: async () => [],
+      refRows: async (_org, _ws, limit) => {
+        limits.push(limit);
+        return Array.from({ length: limit }, (_, i) => ref("codex", `s${i}`, "pr", "o/r#1", 1));
+      },
+      publish: async (_org, ws) => { published.push(ws); },
+    };
+    expect(await produceWorkGroupsOnce(store, "*", new Date(at))).toMatchObject({ published: 0, truncated: 1, failed: 0 });
+    expect(limits).toEqual([WORK_GROUPS_MAX_REF_ROWS + 1]);
+    expect(published).toEqual([]);
+  });
+
+  test("the flag is exact true and absent by default", () => {
+    expect(workGroupsProducerConfig({}).refTiers).toBeUndefined();
+    for (const value of ["1", "TRUE", " true", "false"])
+      expect(workGroupsProducerConfig({ WORK_GROUPS_REF_TIERS_ENABLED: value }).refTiers).toBeUndefined();
+    expect(workGroupsProducerConfig({ WORK_GROUPS_REF_TIERS_ENABLED: "true" }).refTiers).toBe(true);
   });
 });

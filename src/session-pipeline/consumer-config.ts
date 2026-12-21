@@ -54,6 +54,11 @@
  *   MESSAGE_ORIGIN_LABELS_ENABLED             enabled only: exactly "true" labels who wrote
  *                                   each event in the index rows (actor_name /
  *                                   subagent_id, docs/message-origin.md); default off.
+ *   WORK_GROUP_REFS_ENABLED                   enabled only: exactly "true" collects each session's
+ *                                   task-ID and pull-request references into
+ *                                   session_directory.work_group_refs once migration
+ *                                   20261221010000 added it
+ *                                   (docs/session-intel-work-groups.md); default off.
  *   SEARCH_INDEX_PREREAD_ENABLED              enabled only: unset | "" | "false" is off;
  *                                   exactly "true" requests the search pre-read. The portable
  *                                   adapter/staged/output-facts paths stay on the base path.
@@ -123,6 +128,7 @@
  * Dormant (flag off): nothing else is read or required; the process idles
  * without opening the database. Errors name the variable, never its value.
  */
+import { WORK_GROUP_REFS_VAR } from "../hoopdb/work-group-refs.ts";
 import { openSearchProjectionId } from "../shared/opensearch-composition.ts";
 import { searchSecret } from "../shared/search-composition.ts";
 import { parseCompleteSince } from "../session-read-api/config.ts";
@@ -165,6 +171,8 @@ export type ConsumerServiceConfig =
       outputFacts: boolean;
       /** MESSAGE_ORIGIN_LABELS_ENABLED is exactly "true" (default off): index rows label who wrote each event. */
       originLabels: boolean;
+      /** WORK_GROUP_REFS_ENABLED is exactly "true" (default off): directory passes collect work-group references. */
+      workGroupRefs?: true;
       /** SEARCH_INDEX_PREREAD_ENABLED is exactly "true" (default off). */
       searchPreRead: boolean;
       /** SESSION_POINTER_SKIP_ORIGIN_BUCKET_ENABLED is exactly "true" (default off). */
@@ -259,6 +267,7 @@ export function consumerServiceConfig(env: NodeJS.ProcessEnv = process.env): Con
     enabled: true, secret: parseConsumerSecret(secretText), searchBackend: backend, backendId, floorMs, keyPrefix, lookbackMinutes, everyMinutes, fanout, unhealthyFile,
     outputFacts: env[CONSUMER_OUTPUT_FACTS_VAR] === "true",
     originLabels: messageOriginLabelsEnabled(env[MESSAGE_ORIGIN_LABELS_VAR]),
+    ...(env[WORK_GROUP_REFS_VAR] === "true" ? { workGroupRefs: true as const } : {}),
     searchPreRead: consumerSearchPreReadFromEnv(env),
     pointerSkipOriginBucket: consumerSkipOriginBucketFromEnv(env),
     ...(analytics.sink !== "noop" ? { analytics } : {}),

@@ -85,6 +85,7 @@ async function expectParity(f: Fixture, fromMs = 0, scope = SCOPE): Promise<{ w:
   expect(s.directorySessionId).toBe(w.directorySessionId);
   expect(s.catalog).toEqual(w.catalog);
   expect(s.events).toEqual(w.events);
+  expect(s.workGroupRefs).toEqual(w.workGroupRefs);
   if (!w.complete) return { w, s };
   // The whole read's wanted map: the last row of a key wins.
   const expected = new Map<string, IndexRow>();
@@ -503,6 +504,33 @@ test("a chunk that disappears between passes stops the stream with the read's co
   };
   const s = await streamCanonicalScope(SCOPE, a, deps, UNLIMITED, VERSION, 0);
   expect(s).toMatchObject({ complete: false, partial: false, reasons: ["chunk_decompress_failed"] });
+}, 30_000);
+
+test("work-group references: the streamed read collects exactly the whole read's, and neither does by default", async () => {
+  const task = "0b9c2f5e-7a41-4c3d-9e8f-1a2b3c4d5e6f";
+  const lines = [
+    direct("machine:1", "early", T0, { type: "assistant", actor_role: "assistant", content: `Spawned task ${task}; tracking o/r#7` }),
+    direct("machine:0", "tied", T0 + 1000, { type: "user", actor_role: "user", content: "review https://github.com/o/r/pull/7" }),
+    direct("machine:1", "tied", T0 + 1000, { type: "user", actor_role: "user", content: "and o/r#8" }),
+    activity("machine:0", "capacity:a", "session_event", "later", T0 + 2000, { role: "assistant", text: `task_id: ${task} done, o/r#8 merged` }, "1", 1),
+  ];
+  const plain = await fixture(lines);
+  const off = await expectParity(plain);
+  expect(off.w.workGroupRefs).toBeUndefined();
+  const f: Fixture = {
+    ...plain,
+    readDeps: { ...plain.readDeps, workGroupRefs: true },
+    streamDeps: { ...plain.streamDeps, workGroupRefs: true },
+  };
+  const { w } = await expectParity(f);
+  expect(w.workGroupRefs!.map((ref) => [ref.kind, ref.value, ref.event.machine_id, ref.event.event_id])).toEqual([
+    ["pr", "o/r#7", "machine:1", "early"],
+    ["pr", "o/r#8", "machine:1", "tied"],
+    ["task", task, "machine:1", "early"],
+  ]);
+  // References never change what is indexed or recorded about events.
+  expect(w.rows).toEqual(off.w.rows);
+  expect(w.events).toEqual(off.w.events);
 }, 30_000);
 
 test("D0: with origin labels on, the streamed read labels rows exactly as the whole read", async () => {

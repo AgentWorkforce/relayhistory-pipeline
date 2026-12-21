@@ -34,15 +34,17 @@ export async function workGroupsProducerMain(env: Record<string, string | undefi
   }
   const cfg = workGroupsProducerConfig(env);
   log.info(`work groups producer enabled; workspaces=${cfg.workspaces === "*" ? "all" : cfg.workspaces.size}`,
-    { service: WORK_GROUPS_PRODUCER_SERVICE, state: "enabled", mode: cfg.runOnce ? "once" : "continuous" });
+    { service: WORK_GROUPS_PRODUCER_SERVICE, state: "enabled", mode: cfg.runOnce ? "once" : "continuous", ref_tiers: cfg.refTiers === true });
   const workspaceId = cfg.runOnce && cfg.workspaces !== "*" ? [...cfg.workspaces][0]! : undefined;
+  const store = (db: Parameters<typeof sqlWorkGroupsProducerStore>[0]) =>
+    sqlWorkGroupsProducerStore(db, cfg.refTiers ? { refTiers: true } : {});
   await io.runWorker({
     ...WORK_GROUPS_PRODUCER_WORKER,
     handlers: () => ({}),
     ...(cfg.runOnce ? { runOnce: true as const } : {}),
     tick: cfg.runOnce
-      ? workGroupsProducerOnceTick(sqlWorkGroupsProducerStore, workspaceId!)
-      : workGroupsProducerTick(sqlWorkGroupsProducerStore, cfg),
+      ? workGroupsProducerOnceTick(store, workspaceId!)
+      : workGroupsProducerTick(store, cfg),
   });
   return "ran";
 }

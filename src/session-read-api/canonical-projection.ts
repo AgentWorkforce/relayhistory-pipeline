@@ -43,6 +43,7 @@ import {
   type DirectoryEvents,
   type DirectoryEventInput,
 } from "../hoopdb/session-directory-events.ts";
+import { workGroupRefsFromProjection, type WorkGroupRef } from "../hoopdb/work-group-refs.ts";
 import {
   canonicalManifestIdentity,
   manifestUserId as admittedManifestUserId,
@@ -67,6 +68,11 @@ interface SearchIndexDeps {
   fetchConcurrency?: number;
   /** MESSAGE_ORIGIN_LABELS_ENABLED on an index writer (projectedToNeonRow). Absent: off. */
   originLabels?: boolean;
+  /**
+   * WORK_GROUP_REFS_ENABLED on the index writer only: also collect the scope's work-group references
+   * (work-group-refs.ts) into `workGroupRefs`. Absent or false: none are collected and `workGroupRefs` is absent.
+   */
+  workGroupRefs?: boolean;
   /**
    * Sees every manifest with ALL its stored records, before any of them is folded, dropped or projected. A throw ends
    * the read with that error. share-transcript's ownership proof; absent everywhere else.
@@ -435,6 +441,8 @@ export interface ScopeRead {
   catalog: DirectoryCatalog;
   directorySessionId: string | null;
   events: DirectoryEvents | null;
+  /** Only with deps.workGroupRefs: the scope's work-group references, beside `events`. */
+  workGroupRefs?: WorkGroupRef[];
   /** directory_display_* code when optional display values were omitted. */
   displayOmitted?: string | null;
   sources: DirectoryEventInput["sources"];
@@ -762,6 +770,9 @@ export async function readCanonicalScope(
     catalog: directoryCatalogFromProjection(catalogRows),
     directorySessionId: directoryIds.size === 1 ? [...directoryIds][0]! : null,
     events: metadata,
+    ...(deps.workGroupRefs === true && metadata
+      ? { workGroupRefs: workGroupRefsFromProjection([...metadataByKey.values()]) }
+      : {}),
     displayOmitted,
     sources: parts.map(({ manifest }) => ({
       manifestKey: manifestKeysByBody.get(manifest)!,

@@ -64,6 +64,7 @@ import {
   type DirectoryEventInput,
   type DirectoryEvents,
 } from "../hoopdb/session-directory-events.ts";
+import { WorkGroupRefsBuilder, type WorkGroupRef } from "../hoopdb/work-group-refs.ts";
 import { canonicalManifestIdentity } from "../shared/manifest-identity.ts";
 import {
   manifestUserId,
@@ -113,6 +114,12 @@ export interface StreamDeps {
    * rows exactly as before.
    */
   originLabels?: boolean;
+  /**
+   * WORK_GROUP_REFS_ENABLED on the index writer only: collect the scope's work-group references
+   * exactly as the whole read does (canonical-projection.ts deps.workGroupRefs). Absent or false:
+   * none are collected and `workGroupRefs` is absent.
+   */
+  workGroupRefs?: boolean;
   /**
    * A wall-clock deadline (epoch ms by `now`, default Date.now): checked before every chunk
    * of every pass, so once crossed the read stops between chunks with StreamBudgetError
@@ -274,6 +281,8 @@ export interface StreamedScope {
   catalog: DirectoryCatalog;
   directorySessionId: string | null;
   events: DirectoryEvents | null;
+  /** Only with deps.workGroupRefs and directory events: the scope's work-group references. */
+  workGroupRefs?: WorkGroupRef[];
   sources: DirectoryEventInput["sources"];
   /** Only on a complete read: the in-window rows by `streamIndexKey`. */
   wanted: Map<string, StreamWanted>;
@@ -824,6 +833,7 @@ export async function streamCanonicalScope(
 
   // Pass 3: verify.
   const builder = new DirectoryEventsBuilder();
+  const refs = deps.workGroupRefs === true ? new WorkGroupRefsBuilder() : null;
   let builderFailed = false;
   const mapErrors = new Map<number, unknown>();
   const wanted = new Map<string, StreamWanted>();
@@ -845,7 +855,9 @@ export async function streamCanonicalScope(
         seenKeys.add(key);
         if (!builderFailed)
           try {
-            builder.add({ ...p.row, _index_fingerprint: p.indexRow.fingerprint }, p.slot);
+            const row = { ...p.row, _index_fingerprint: p.indexRow.fingerprint };
+            builder.add(row, p.slot);
+            refs?.add(row, p.slot);
           } catch {
             builderFailed = true;
           }
@@ -892,18 +904,20 @@ export async function streamCanonicalScope(
       reasons.push("directory_event_metadata_invalid");
     }
   const catalogOut = directoryCatalogFromProjection(projErr.has(D) ? [] : catalogRows);
+  const workGroupRefs = refs && events ? { workGroupRefs: refs.finish() } : {};
   const unique = [...new Set(reasons)];
   // Invalid legacy evidence is dropped while valid live canonical rows remain
   // complete, matching readCanonicalScope. The reason is retained for the
   // operator warn log and read-path response marker.
   const complete = unique.every((reason) => reason === LEGACY_PROVENANCE_INVALID);
-  if (!complete) return result({ reasons: unique, catalog: catalogOut, events });
+  if (!complete) return result({ reasons: unique, catalog: catalogOut, events, ...workGroupRefs });
 
   return result({
     complete: true,
     reasons: unique,
     catalog: catalogOut,
     events,
+    ...workGroupRefs,
     wanted,
     owners,
     kinds,

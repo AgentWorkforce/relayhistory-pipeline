@@ -1935,6 +1935,9 @@
     "sessions.session_directory_work_group_evidence_guard()": [
       "<owner>:EXECUTE"
     ],
+    "sessions.session_directory_work_group_refs_guard()": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.session_directory_worker_scope(text)": [
       "<owner>:EXECUTE"
     ],
@@ -2145,6 +2148,10 @@
       "bulls96_read_api:EXECUTE"
     ],
     "sessions.work_groups_publish_v1(text,text,jsonb)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.work_groups_ref_rows_v1(text,text,integer)": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
     ],

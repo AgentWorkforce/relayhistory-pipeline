@@ -1268,6 +1268,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
     ...outputFactsDeps(config),
     ...(config.outputFacts && advisorTriggersEnabled(env) ? { markAdvisorDirty: postgresAdvisorDirtyMarker(config.secret.hoopdb_url, tls) } : {}),
     ...(config.originLabels ? { originLabels: true as const } : {}),
+    ...(config.workGroupRefs ? { workGroupRefs: true as const } : {}),
     ...(config.searchPreRead ? { preRead: true as const } : {}),
   };
 

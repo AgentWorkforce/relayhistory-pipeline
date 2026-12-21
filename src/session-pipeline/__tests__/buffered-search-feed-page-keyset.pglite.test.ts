@@ -243,7 +243,8 @@ describe("20261105062350 buffered search feed page keyset", () => {
   });
 
   test("rollback: 043870's exact page function and proconfig come back, the ledger row goes, a rerun refuses; re-migrate re-applies", async () => {
-    // 20261216060000 (share check) is the tip: its down comes off first.
+    // 20261221010000 (work-group references) is the tip: its down comes off first, then 20261216060000 (share check).
+    await db.exec(read("supabase/rollbacks/20261221010000_work_group_refs.down.sql"));
     await db.exec(read("supabase/rollbacks/20261216060000_session_share_check.down.sql"));
     // 20261211001000 (owner session erase) comes off next.
     await db.exec(read("supabase/rollbacks/20261211001000_owner_session_erase.down.sql"));

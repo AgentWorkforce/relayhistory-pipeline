@@ -19,6 +19,7 @@ import type { SqlQuery } from "../session-read-api/liveness.ts";
 export const WORK_GROUPS_MAX_WORKSPACES = 1_000;
 export const WORK_GROUPS_MAX_SPAWN_ROWS = 10_000;
 export const WORK_GROUPS_MAX_TASK_ROWS = 10_000;
+export const WORK_GROUPS_MAX_REF_ROWS = 10_000;
 
 export interface ProducerWorkspace { orgId: string; workspaceId: string }
 
@@ -51,6 +52,21 @@ export interface TaskRow extends ProducerWorkspace {
   state: string | null;
 }
 
+/**
+ * One session's earliest event naming a work-group reference (session_directory.work_group_refs), for a
+ * reference that at least two live sessions of the workspace name (sessions.work_groups_ref_rows_v1).
+ */
+export interface RefRow extends ProducerWorkspace {
+  source: string;
+  sessionId: string;
+  refKind: "task" | "pr";
+  refValue: string;
+  eventId: string;
+  observedAt: string;
+  displayName: string | null;
+  state: string | null;
+}
+
 export interface WorkGroupsProducerStore {
   controls: { read(orgId: string, workspaceId: string): Promise<ReadonlyMap<string, boolean>> };
   workspaces(
@@ -60,6 +76,8 @@ export interface WorkGroupsProducerStore {
   ): Promise<ProducerWorkspace[]>;
   spawnRows(orgId: string, workspaceId: string, limit: number): Promise<SpawnRow[]>;
   taskRows(orgId: string, workspaceId: string, limit: number): Promise<TaskRow[]>;
+  /** Present only with WORK_GROUPS_REF_TIERS_ENABLED=true: the reference tiers' input. Absent: those tiers are off. */
+  refRows?(orgId: string, workspaceId: string, limit: number): Promise<RefRow[]>;
   publish(orgId: string, workspaceId: string, page: WorkGroupsPage): Promise<void>;
 }
 
@@ -68,6 +86,8 @@ export const WORKSPACES_SQL = "SELECT * FROM sessions.work_groups_workspaces_v1(
 export const SPAWN_ROWS_SQL = "SELECT * FROM sessions.work_groups_spawn_rows_v1($1,$2,$3)";
 
 export const TASK_ROWS_SQL = "SELECT * FROM sessions.work_groups_task_rows_v1($1,$2,$3)";
+
+export const REF_ROWS_SQL = "SELECT * FROM sessions.work_groups_ref_rows_v1($1,$2,$3)";
 
 export const PUBLISH_SQL = "SELECT sessions.work_groups_publish_v1($1,$2,$3::jsonb) AS snapshot_id";
 
@@ -123,9 +143,44 @@ const compareText = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buf
 const compareWorkspace = (a: ProducerWorkspace, b: ProducerWorkspace) =>
   compareText(a.orgId, b.orgId) || compareText(a.workspaceId, b.workspaceId);
 
-export function sqlWorkGroupsProducerStore(db: SqlQuery): WorkGroupsProducerStore {
+const TASK_REF = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const PR_REF = /^([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/[a-z0-9._-]{1,100})#([1-9][0-9]{0,8})$/u;
+const refValue = (kind: unknown, value: unknown): { refKind: RefRow["refKind"]; refValue: string } => {
+  const candidate = text(value, 160);
+  if (kind === "task" && TASK_REF.test(candidate)) return { refKind: "task", refValue: candidate };
+  if (kind === "pr" && PR_REF.test(candidate)) return { refKind: "pr", refValue: candidate };
+  throw new Error("work_groups_candidate_invalid");
+};
+
+export interface SqlWorkGroupsProducerStoreOptions {
+  /** WORK_GROUPS_REF_TIERS_ENABLED=true: read the reference tiers' input (migration 20261221010000). */
+  refTiers?: boolean;
+}
+
+export function sqlWorkGroupsProducerStore(db: SqlQuery, options: SqlWorkGroupsProducerStoreOptions = {}): WorkGroupsProducerStore {
   const controls = sessionIntelControls(db);
+  const refRows = async (orgId: string, workspaceId: string, limit: number): Promise<RefRow[]> => {
+    const rows = (await db.query<Record<string, unknown>>(REF_ROWS_SQL, [orgId, workspaceId, limit])).rows;
+    return rows.map((row): RefRow => {
+      const candidateOrgId = text(row.org_id, 255);
+      const candidateWorkspaceId = text(row.workspace_id, 255);
+      if (candidateOrgId !== orgId || candidateWorkspaceId !== workspaceId)
+        throw new Error("work_groups_cross_tenant_candidate");
+      return {
+        orgId: candidateOrgId,
+        workspaceId: candidateWorkspaceId,
+        source: text(row.source, 255),
+        sessionId: text(row.session_id, 255),
+        ...refValue(row.ref_kind, row.ref_value),
+        eventId: text(row.evidence_event_id),
+        observedAt: iso(row.evidence_observed_at),
+        displayName: nullableText(row.display_name),
+        state: nullableText(row.state, 64),
+      };
+    });
+  };
   return {
+    ...(options.refTiers === true ? { refRows } : {}),
     controls: { read: async (orgId, workspaceId) =>
       (await controls.read(orgId, workspaceId)) as ReadonlyMap<string, boolean> },
     async workspaces(allowed, after, limit) {
@@ -396,21 +451,99 @@ export function explicitTaskTitleGroups(rows: readonly TaskRow[]): WorkGroup[] {
   return groups.sort(compareWorkGroupIds);
 }
 
+const refEvidenceOf = (row: RefRow): WorkGroupEvidence => ({
+  session: { source: row.source, sessionId: row.sessionId },
+  eventId: row.eventId,
+  observedAt: row.observedAt,
+  kind: "mention",
+});
+const refGroupId = (kind: RefRow["refKind"], value: string) =>
+  `wg_suggested_${kind}_${createHash("sha256").update(JSON.stringify([kind, value])).digest("hex").slice(0, 32)}`;
+
+/**
+ * Suggested groups of sessions whose events name the same task ID, or the same pull request. A
+ * reference is a mention, not a declaration, so these stay suggestions; a coordinator session joins
+ * every group it names. Each member cites its earliest event naming the reference, and a pull
+ * request group lists the pull request with one mention per member. One row per session and
+ * reference is used (the earliest); a reference named by fewer than two sessions forms no group.
+ */
+export function suggestedRefGroups(rows: readonly RefRow[]): WorkGroup[] {
+  const earliest = new Map<string, RefRow>();
+  for (const row of rows) {
+    if (row.orgId !== rows[0]?.orgId || row.workspaceId !== rows[0]?.workspaceId)
+      throw new Error("work_groups_cross_tenant_candidate");
+    const key = `${row.refKind}\u0000${row.refValue}\u0000${ref(row.source, row.sessionId)}`;
+    const previous = earliest.get(key);
+    if (!previous || compareText(`${row.observedAt}\u0000${row.eventId}`, `${previous.observedAt}\u0000${previous.eventId}`) < 0)
+      earliest.set(key, row);
+  }
+  const byRef = new Map<string, RefRow[]>();
+  for (const row of earliest.values()) {
+    const key = JSON.stringify([row.refKind, row.refValue]);
+    (byRef.get(key) ?? byRef.set(key, []).get(key)!).push(row);
+  }
+  const groups: WorkGroup[] = [];
+  for (const refRows of byRef.values()) {
+    if (refRows.length < 2) continue;
+    const ordered = refRows.sort((a, b) => compareText(ref(a.source, a.sessionId), ref(b.source, b.sessionId)));
+    const { refKind, refValue } = ordered[0]!;
+    const evidence = ordered.map(refEvidenceOf).sort((a, b) => compareText(evidenceKey(a), evidenceKey(b)));
+    const pr = refKind === "pr" ? PR_REF.exec(refValue) : null;
+    groups.push({
+      id: refGroupId(refKind, refValue),
+      kind: "suggested",
+      evidence,
+      summary: refKind === "pr" ? `Pull request ${refValue}` : `Task ${refValue}`,
+      outcome: { state: "unknown", reason: null, evidence: [] },
+      decisions: [],
+      ownerSessions: [],
+      state: "unknown",
+      memberCount: ordered.length,
+      members: ordered.map((row) => ({
+        session: { source: row.source, sessionId: row.sessionId },
+        displayName: row.displayName,
+        registrationRef: null,
+        membershipEvidence: [refEvidenceOf(row)],
+        role: "unknown" as const,
+        presence: null,
+        lifecycle: lifecycle(row.state),
+        outcome: "unknown" as const,
+        humanDecision: "unknown" as const,
+      })),
+      edges: [],
+      pullRequests: pr
+        ? [{
+          repository: pr[1]!,
+          number: Number(pr[2]),
+          relations: ordered.map((row) => ({
+            session: { source: row.source, sessionId: row.sessionId },
+            relation: "mention" as const,
+            evidence: [refEvidenceOf(row)],
+          })),
+        }]
+        : [],
+    });
+  }
+  return groups.sort(compareWorkGroupIds);
+}
+
 export function workGroupsSnapshot(
   workspaceId: string,
   spawnRows: readonly SpawnRow[],
   taskRows: readonly TaskRow[],
   now: Date,
   snapshotId = `wgs_${crypto.randomUUID()}`,
+  refRows: readonly RefRow[] = [],
 ): WorkGroupsPage {
-  const sources = [...new Set([...spawnRows.map((row) => row.source), ...taskRows.map((row) => row.source)])].sort(compareText);
+  const sources = [...new Set([...spawnRows, ...taskRows, ...refRows].map((row) => row.source))].sort(compareText);
   return workGroupsPageSchema.parse({
     contract: WORK_GROUPS_CONTRACT,
     workspace: workspaceId,
     snapshotId,
     asOf: now.toISOString(),
     sourceCoverage: sources.map((source) => ({ source, status: "complete", through: now.toISOString() })),
-    groups: [...explicitSpawnGroups(spawnRows), ...explicitTaskTitleGroups(taskRows)].sort(compareWorkGroupIds),
+    groups: [...explicitSpawnGroups(spawnRows), ...explicitTaskTitleGroups(taskRows), ...suggestedRefGroups(refRows)]
+      .sort(compareWorkGroupIds),
     nextCursor: null,
   });
 }
@@ -455,7 +588,11 @@ export async function produceWorkGroupsPage(
       if (rows.length > WORK_GROUPS_MAX_SPAWN_ROWS) { stats.truncated++; continue; }
       const taskRows = await store.taskRows(workspace.orgId, workspace.workspaceId, WORK_GROUPS_MAX_TASK_ROWS + 1);
       if (taskRows.length > WORK_GROUPS_MAX_TASK_ROWS) { stats.truncated++; continue; }
-      const page = workGroupsSnapshot(workspace.workspaceId, rows, taskRows, now);
+      const refRows = store.refRows
+        ? await store.refRows(workspace.orgId, workspace.workspaceId, WORK_GROUPS_MAX_REF_ROWS + 1)
+        : [];
+      if (refRows.length > WORK_GROUPS_MAX_REF_ROWS) { stats.truncated++; continue; }
+      const page = workGroupsSnapshot(workspace.workspaceId, rows, taskRows, now, undefined, refRows);
       if (opts.requireGroups && page.groups.length === 0) throw new Error("work_groups_producer_once_empty");
       await store.publish(workspace.orgId, workspace.workspaceId, page);
       stats.published++; stats.groups += page.groups.length;

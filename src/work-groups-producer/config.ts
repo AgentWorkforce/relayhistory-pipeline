@@ -4,12 +4,15 @@ export const WORK_GROUPS_PRODUCER_ENABLED = "WORK_GROUPS_PRODUCER_ENABLED";
 export const WORK_GROUPS_PRODUCER_RUN_ONCE = "WORK_GROUPS_PRODUCER_RUN_ONCE";
 export const WORK_GROUPS_PRODUCER_INTERVAL_SECONDS = "WORK_GROUPS_PRODUCER_INTERVAL_SECONDS";
 export const READ_API_DIRECTORY_WORKSPACES = "READ_API_DIRECTORY_WORKSPACES";
+export const WORK_GROUPS_REF_TIERS_ENABLED = "WORK_GROUPS_REF_TIERS_ENABLED";
 export const WORK_GROUPS_PRODUCER_DEFAULT_INTERVAL_SECONDS = 120;
 
 export interface WorkGroupsProducerConfig {
   intervalMs: number;
   runOnce: boolean;
   workspaces: ReadonlySet<string> | "*";
+  /** WORK_GROUPS_REF_TIERS_ENABLED exactly "true": also publish the task-ID and pull-request suggestions. Absent: off. */
+  refTiers?: true;
 }
 
 export const workGroupsProducerEnabled = (env: Record<string, unknown>): boolean =>
@@ -39,5 +42,6 @@ export function workGroupsProducerConfig(env: Record<string, unknown>): WorkGrou
     intervalMs: seconds * 1_000,
     runOnce,
     workspaces,
+    ...(exactTrueFlag(env[WORK_GROUPS_REF_TIERS_ENABLED]) ? { refTiers: true as const } : {}),
   };
 }

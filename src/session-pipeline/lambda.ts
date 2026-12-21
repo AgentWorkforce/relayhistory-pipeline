@@ -1,3 +1,4 @@
+import { WORK_GROUP_REFS_VAR } from "../hoopdb/work-group-refs.ts";
 import {createSemanticClickHouseClient} from "../search-features/semantic-copy-ch.ts";
 import {SemanticPostgresExecutor} from "../search-features/semantic-copy-postgres.ts";
 import { largeReadJobState, routeLargeRead } from "./large-read-worker.ts";
@@ -170,6 +171,8 @@ export interface LambdaEnv {
   advisorTriggers?: true;
   /** MESSAGE_ORIGIN_LABELS_ENABLED=true: index rows label who wrote each event (message-origin.ts). Default off. */
   originLabelsEnabled?: boolean;
+  /** WORK_GROUP_REFS_ENABLED=true: directory passes collect work-group references (work-group-refs.ts). Default off. */
+  workGroupRefsEnabled?: true;
   /** SEARCH_INDEX_SKIP_CURRENT_ENABLED=true: skip a pass a complete pass already covers (search-index.ts alreadyCurrent). Default off. */
   skipCurrentEnabled?: boolean;
   /** SEARCH_INDEX_PREREAD_ENABLED=true: read a legacy ClickHouse whole scope before its search lock. Default off. */
@@ -306,6 +309,7 @@ export function lambdaEnv(env: NodeJS.ProcessEnv = process.env, composition?: Se
     outputFactsEnabled: env.SEARCH_INDEX_OUTPUT_FACTS === "1",
     ...(advisorTriggersEnabled(env) ? { advisorTriggers: true } : {}),
     originLabelsEnabled: messageOriginLabelsEnabled(env[MESSAGE_ORIGIN_LABELS_VAR]),
+    ...(env[WORK_GROUP_REFS_VAR] === "true" ? { workGroupRefsEnabled: true as const } : {}),
     ...(skipCurrent ? { skipCurrentEnabled: true } : {}),
     ...(searchPreRead ? { searchPreReadEnabled: true } : {}),
     ...(searchDebounce !== undefined ? { searchDebounceSeconds: searchDebounce } : {}),
@@ -732,6 +736,8 @@ export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGene
       ...(env.outputFactsEnabled && markAdvisorDirty ? { markAdvisorDirty } : {}),
       // Default off; on, each scope's next pass rewrites its labelled rows once (new fingerprints).
       ...(env.originLabelsEnabled ? { originLabels: true as const } : {}),
+      // Default off; on, complete passes also write session_directory.work_group_refs once that column exists.
+      ...(env.workGroupRefsEnabled ? { workGroupRefs: true as const } : {}),
       // Default off; on, a pass the session directory proves current returns before any read (already_current).
       ...(env.skipCurrentEnabled ? { skipCurrent: true as const } : {}),
       ...(env.searchPreReadEnabled ? { preRead: true as const } : {}),

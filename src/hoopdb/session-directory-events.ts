@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
 import { canonicalTimestamp } from "@rhc/lib/pipeline/relayhistory-projection.ts";
 import type { SessionDirectoryKey } from "./session-directory-summary.ts";
+import type { WorkGroupRef } from "./work-group-refs.ts";
 export const EVENT_PROJECTION_VERSION = 1;
 const MAX_COUNT = 9223372036854775807n;
 type Event = Record<string, unknown>;
@@ -50,6 +51,8 @@ export interface DirectoryEventInput {
   expectedEpoch: string;
   sources: Array<{ manifestKey: string; revision: string }>;
   events: DirectoryEvents;
+  /** WORK_GROUP_REFS_ENABLED passes only: written to work_group_refs when that column exists. Absent: untouched. */
+  workGroupRefs?: WorkGroupRef[];
 }
 function invalid(): never {
   throw new Error("directory_event_metadata_invalid");
@@ -112,12 +115,12 @@ function status(row: Event): DirectoryEvents["workStatus"] {
 }
 /** Position of a row in the canonical `(ts, event_id bytes)` order; `ordinal` is
  * the first-arrival index, the stable sort's tie-break. */
-interface Position {
+export interface Position {
   ts: string;
   eventId: Buffer;
   ordinal: number;
 }
-function comparePosition(a: Position, b: Position): number {
+export function comparePosition(a: Position, b: Position): number {
   return (
     a.ts.length - b.ts.length ||
     (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0) ||
@@ -126,7 +129,7 @@ function comparePosition(a: Position, b: Position): number {
   );
 }
 /** What `locator` reads of a chosen row, kept instead of the row. */
-type LocatorFields = Pick<
+export type LocatorFields = Pick<
   Event,
   | "_index_fingerprint"
   | "session_id"
@@ -135,7 +138,7 @@ type LocatorFields = Pick<
   | "kind"
   | "source"
 > & { ts: string };
-function locatorFields(row: Event, ts: string): LocatorFields {
+export function locatorFields(row: Event, ts: string): LocatorFields {
   return {
     _index_fingerprint: row._index_fingerprint,
     session_id: row.session_id,
@@ -146,7 +149,7 @@ function locatorFields(row: Event, ts: string): LocatorFields {
     ts,
   };
 }
-function locator(row: LocatorFields): EventLocator {
+export function locator(row: LocatorFields): EventLocator {
   if (
     typeof row._index_fingerprint !== "string" ||
     !/^s3[0-9a-f]{14}$/u.test(row._index_fingerprint)
@@ -487,6 +490,17 @@ async function taskTitleEventColumn(db: SqlExecutor): Promise<boolean> {
     throw new Error("directory_event_schema_unavailable");
   return rows[0].supported;
 }
+/** The same compatibility for migration 20261221010000. Asked only by a pass
+ * that collected references, so a writer with WORK_GROUP_REFS_ENABLED off sends
+ * exactly the statements it sent before. */
+async function workGroupRefsColumn(db: SqlExecutor): Promise<boolean> {
+  const { rows } = await db.query<{ supported: boolean }>(
+    "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='work_group_refs' AND NOT attisdropped) AS supported",
+  );
+  if (typeof rows[0]?.supported !== "boolean")
+    throw new Error("directory_event_schema_unavailable");
+  return rows[0].supported;
+}
 /** Lock/fence against tombstones and compare the entire live source set. A
  * concurrent pointer change invalidates readiness in its own transaction. */
 export async function writeDirectoryEvents(
@@ -503,6 +517,8 @@ export async function writeDirectoryEvents(
   )
     invalid();
   const hasTaskTitleEvent = await taskTitleEventColumn(db);
+  // Its parameter follows task_title_event's, a column its migration requires first.
+  const writeRefs = input.workGroupRefs !== undefined && hasTaskTitleEvent && (await workGroupRefsColumn(db));
   const e = input.events;
   const { rows } = await db.query<{ written: boolean }>(
     `WITH captured AS MATERIALIZED (
@@ -528,7 +544,7 @@ export async function writeDirectoryEvents(
   ), updated AS (
     UPDATE sessions.session_directory d SET
       event_count=$7::bigint,event_first_ts=$8::timestamptz,event_last_ts=$9::timestamptz,
-      kinds=$10::text[],task_refs=$11::jsonb,task_title=$12,${hasTaskTitleEvent ? "task_title_event=$33::jsonb," : ""}
+      kinds=$10::text[],task_refs=$11::jsonb,task_title=$12,${hasTaskTitleEvent ? "task_title_event=$33::jsonb," : ""}${writeRefs ? "work_group_refs=$34::jsonb," : ""}
       event_user_ids=$26::text[],event_machine_ids=$27::text[],event_models=$28::text[],event_project_id=$29,opening_event=$30::jsonb,event_project_event=$31::jsonb,project_requires_hydration=$32::boolean,
       input_tokens=$13::bigint,output_tokens=$14::bigint,reasoning_tokens=$15::bigint,
       cache_read_tokens=$16::bigint,cache_create_tokens=$17::bigint,cache_create_5m_tokens=$18::bigint,cache_create_1h_tokens=$19::bigint,cost_usd_micros=$20::bigint,
@@ -584,6 +600,7 @@ export async function writeDirectoryEvents(
       e.projectEvent ? JSON.stringify(e.projectEvent) : null,
       e.projectEvent !== null,
       ...(hasTaskTitleEvent ? [e.taskTitleEvent ? JSON.stringify(e.taskTitleEvent) : null] : []),
+      ...(writeRefs ? [JSON.stringify(input.workGroupRefs)] : []),
     ],
   );
   return { written: rows[0]?.written === true };
