@@ -369,12 +369,13 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       if (scoped) await ledger.step(work, lease, "stagedObjects", "done", 0);
       for (const name of [...(scoped ? [] : ["stagedObjects"] as const), "bufferedBatches", "bufferedRows", "historyDerivedObjects"] as const)
         await ledger.step(work, lease, name, "not_applicable", 0);
-      // Scoped: the residual the lifecycle never covers (dead-lettered attempts stay current), made visible. Never gates.
-      let deadLettered: number | "unavailable" | undefined;
-      if (scoped && options.bytes.deadLetters) deadLettered = await options.bytes.deadLetters(work).catch(() => "unavailable" as const);
       if (mode === "worker_transition") {
         // Legacy residual unverified (owner option 2): never completed; the bounded sweep is scheduled atomically.
         await ledger.recordUnverified(work, lease);
+        // Scoped: the residual the lifecycle never covers (dead-lettered attempts stay current), made visible. Counted
+        // only AFTER the receipt is recorded, so a slow store can never lapse the erase lease; never gates.
+        let deadLettered: number | "unavailable" | undefined;
+        if (scoped && options.bytes.deadLetters) deadLettered = await options.bytes.deadLetters(work).catch(() => "unavailable" as const);
         log({ event: "operator_session_erase_pass", outcome: "erased_unverified",
           ...(scoped ? { staged_copies_expire_after_processing_hours: INBOX_LIFECYCLE_EXPIRY_AFTER_PROCESSING_HOURS } : {}),
           ...(deadLettered !== undefined ? { dead_lettered_attempts_in_workspace: deadLettered } : {}) });
