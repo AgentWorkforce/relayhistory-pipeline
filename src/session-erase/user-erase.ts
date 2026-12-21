@@ -29,6 +29,7 @@
  *
  * Logs and results carry counts and codes only, never an id or a key.
  */
+import { capturePolicyUserPrefixes } from "../session-ingest/capture-policy-layout.ts";
 import { createHash } from "node:crypto";
 import type { EraseCheckpoint, PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
 import { liveBufferedPrefix, liveObjectPrefix, livePointerPrefix, liveStagedPrefix } from "../migration/neon-s3-erasure/live.ts";
@@ -226,7 +227,11 @@ export function userErasePrefixes(keyRoot: string, req: UserEraseRequest, origin
     out.push(liveBufferedPrefix(keyRoot, g), liveStagedPrefix(keyRoot, g), liveObjectPrefix(keyRoot, g), livePointerPrefix(keyRoot, g));
   }
   for (const p of out) if (!/\/m=srv_[0-9a-f]{32}\/$/.test(p)) refuse("prefix_invalid");
-  return [...new Set(out)];
+  // The user's "new sessions only" verdicts and held records (session-ingest/capture-policy-layout.ts): held records
+  // are the user's uploaded bytes awaiting a verdict. Per user by its admission hash, never another user's objects.
+  const policy = capturePolicyUserPrefixes(keyRoot, req.orgId, req.workspaceId, req.userId);
+  for (const p of policy) if (!/\/capture-policy-(?:verdict|hold)\/v1\/ws=[^/]+\/u=[0-9a-f]{32}\/$/.test(p)) refuse("prefix_invalid");
+  return [...new Set([...out, ...policy])];
 }
 
 const sleeper = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));

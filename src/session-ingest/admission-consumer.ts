@@ -10,7 +10,7 @@
  * pending, generation mismatch, slot busy, S3) and for a malformed message or inbox (which
  * then walks to the DLQ for an operator, never silently dropped).
  */
-import { checkUploadConsent, UploadConsentRequired, type UploadConsentConfig } from "./upload-consent.ts";
+import { checkUploadConsent, UploadConsentRequired, type OperatorSharingCap, type UploadConsentConfig } from "./upload-consent.ts";
 import { isObjectStoreError, objectKey } from "../shared/vendor.ts";
 import type { DeliverDeps, DeliverResult } from "./deliver.ts";
 import { ClaimLockBusy, deliverPrepared, IngestUnavailable, isOrgAdmissionHeld, ORG_ADMISSION_HELD_RETRY_AFTER_SECONDS } from "./deliver.ts";
@@ -20,6 +20,55 @@ import type { LogStreams } from "./ledger-log-admit.ts";
 import type { LogMaterializer } from "./ledger-log-materialize.ts";
 import { DeliveryBusyError, DeliveryError } from "./vendor/delivery/delivery-contracts.ts";
 import type { PreparedDelivery } from "./vendor/delivery/prepare.ts";
+import type { CapturePolicyGate, CapturePolicyMode, CapturePolicyRuntime } from "./capture-policy-hold.ts";
+import type { InboxCapturePolicy } from "./async-admission.ts";
+import { TURN_ORIGIN_ID } from "./turns.ts";
+
+export interface ConsumerCapturePolicy {
+  runtime: CapturePolicyRuntime;
+  mode: CapturePolicyMode;
+  /** The caller's "new sessions only" time from relay-control (undefined: no restriction). Throws when it cannot say. */
+  resolve?: (tenant: LedgerTenant) => Promise<number | undefined>;
+}
+
+/**
+ * The capture policy a queued batch is judged under: the inbox's own (the request path's), else relay-control's
+ * answer for the user now. Undefined: nothing to judge. Throws a retryable 503 when the policy cannot be read.
+ */
+export async function consumerCapturePolicy(cp: ConsumerCapturePolicy | undefined, tenant: LedgerTenant, originId: string, carried: InboxCapturePolicy | undefined): Promise<InboxCapturePolicy | undefined> {
+  if (!cp || originId === TURN_ORIGIN_ID) return undefined;
+  if (carried) return carried;
+  if (!cp.resolve) {
+    // Report only logs; enforce never stores what it could not judge.
+    if (cp.mode === "enforce") throw new IngestUnavailable("capture_policy", "capture_policy_unresolved");
+    return undefined;
+  }
+  let sinceMs: number | undefined;
+  try { sinceMs = await cp.resolve(tenant); }
+  catch {
+    cp.runtime.log({ route: "ingest.capture_policy", outcome: "policy_unresolved", count: 1, capture_policy_mode: cp.mode });
+    if (cp.mode === "enforce") throw new IngestUnavailable("capture_policy", "capture_policy_unresolved");
+    return undefined;
+  }
+  return { sinceMs: sinceMs ?? null };
+}
+
+/**
+ * The gate for one queued batch. A released hold goes through deliverPrepared with the same deps, consent-checked as
+ * its own batch for its own tenant (a sweep can release another user's hold) with the batch's operator cap.
+ */
+export function consumerGate(cp: ConsumerCapturePolicy, policy: InboxCapturePolicy, deliver: DeliverDeps,
+  consent?: { uploadConsent?: UploadConsentConfig; consentCap?: OperatorSharingCap; log?: (fields: Record<string, unknown>) => void }): CapturePolicyGate {
+  const on = (consent?.uploadConsent && consent.uploadConsent.enforcement !== "off") || consent?.consentCap;
+  const releaseConsent = (t: LedgerTenant, released: PreparedDelivery) => on
+    ? { consentGate: async (dropped: ReadonlySet<string>, phase: "admit" | "commit") => {
+        await checkUploadConsent(consent!.uploadConsent, t, released.originId, released.records, { dropped, phase, route: "capture_policy.release", ...(consent!.consentCap ? { operator: consent!.consentCap } : {}) }, consent!.log);
+      } }
+    : {};
+  const gate: CapturePolicyGate = { runtime: cp.runtime, mode: cp.mode, ...(policy.sinceMs !== null ? { sinceMs: policy.sinceMs } : {}),
+    release: async (t, released, privacyGate) => { await deliverPrepared({ ...deliver, capturePolicy: gate, admissionGate: privacyGate, ...releaseConsent(t, released) }, t, released); } };
+  return gate;
+}
 import {
   INBOX_NAMESPACE,
   PrivacyControlPending,
@@ -47,6 +96,13 @@ export interface AdmissionConsumerDeps {
    * bytes, and once the person confirms, a redrive admits them.
    */
   uploadConsent?: UploadConsentConfig;
+  /**
+   * "New sessions only" (capture-policy-hold.ts), self-host: the verdict and hold runtime and the upload check mode.
+   * An inbox carries the request path's judgment of the caller's policy; one that carries none (a presigned direct
+   * upload, or an object an older edge wrote) is judged with the policy `resolve` reads from relay-control for its
+   * user now. A failed read is a retry (the inbox keeps the bytes), never an unjudged store. Absent: nothing judged.
+   */
+  capturePolicy?: ConsumerCapturePolicy;
   log?: (fields: Record<string, unknown>) => void;
   /**
    * The decoded inbox object's tenant, before any claim (selfhost-admission.ts learnUsers). In-process only;
@@ -146,7 +202,7 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
     return { action: "retry", delaySeconds: 300, code: "admission_invalid" };
   }
   if (!decoded) return { action: "ack", outcome: "already_terminal", code: "tombstoned" };
-  const { tenant, prepared, receivedAtMs, journalSeq, consentCap, shepherd } = decoded;
+  const { tenant, prepared, receivedAtMs, journalSeq, consentCap, shepherd, capturePolicy: carriedPolicy } = decoded;
   // Self-host always uses a canonical ledger and inline writes. A buffered
   // consumer can replay a buffer receipt before the later fan-out commits it.
   // Leave the inbox untouched for the canonical consumer, even on a replay.
@@ -192,6 +248,7 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
       custody = await ledger.frozenWitness(witnessInput(tenant, prepared));
       if (custody.witness.originalRecordCount !== prepared.receipt.acceptedRevisionIds.length) throw new IngestUnavailable("fence", "custody_record_count");
     }
+    const policy = await consumerCapturePolicy(deps.capturePolicy, tenant, prepared.originId, carriedPolicy);
     const consentGate = (deps.uploadConsent && deps.uploadConsent.enforcement !== "off") || consentCap
       ? async (dropped: ReadonlySet<string>, phase: "admit" | "commit") => { await checkUploadConsent(deps.uploadConsent, tenant, prepared.originId, prepared.records, { dropped, phase, route: "admission.consumer", ...(consentCap ? { operator: consentCap } : {}) }, deps.log); }
       : undefined;
@@ -201,7 +258,7 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
       // object up. Preserve it for retry rather than append or tombstone it.
       if (shepherd) throw new LedgerUnavailableError("ledger_stream_log_mode");
       const logStreams = deps.logStreams;
-      const outcome = await logStreams.admit(tenant, prepared, { journalSeq, ...(consentGate ? { consent: consentGate } : {}), ...(consentCap ? { consentCap } : {}) });
+      const outcome = await logStreams.admit(tenant, prepared, { journalSeq, ...(consentGate ? { consent: consentGate } : {}), ...(consentCap ? { consentCap } : {}), ...(policy ? { capturePolicy: policy } : {}) });
       // A batch the materializer already skipped for good (its skip record): a replay of it answers refused, never
       // admitted (admissionStatus lets admitted win, so admitted must not be written over a final refusal).
       // Durable at the append; readable once applied. The outcome is written BEFORE the materializer is kicked.
@@ -239,6 +296,7 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
       ...(custody ? { custody } : {}),
       admissionGate: () => assertNoLaterPrivacyControl(store, keyRoot, tenant, journalSeq, (deps.nowMs ?? Date.now)()),
       ...(consentGate ? { consentGate } : {}),
+      ...(policy && deps.capturePolicy ? { capturePolicy: consumerGate(deps.capturePolicy, policy, deps.deliver, { ...(deps.uploadConsent ? { uploadConsent: deps.uploadConsent } : {}), ...(consentCap ? { consentCap } : {}), ...(deps.log ? { log: deps.log } : {}) }) } : {}),
     }, tenant, prepared);
     return finish("admitted", result.outcome, result);
   } catch (error) {

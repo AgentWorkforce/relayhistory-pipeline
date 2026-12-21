@@ -468,15 +468,47 @@ describe("capture policy upload check (RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLO
     expect((await chunkKeys(store)).length).toBeGreaterThan(0);
   });
 
-  test("enforce: under sharing_mode new, a session older than the policy is 422; a newer one is accepted", async () => {
+  test("enforce: under sharing_mode new, a session older than the policy is acknowledged and never stored, a newer one is stored", async () => {
     const rc = await relaycontrol(() => policy({ sharing_mode: "new" }, { sharing_mode_since: SINCE }));
-    const { url } = await start(rc, { RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS: "enforce" });
-    const refused = await post(url("/v1/delivery/batches"), await oldSession("s1"), { [HEADER]: "7" });
-    expect([refused.status, await code(refused)]).toEqual([422, "capture_policy_session_predates_policy"]);
+    const { url, store } = await start(rc, { RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS: "enforce" });
+    // Session content only: the verdict object the edge writes is not a stored session.
+    const content = async () => (await chunkKeys(store)).filter((k) => !k.includes("/capture-policy-"));
+    // Never a 422: a refused batch stalled Desktop's upload queue. The session is withheld per session instead.
+    const withheld = await post(url("/v1/delivery/batches"), await oldSession("s1"), { [HEADER]: "7" });
+    expect(withheld.status).toBe(200);
+    const answer = await withheld.json() as { acceptedRevisionIds: string[]; capture_policy_withheld?: unknown };
+    expect(answer.acceptedRevisionIds).toEqual(["s1:r1"]);
+    expect(answer.capture_policy_withheld).toEqual([{ source: "claude", session_id: "sess-1" }]);
+    expect(await content()).toEqual([]);
+    // A later batch of that session without its session record is withheld too.
+    const later = await post(url("/v1/delivery/batches"), await deliveryBody("e-old", { batch_id: "batch-old-2" }), { [HEADER]: "7" });
+    expect(later.status).toBe(200);
+    expect(await content()).toEqual([]);
     const fresh = JSON.stringify({ protocolVersion: 1, batch: await batch([
-      record({ record_id: "s2", kind: "session", payload: { first_activity_ms: Date.parse(SINCE) + 60_000 } }),
+      record({ record_id: "s2", session_id: "sess-2", kind: "session", payload: { first_activity_ms: Date.parse(SINCE) + 60_000 } }),
     ], { batch_id: "batch-s2" }) });
-    expect((await post(url("/v1/delivery/batches"), fresh, { [HEADER]: "7" })).status).toBe(200);
+    const stored = await post(url("/v1/delivery/batches"), fresh, { [HEADER]: "7" });
+    expect(stored.status).toBe(200);
+    expect((await stored.json() as { capture_policy_withheld?: unknown }).capture_policy_withheld).toBeUndefined();
+    expect((await content()).length).toBeGreaterThan(0);
+  });
+
+  test("enforce: events sent before the session record are held, then stored when the start shows the session is new", async () => {
+    const rc = await relaycontrol(() => policy({ sharing_mode: "new" }, { sharing_mode_since: SINCE }));
+    const { url, store } = await start(rc, { RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS: "enforce" });
+    const content = async () => (await chunkKeys(store)).filter((k) => !k.includes("/capture-policy-"));
+    const held = await post(url("/v1/delivery/batches"), JSON.stringify({ protocolVersion: 1, batch: await batch([
+      record({ record_id: "early", session_id: "sess-9", payload: { text: "early words", ts_ms: Date.parse(SINCE) + 1_000 } }),
+    ], { batch_id: "batch-early" }) }), { [HEADER]: "7" });
+    expect(held.status).toBe(200);
+    expect(await content()).toEqual([]);
+    expect((await chunkKeys(store)).some((k) => k.includes("/capture-policy-hold/"))).toBe(true);
+    const start9 = await post(url("/v1/delivery/batches"), JSON.stringify({ protocolVersion: 1, batch: await batch([
+      record({ record_id: "row-9", session_id: "sess-9", kind: "session", payload: { first_activity_ms: Date.parse(SINCE) + 500 } }),
+    ], { batch_id: "batch-start" }) }), { [HEADER]: "7" });
+    expect(start9.status).toBe(200);
+    expect((await content()).length).toBeGreaterThan(0);
+    expect((await chunkKeys(store)).some((k) => k.includes("/capture-policy-hold/"))).toBe(false);
   });
 
   test("enforce: a legacy All client stores its payload without a policy revision header", async () => {
