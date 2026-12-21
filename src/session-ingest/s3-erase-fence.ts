@@ -109,7 +109,7 @@ export function withS3EraseTombstones(service: SessionEraseService, store: Objec
 }
 
 /** The most tombstone HEADs one batch keeps in flight. */
-export const TOMBSTONE_HEAD_CONCURRENCY = 16;
+export const TOMBSTONE_HEAD_CONCURRENCY = 64;
 
 /** Refuses a batch with any tombstoned session (409 operator_session_erased); a store error fails closed (503). */
 export function s3EraseFenceGuard(store: ObjectStore, keyRoot: string): SessionWriteGuard {

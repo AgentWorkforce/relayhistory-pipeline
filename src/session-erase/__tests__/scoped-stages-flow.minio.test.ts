@@ -165,7 +165,7 @@ describe.skipIf(!enabled)("operator erase on the S3 ledger with async admission 
       // The production wiring (selfhost-runtime.ts): the eraser's own lifecycle read and the summary-sentinel preflight,
       // which on a scoped install exempts exactly the inbox rules. Worker transition passes summarySentinels.
       const sentinels: SummarySentinelPort = { summaryLocks: async (_keys, work) => work(), store: eraser,
-        preflight: s3SentinelPreflight(eraser, root, false, { exemptInboxRules: true }) };
+        preflight: s3SentinelPreflight(eraser, root, false, "scoped") };
       worker = sessionEraseWorker({ ledger, identity, log: l => lines.push(l), search: { erase: async () => {} }, searchLock: async (_w, action) => action(),
         bytes: {
           stagesAbsent: (k, authorize, o) => stagedObjectsAbsent(eraser, root, k, authorize, o),
