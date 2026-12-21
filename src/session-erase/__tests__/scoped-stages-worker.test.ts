@@ -15,7 +15,8 @@ function worker(mode: "preexisting" | "worker_transition", stages: ScopedStagesR
   const ledger = {
     admission: async () => mode,
     next: async () => opts.pass ? null : work,
-    receipt: async () => ({ ...key, requestId: "r", status: "in_progress", requestedAt: new Date(REQUESTED).toISOString() }),
+    // As the real parser (erasureReceipt): exactly the erase key, nothing else the work item carries.
+    receipt: async (k: object) => { expect(k).toEqual(key); return { ...key, requestId: "r", status: "in_progress", requestedAt: new Date(REQUESTED).toISOString() }; },
     authorize: async () => true,
     release: async () => { calls.push("release"); },
     purge: async () => { calls.push("purge"); },
