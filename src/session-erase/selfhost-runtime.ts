@@ -20,6 +20,7 @@ import { eraserRoleCredentials, refuseAwsRoleOnAzure, sessionEraseOpenSearchAuth
 import type { AwsCredentials } from "../../packages/object-store/src/sigv4.ts";
 import { sessionEraseWorker, sqlDecisionRecordsErase, sqlEraseLedger, sqlSessionWriteGuard, type EraseDecisionRecordsPort, type EraseSearchPort, type EraseStoreIdentity, type EraseWork } from "./runtime.ts";
 import { SessionEraseServiceError } from "./receipt.ts";
+import { eraseScopedStages } from "./scoped-stages.ts";
 
 function writerEndpoint(env: NodeJS.ProcessEnv): string | null {
   if (!env.LOCKER_ENDPOINT) return null;
@@ -273,6 +274,8 @@ export function s3SentinelPreflight(eraser: ReturnType<typeof createS3Eraser>, k
 
 export async function buildSelfhostEraseRuntime(input: {
   env: NodeJS.ProcessEnv; keyRoot: string; api: SessionEraseConfig; enforced?: true; bytesEnabled?: true;
+  /** SESSION_ERASE_STAGES=scoped (flags.ts): the scoped staged-payload step replaces stagedObjectsAbsent. */
+  stagesScoped?: true;
   run: SqlRun; pool: pg.Pool; metadata: pg.PoolConfig; log?: (fields: Record<string, unknown>) => void;
 }) {
   if (!input.enforced) {
@@ -323,6 +326,8 @@ export async function buildSelfhostEraseRuntime(input: {
   // (SESSION_ERASE_OPENSEARCH_AUTH=sigv4). Selection is validated here, before any I/O: an unknown mode, a role mode
   // next to a static secret, a role ARN nothing uses, or a sigv4 mode on another search backend refuses startup.
   // Azure never uses the AWS role (aws-role.ts refuseAwsRoleOnAzure): refused here, before any I/O.
+  // The scoped staged step is proven on S3-compatible versioned stores only.
+  if (input.stagesScoped && eraseOnAzure(env)) throw Error("96bulls: operator erase refused: staged_scope_azure_unsupported");
   if (eraseOnAzure(env)) {
     try { refuseAwsRoleOnAzure(env); } catch (e) { throw Error(`96bulls: operator erase refused: ${(e as { code?: string }).code ?? "config_invalid"}`); }
   }
@@ -384,6 +389,8 @@ export async function buildSelfhostEraseRuntime(input: {
         authorize, log: input.log, ...(opts?.summarySentinels ? { summarySentinels } : {}),
         ...(opts?.requestGate ? { requestGate: opts.requestGate } : {}), ...provider })),
       stagesAbsent: (key, authorize) => gate(() => stagedObjectsAbsent(eraser, config.keyRoot, key, authorize)),
+      ...(input.stagesScoped ? { stages: (key: { orgId: string; workspaceId: string }, authorize: () => Promise<void>, o: { fenceAtMs?: number; requestGate?: () => number }) =>
+        gate(() => eraseScopedStages(eraser, key, { keyRoot: config.keyRoot, authorize, ...o })) } : {}),
     },
     async searchLock(work, action) {
       const client = await input.pool.connect();

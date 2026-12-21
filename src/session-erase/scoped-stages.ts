@@ -30,15 +30,20 @@
  * objects are content-free and are never selected. Deletes go through the shared strict paged primitive.
  */
 import { layoutComponent } from "../shared/layout-component.ts";
-import type { EraseBudget, ListedVersion, PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
+import type { BeforeFetch, EraseBudget, ListedVersion, PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
 import { INBOX_MIN_BYTES, INBOX_NAMESPACE } from "../session-ingest/async-admission.ts";
 import { INBOX_UPLOAD_NAMESPACE, parseUploadKey, isUploadRefusal } from "../session-ingest/upload-inbox-contract.ts";
 
 export interface ScopedStagesKey { orgId: string; workspaceId: string }
 export interface ScopedStagesOptions {
   keyRoot: string;
-  /** When the erase fence (and its S3 tombstones) took effect. */
-  fenceAtMs: number;
+  /**
+   * When the erase fence took effect. Absent: delete-only (a re-verify sweep pass), with no drain check; the
+   * current version is still never deleted.
+   */
+  fenceAtMs?: number;
+  /** Sweep passes: the per-request deadline gate, passed to every provider request (eraser.ts BeforeFetch). */
+  requestGate?: BeforeFetch;
   /** Clock skew allowance between the erase process and admission (default 5 min). */
   skewMs?: number;
   now?: () => number;
@@ -74,11 +79,13 @@ export function isScopedStagePayload(keyRoot: string, key: ScopedStagesKey, obje
 
 export async function eraseScopedStages(eraser: PagedEraser, key: ScopedStagesKey, opts: ScopedStagesOptions): Promise<ScopedStagesResult> {
   const skew = opts.skewMs ?? DEFAULT_STAGE_SKEW_MS;
-  if (!Number.isFinite(opts.fenceAtMs) || opts.fenceAtMs < 0) throw Object.assign(new Error("fence time invalid"), { code: "stage_fence_invalid" });
+  const drain = opts.fenceAtMs !== undefined;
+  if (drain && (!Number.isFinite(opts.fenceAtMs) || opts.fenceAtMs! < 0)) throw Object.assign(new Error("fence time invalid"), { code: "stage_fence_invalid" });
   if (!Number.isFinite(skew) || skew < 0) throw Object.assign(new Error("skew invalid"), { code: "stage_skew_invalid" });
   const now = opts.now ?? Date.now;
   const passStart = now();
-  const horizon = opts.fenceAtMs + skew;
+  const horizon = (opts.fenceAtMs ?? 0) + skew;
+  const extra = { ...(opts.budget ? { budget: opts.budget } : {}), ...(opts.requestGate ? { requestGate: opts.requestGate } : {}) };
   const [inbox, upload] = scopedStagePrefixes(opts.keyRoot, key);
   const payload = (v: ListedVersion) => isScopedStagePayload(opts.keyRoot, key, v.key);
   // A current, unconsumed payload from before the horizon. Unknown size or time: fail closed (queued).
@@ -91,19 +98,18 @@ export async function eraseScopedStages(eraser: PagedEraser, key: ScopedStagesKe
   const doomed = (v: ListedVersion) => !v.latest && payload(v) && v.lastModified !== undefined && v.lastModified < passStart;
 
   let pendingPayloads = 0;
-  for (const prefix of [inbox, upload]) {
-    const proof = await eraser.verifyErased(prefix, { select: queued(prefix), authorize: opts.authorize, now, ...(opts.budget ? { budget: opts.budget } : {}) });
+  if (drain) for (const prefix of [inbox, upload]) {
+    const proof = await eraser.verifyErased(prefix, { select: queued(prefix), authorize: opts.authorize, now, ...extra });
     if (proof.status !== "erased") pendingPayloads += proof.reason === "remaining" ? proof.remaining : 1;
   }
   if (pendingPayloads > 0) return { state: "pending", pendingPayloads };
 
   let versionsDeleted = 0, verified = true;
   for (const prefix of [inbox, upload]) {
-    const step = await eraser.eraseStep(prefix, { scope: `scoped-stages:${prefix}`, select: doomed, authorize: opts.authorize, now,
-      ...(opts.budget ? { budget: opts.budget } : {}) });
+    const step = await eraser.eraseStep(prefix, { scope: `scoped-stages:${prefix}`, select: doomed, authorize: opts.authorize, now, ...extra });
     versionsDeleted += step.deleted;
     if (step.status !== "traversed") { verified = false; continue; }
-    const proof = await eraser.verifyErased(prefix, { select: doomed, authorize: opts.authorize, now, ...(opts.budget ? { budget: opts.budget } : {}) });
+    const proof = await eraser.verifyErased(prefix, { select: doomed, authorize: opts.authorize, now, ...extra });
     if (proof.status !== "erased") verified = false;
   }
   return { state: "erased", verified, versionsDeleted };

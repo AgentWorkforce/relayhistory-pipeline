@@ -248,6 +248,8 @@ export interface SelfhostIngestSettings {
   sessionErase: SessionEraseConfig;
   eraseFenceEnforced?: true;
   eraseBytesEnabled?: true;
+  /** SESSION_ERASE_STAGES=scoped (session-erase/flags.ts). Absent (the default): the global staged-objects proof. */
+  eraseStagesScoped?: true;
   /** Present only for SELFHOST_INGEST_ADMISSION=async|drain. */
   admission?: SelfhostAdmissionSettings;
   /** INGEST_LEDGER=s3 (decision 0005): every admission and fence through ledger-s3.ts. Absent: the SQL ledger. */
