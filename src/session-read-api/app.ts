@@ -92,9 +92,11 @@ import { ClickHouseError, type ClickHouseClient } from "../session-pipeline/vend
 import { SearchIndexError } from "@rhc/search-index/contracts.ts";
 import type { SearchServiceBinding } from "../session-pipeline/search-adapter.ts";
 import { CursorError, decodeBackendCursor, decodeCursor, decodeRelevanceCursor, relevanceFingerprint } from "./cursor.ts";
-import { TenantMismatchError, partialSessions, partialSessionsInWorkspace, readBufferedEventPage, readEventPage, type Liveness } from "./page.ts";
+import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace, readBufferedEventPage, readEventPage, type Liveness } from "./page.ts";
 import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
+import { LiveBusy, LiveResync, type LiveTail } from "./live-tail.ts";
+import { LIVE_STALLED_MS, liveBody, liveFrames, type LiveLease, type LiveSlots, type LiveStats } from "./live-stream.ts";
 import { CANONICAL_CURSOR_PREFIX, canonicalEventPage, type CanonicalEventsDeps } from "./canonical-events.ts";
 import { AnalysisReadError, admitResponse, assembleAnalyses, type AdmitRpc, type ReadRpc } from "../session-analysis/read.ts";
 import type { StoredAnalysisResult } from "../session-analysis/processor.ts";
@@ -391,6 +393,12 @@ export interface ReadApiDeps {
   advisoryInstance?: boolean;
   /** Service-only verified canonical object reads for exact sessions outside search retention. */
   canonicalEvents?: CanonicalEventsDeps;
+  /**
+   * GET /v1/sessions/:sessionId/live (live-stream.ts): the session's newest activity as server-sent
+   * events, read from its canonical S3 manifests as they advance. The self-host service always wires
+   * it when it has a Locker; absent = 501 `live_not_configured`.
+   */
+  live?: { tail(identity: CanonicalIdentity, maxContent?: number): LiveTail; slots: LiveSlots; stalledMs?: number };
   /**
    * READ_API_CANONICAL_EVENTS_HOSTED=true (exactly "true", the hosted Worker only): GET
    * /v1/sessions/:sessionId/events serves a session older than `completeSinceMs` from the
@@ -910,6 +918,8 @@ export function createReadApi(deps: ReadApiDeps) {
       const notFound = () => fail(c, new HttpError(404, "not_found", "Session not found"));
       if (await deps.operatorErased!(key)) return notFound();
       await next();
+      // An open live stream checks this fence itself before every delivery (live-stream.ts).
+      if (c.res.headers.get("content-type")?.startsWith("text/event-stream")) return;
       // A fence that committed during object/model IO wins before any successful payload leaves.
       if (c.res.status >= 200 && c.res.status < 300 && await deps.operatorErased!(key)) c.res = notFound();
     } catch (error) { return fail(c, error instanceof HttpError ? error : new HttpError(503, "backend_unavailable", "read backend unavailable")); }
@@ -1267,6 +1277,91 @@ export function createReadApi(deps: ReadApiDeps) {
     }
   });
 
+  app.get("/v1/sessions/:sessionId/live", async (c) => {
+    // The bearer was verified before this handler: the stream's time runs from here, before any I/O.
+    const authorizedAt = Date.now();
+    let release: LiveLease | null = null;
+    const closed = new AbortController();
+    try {
+      const identity = c.get("identity");
+      attestWorkspace(c, identity);
+      rejectUnsupported(c);
+      const sessionId = c.req.param("sessionId");
+      if (!sessionId || sessionId.length > MAX_ID_CHARS) throw bad("sessionId is not valid");
+      const source = single(c, "source");
+      if (!source || !HARNESS_NAME.test(source)) throw bad("source is required");
+      const maxContent = positiveInt(single(c, "maxContent"));
+      const cursor = single(c, "cursor") || undefined;
+      const live = deps.live;
+      if (!live) throw unsupported("live_not_configured");
+      requireCanary(identity, "live");
+      const key = { orgId: identity.orgId, workspaceId: identity.workspaceId, source, sessionId };
+      const allowed = async () =>
+        !(await deps.liveness.erased(key.orgId, key.workspaceId, [{ source, sessionId }])).has(keyOf({ source, sessionId })) &&
+        !(deps.operatorErased && await deps.operatorErased(key));
+      release = live.slots.take(JSON.stringify([identity.orgId, identity.userId]));
+      if (!release) {
+        c.header("Retry-After", "5");
+        return c.json({ error: { code: "live_busy", message: "too many live streams are open" }, correlationId: c.get("correlationId") }, 503);
+      }
+      const request = c.req.raw.signal;
+      if (request.aborted) closed.abort(); else request.addEventListener("abort", () => closed.abort(), { once: true });
+      const deadline = () => AbortSignal.any([closed.signal, AbortSignal.timeout(5_000)]);
+      const tail = live.tail(key, maxContent), lease = release;
+      // Everything the tail reads or keeps is charged to this stream's slot first.
+      tail.reserve = (bytes) => lease.charge(bytes);
+      // The live pointer is the authorization boundary: none is an unknown, erased or not yet indexed session.
+      if (!(await tail.refresh(deadline()))) {
+        c.header("Retry-After", "1");
+        throw new HttpError(404, "not_found", "Session not found");
+      }
+      let first;
+      try { first = await tail.open(deadline(), cursor); }
+      catch (error) {
+        if (error instanceof CanonicalReadError) throw error.status === 400 ? bad("live cursor is not valid") : unsupported(`live_${error.reason}`);
+        if (error instanceof LiveBusy) {
+          c.header("Retry-After", "5");
+          return c.json({ error: { code: "live_busy", message: "too many live streams are open" }, correlationId: c.get("correlationId") }, 503);
+        }
+        if (error instanceof LiveResync && error.reason === "live_busy") {
+          c.header("Retry-After", "5");
+          return c.json({ error: { code: "live_busy", message: "too many live streams are open" }, correlationId: c.get("correlationId") }, 503);
+        }
+        if (error instanceof LiveResync) {
+          // The index is too far behind for the window to meet it: the same request works once it catches up.
+          if (error.reason === "index_behind") c.header("Retry-After", "2");
+          throw new HttpError(409, "live_resync", "reload the session, then open a new live stream", error.reason);
+        }
+        throw error;
+      }
+      if (!(await tail.refresh(deadline())) || !(await allowed())) throw new HttpError(404, "not_found", "Session not found");
+      const stats: LiveStats = { frames: 0, events: 0, lagMs: [], reason: "closed" };
+      const opened = Date.now(), correlationId = c.get("correlationId"), done = release;
+      release = null;
+      let ended = false;
+      // A reader that stopped pulling: the body and its generator end before the slot is given back.
+      const stalled = setTimeout(() => { stats.reason = "stalled"; body.stop(); }, live.stalledMs ?? LIVE_STALLED_MS);
+      const close = () => {
+        if (ended) return;
+        ended = true;
+        clearTimeout(stalled); closed.abort(); done();
+        const lag = [...stats.lagMs].sort((a, b) => a - b);
+        log({ route: "/v1/sessions/:sessionId/live", reason: `live_${stats.reason}`, duration_ms: Date.now() - opened, frames: stats.frames, events: stats.events,
+          ...(lag.length ? { live_lag_p50_ms: lag[Math.floor((lag.length - 1) / 2)], live_lag_max_ms: lag[lag.length - 1] } : {}), correlation_id: correlationId });
+      };
+      const body = liveBody(liveFrames({ tail, identity: key, cursor, allowed, signal: closed.signal, authorizedAt }, first, stats), close, () => closed.abort());
+      return c.body(body, 200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        // Proxies must not collect frames before passing them on.
+        "X-Accel-Buffering": "no",
+      });
+    } catch (error) {
+      return fail(c, error);
+    } finally {
+      if (release) { closed.abort(); release(); }
+    }
+  });
+
   app.get("/v1/events", async (c) => {
     let partialRetryable = false;
     try {
@@ -1393,7 +1488,7 @@ export function createReadApi(deps: ReadApiDeps) {
   }
 
   /** The P3 canary allowlist (READ_API_DIRECTORY_WORKSPACES), shared by the directory and timing routes. */
-  function requireCanary(identity: VerifiedIdentity, route: "directory" | "timing" | "turns" | "analysis" | "output" | "digest" | "coordination" | "catalog" | "login" | "summary" | "relayfacts"): void {
+  function requireCanary(identity: VerifiedIdentity, route: "directory" | "timing" | "turns" | "analysis" | "output" | "digest" | "coordination" | "catalog" | "login" | "summary" | "relayfacts" | "live"): void {
     const allowed = deps.directoryWorkspaces;
     if (!allowed || (allowed !== "*" && !allowed.has(identity.workspaceId))) throw unsupported(`${route}_workspace_not_enabled`);
   }

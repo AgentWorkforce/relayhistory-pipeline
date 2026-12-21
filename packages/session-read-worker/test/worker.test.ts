@@ -18,6 +18,9 @@ import { LIST_FOR_SIGNATURE, LIST_READINESS_FOR_SIGNATURE } from "../../../src/s
 import { ANALYSIS_ADMIT_BOUNDS_SQL, ANALYSIS_ADMIT_SQL, ANALYSIS_READ_SQL } from "../../../src/session-read-api/analysis-source.ts";
 import { SESSION_HARNESSES_SQL } from "../../../src/session-read-api/session-turns-source.ts";
 import { TENANT_SETTINGS_SQL } from "../../../src/session-read-api/liveness.ts";
+import { SESSION_POINTERS_SQL } from "../../../src/session-read-api/session-timing-source.ts";
+import { computeContentSha256, manifestKey, rawChunkKey, type ChunkEntry } from "../../object-store/src/index.ts";
+import { sha256Hex } from "../../object-store/src/crypto.ts";
 
 type TestEnv = Env & {
   TEST_PG_ADMIN: Hyperdrive;
@@ -1221,5 +1224,121 @@ describe("session analysis (READ_API_ANALYSIS_ENABLED; lane F1)", () => {
     }
     expect(admit.f.connects).toBe(0);
     expect(analysisSql(read.f)).toHaveLength(0);
+  });
+});
+
+describe("live session stream (GET /v1/sessions/:id/live)", () => {
+  const RAW = { PIPELINE_RAW_S3_BUCKET: "raw-bucket-example", PIPELINE_RAW_S3_REGION: "us-east-1", PIPELINE_RAW_S3_ACCESS_KEY_ID: "k", PIPELINE_RAW_S3_SECRET_ACCESS_KEY: "s",
+    PIPELINE_KEY_PREFIX: "96bulls", PIPELINE_ORG_FROM_PREFIX: "true" };
+  const at = "2026-11-01T10:00:00.000Z";
+  /** A zstd frame with one uncompressed block (RFC 8878), so workerd needs no compressor. */
+  const zstd = (raw: Uint8Array) => {
+    const size = raw.length - 256, block = (raw.length << 3) | 1;
+    return new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x60, size & 255, size >> 8, block & 255, (block >> 8) & 255, block >> 16, ...raw]);
+  };
+
+  /** One session in a fake S3, its pointer row behind a fake pg client. */
+  const session = (t: Tenant) => {
+    const location = { prefix: `96bulls/${t.org}`, workspaceId: t.ws, machineId: "m-1", harness: "claude", sessionId: "s-1", startDate: "2026-11-01" };
+    const key = String(manifestKey(location));
+    const objects = new Map<string, Uint8Array>(), chunks: ChunkEntry[] = [];
+    const state = { connects: 0, ended: 0, pointer: true, sha: "" };
+    const upload = async (text: string) => {
+      const seq = chunks.length, start = chunks.reduce((n, c) => n + c.bytes, 0);
+      const raw = new TextEncoder().encode(JSON.stringify({ kind: "session_event", origin_id: "o-1", record_id: `r${seq}`, revision: "1", operation: "upsert", received_at: at,
+        payload: { ts_ms: 1793527200000 + seq, text, role: "assistant" }, padding: "x".repeat(200) }) + "\n");
+      const stored = zstd(raw), sha = await sha256Hex(raw);
+      objects.set(String(rawChunkKey(location, seq, start, sha, "ndjson")), stored);
+      chunks.push({ seq, epoch: 0, start_offset: start, bytes: raw.length, stored_bytes: stored.length, sha256: sha, sha256_8: sha.slice(0, 8), stored_sha256: await sha256Hex(stored),
+        stored_raw_bytes: raw.length, raw_sha256: sha, compression: "zstd", records: 1 });
+      const sum = (f: (c: ChunkEntry) => number) => chunks.reduce((n, c) => n + f(c), 0), content = await computeContentSha256(chunks);
+      objects.set(key, new TextEncoder().encode(JSON.stringify({
+        schema_v: 1, layout: "v1", trace_id: "019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18", revision: chunks.length, created_at: at, updated_at: at,
+        session: { workspace_id: t.ws, machine_id: "m-1", harness: "claude", session_id: "s-1", started_at: at }, writer: { delivery_instance_id: "m-1", plugin_version: "test" },
+        raw: { owner: "m-1", state: "open", updated_at: at, format: "ndjson", compression: "zstd", chunk_count: chunks.length, raw_bytes: sum((c) => c.bytes), stored_bytes: sum((c) => c.stored_bytes),
+          content_sha256: content, epoch: 0, epochs: [{ epoch: 0, opened_at: at, reason: "initial", first_seq: 0, opened_by: "m-1" }], next_offset: sum((c) => c.bytes), chunks,
+          scrub: { ruleset: "relayhistory-scrub", version: 1 } },
+        extensions: { "96bulls": { user_id: t.user, canonical_session_id: "s-1" } },
+      })));
+      if (!state.sha) state.sha = content; // the index row stays at the first upload
+    };
+    const connect = async () => {
+      state.connects++;
+      return {
+        async query(text: string) {
+          if (state.ended) throw new Error("the client is closed");
+          return { rows: text === SESSION_POINTERS_SQL && state.pointer ? [{ org_id: t.org, workspace_id: t.ws, harness: "claude", session_id: "s-1", machine_id: "m-1", user_id: t.user,
+            storage_provider: "s3", bucket: RAW.PIPELINE_RAW_S3_BUCKET, manifest_key: key, content_sha256: state.sha, raw_format: "ndjson", revision: 1, deleted_at: null }] : [] };
+        },
+        async end() { state.ended++; },
+      } as unknown as pg.Client;
+    };
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const path = decodeURIComponent(new URL(request.url).pathname);
+      const found = [...objects].find(([k]) => path.endsWith(`/${k}`))?.[1];
+      if (!found) return new Response(null, { status: 404 });
+      return new Response(request.method === "HEAD" ? null : found, { headers: { "content-length": String(found.length), etag: `"${await sha256Hex(found)}"`, "last-modified": new Date(at).toUTCString() } });
+    }) as typeof fetch;
+    const open = async (over: Partial<Env> = {}, workspace = t.ws) => {
+      const ctx = createExecutionContext();
+      const response = await handle(new Request(`${ORIGIN}/v1/sessions/s-1/live?workspace=${workspace}&source=claude`, { headers: { authorization: `Bearer ${await token(t)}` } }),
+        { ...E, ...RAW, READ_API_DIRECTORY_WORKSPACES: t.ws, ...over }, ctx, { connect, fetcher });
+      return { response, ctx };
+    };
+    return { upload, open, state };
+  };
+  /** Reads frames until `until` accepts the text so far. */
+  const reader = (response: Response) => {
+    const body = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let seen = "";
+    return { cancel: () => body.cancel(), async until(want: string) {
+      while (!seen.includes(want)) { const next = await body.read(); if (next.done) throw new Error(`ended without ${want}: ${seen}`); seen += next.value; }
+      return seen;
+    } };
+  };
+
+  test("an upload made while the stream is open arrives, on one database client closed only when the stream ends", async () => {
+    const s = session(tenant());
+    await s.upload("first message");
+    const { response, ctx } = await s.open();
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    const frames = reader(response);
+    expect(await frames.until("first message")).toContain('"complete":true');
+    expect(s.state).toMatchObject({ connects: 1, ended: 0 });
+    await s.upload("second message");
+    await frames.until("second message");
+    expect(s.state).toMatchObject({ connects: 1, ended: 0 });
+    await frames.cancel();
+    await waitOnExecutionContext(ctx);
+    expect(s.state).toMatchObject({ connects: 1, ended: 1 });
+  });
+
+  test("a session erased while the stream is open sends no more content and closes the client", async () => {
+    const s = session(tenant());
+    await s.upload("first message");
+    const { response, ctx } = await s.open();
+    const frames = reader(response);
+    await frames.until("first message");
+    s.state.pointer = false;
+    await s.upload("written after the erase");
+    expect(await frames.until("event: resync")).not.toContain("written after the erase");
+    await frames.cancel();
+    await waitOnExecutionContext(ctx);
+    expect(s.state.ended).toBe(1);
+  });
+
+  test("no raw store, a workspace off the allowlist, and another tenant's workspace are refused, each closing its client", async () => {
+    for (const [over, workspace, status] of [[{ PIPELINE_RAW_S3_BUCKET: "" }, undefined, 501], [{ READ_API_RAW_STORE_OTHER_READS: "off" }, undefined, 501],
+      [{ READ_API_DIRECTORY_WORKSPACES: "" }, undefined, 501], [{}, "ws-not-mine", 403]] as Array<[Partial<Env>, string | undefined, number]>) {
+      const s = session(tenant());
+      await s.upload("first message");
+      const { response, ctx } = await s.open(over, workspace);
+      expect(response.status, JSON.stringify([over, workspace])).toBe(status);
+      expect(await response.text()).not.toContain("first message");
+      await waitOnExecutionContext(ctx);
+      expect(s.state.ended).toBe(s.state.connects);
+    }
   });
 });

@@ -205,6 +205,20 @@ describe("deliverBatch", () => {
     expect(retry.stats.manifests_written).toBe(0);
   });
 
+  test("names the manifest it advanced once the commit holds, and again for a retry that only finishes the commit", async () => {
+    const { store, ledger, deps } = setup();
+    const hinted: string[][] = [];
+    const live = { ...deps, advanced: (keys: readonly string[]) => void hinted.push([...keys]) };
+    const b = await batch([record({ record_id: "e1" })]);
+    ledger.failCommit = 1;
+    await deliverBatch(live, TENANT, b).catch(() => {});
+    expect(hinted).toEqual([]);
+    await deliverBatch(live, TENANT, b);
+    expect(hinted).toEqual([[(await onlyManifest(store)).key]]);
+    expect((await deliverBatch(live, TENANT, b)).outcome).toBe("replay");
+    expect(hinted).toHaveLength(1);
+  });
+
   test("scrub_not_identity: a record id the scrubber rewrites still lands, scrubbed, with the client's receipt", async () => {
     const { store, deps } = setup();
     const b = await batch([record({ record_id: "alice@example.com#1", revision_id: "alice@example.com#1:r1" })]);
