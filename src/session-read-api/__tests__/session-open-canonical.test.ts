@@ -170,3 +170,18 @@ test("the read Worker refuses READ_API_SESSION_OPEN_CANONICAL: every request 503
     for (const value of [undefined, "", "false"]) expect(await status(value)).toBe(401);
   } finally { errors.mockRestore(); }
 });
+
+test("the index being down never blocks an open: every backend, every session age", async () => {
+  const ages = { old: floor - 86_400_000, new: floor + 86_400_000, unknown: null } as const;
+  for (const backend of ["postgres", "opensearch", "clickhouse"] as const) {
+    for (const [age, createdAtMs] of Object.entries(ages)) {
+      const f = fixture();
+      f.deps.adapter = { ...f.deps.adapter!, index: { ...f.deps.adapter!.index, backend, async query() { throw new Error("index unavailable"); } } as unknown as SearchIndexAdapter };
+      f.state.partials = async () => { throw new Error("index state unavailable"); };
+      f.liveness.sessionStart = async () => ({ pointers: 1, live: 1, createdAtMs });
+      const res = await f.get();
+      expect(res.status, `${backend}/${age}`).toBe(200);
+      expect(await ids(res), `${backend}/${age}`).toEqual(["e-1", "e-2"]);
+    }
+  }
+});
