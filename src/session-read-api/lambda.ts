@@ -78,6 +78,8 @@ import { sqlRelayfacts } from "./relayfacts.ts";
  * fails startup on this entry, see sessionOpenCanonical).
  * READ_API_SEARCH_TIMEOUT_MS (self-host service only; unset/"" here, any value fails startup on
  * this entry, see searchTimeoutMs).
+ * READ_API_LAGGING_AS_COMPLETE / READ_API_LAGGING_MAX_AGE_MS (self-host service only; unset/"" here, any
+ * other value fails startup on this entry, see laggingAsComplete).
  *
  * Owner-only buffered reads (RELAYHISTORY_READ_OWNER_BUFFERED, owner-buffered.ts) are
  * Worker-only: they need the HISTORY_CONTROL_HEAD service binding. This entry never wires
@@ -115,6 +117,7 @@ import {
   READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SHARE_CHECK_ENABLED, READ_API_SESSION_SHARE_TRANSCRIPT_ENABLED, READ_API_SHARE_VERIFIED_WORKSPACES, READ_API_SESSION_SOURCES_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED, READ_API_WORK_GROUPS_ENABLED, READ_API_WORK_GROUPS_WORKSPACES,
   READ_API_DIGEST_BACKEND, READ_API_OUTPUT_BACKEND, READ_API_ADVISORY_PRIORITY_ENABLED, READ_API_ADVISORY_INSTANCE_ENABLED,
   READ_API_SESSION_PARTIAL_RETRYABLE, sessionPartialRetryableFlag, READ_API_SESSION_OPEN_CANONICAL, sessionOpenCanonicalFlag, READ_API_SEARCH_TIMEOUT_MS, parseSearchTimeoutMs,
+  READ_API_LAGGING_AS_COMPLETE, READ_API_LAGGING_MAX_AGE_MS, laggingAsCompleteFlag, parseLaggingMaxAgeMs,
 } from "./config.ts";
 import { sqlSessionIntel } from "./session-intel-workspace.ts";
 import { sqlWorkGroups } from "./work-groups.ts";
@@ -289,6 +292,36 @@ export function searchTimeoutMs(env: NodeJS.ProcessEnv, entry: ReadAppEntry): nu
   const value = parseSearchTimeoutMs(env[READ_API_SEARCH_TIMEOUT_MS]);
   if (value !== undefined && entry !== "service") throw new Error(`session read api: ${READ_API_SEARCH_TIMEOUT_MS} is served only by the self-host service`);
   return value;
+}
+
+/**
+ * READ_API_LAGGING_AS_COMPLETE (self-host SERVICE only; config.ts laggingAsCompleteFlag) with READ_API_LAGGING_MAX_AGE_MS:
+ * the max age in ms when on, else undefined. The hosted Lambda refuses either set rather than ignoring it.
+ */
+export function laggingAsComplete(env: NodeJS.ProcessEnv, entry: ReadAppEntry): number | undefined {
+  const on = laggingAsCompleteFlag(env[READ_API_LAGGING_AS_COMPLETE]);
+  const maxAge = parseLaggingMaxAgeMs(env[READ_API_LAGGING_MAX_AGE_MS]);
+  const set = on || (env[READ_API_LAGGING_MAX_AGE_MS] ?? "") !== "";
+  if (set && entry !== "service") throw new Error(`session read api: ${READ_API_LAGGING_AS_COMPLETE} is served only by the self-host service`);
+  return on ? maxAge : undefined;
+}
+
+/**
+ * READ_API_LAGGING_AS_COMPLETE needs the consumer bootstrap's lag-safe columns (postgres-search-state.ts
+ * LAG_CERTIFY_READ_COLUMNS) and their SELECT grant to this role; without them every read would fail, so the service
+ * refuses to start instead, naming the setting.
+ */
+export async function assertLaggingReadable(pool: { query(sql: string, params?: unknown[]): Promise<{ rows: Array<{ ok?: unknown }> }> }, schema: string): Promise<void> {
+  if (!/^[a-z_][a-z0-9_]{0,62}$/.test(schema)) throw new Error("search state configuration invalid");
+  let ok = false;
+  try {
+    const { rows } = await pool.query(
+      `SELECT bool_and(has_column_privilege(current_user, $1::regclass, c, 'SELECT')) AS ok
+         FROM unnest($2::text[]) AS c`,
+      [`"${schema}".projection_state`, ["updated_at", "last_complete_epoch", "last_complete_at", "lag_safe_epoch", "lag_safe_at"]]);
+    ok = rows[0]?.ok === true;
+  } catch { ok = false; }
+  if (!ok) throw new Error(`session read api: ${READ_API_LAGGING_AS_COMPLETE} needs the consumer bootstrap's lag-safe search state columns readable by this role`);
 }
 
 /**
@@ -644,6 +677,7 @@ async function buildApp(env: NodeJS.ProcessEnv = process.env, composition?: Sear
   searchSkipsPartialSessions(env, "lambda");
   sessionPartialRetryable(env, "lambda");
   searchTimeoutMs(env, "lambda");
+  laggingAsComplete(env, "lambda");
   postgresTlsOptions(env);
   searchBackend(env, composition); // reject unsupported selections before secret lookup
   const { SecretString } = await awsJsonCall<{ SecretString?: string }>({
@@ -700,6 +734,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   const partialRetryable = sessionPartialRetryable(env, entry);
   const openCanonical = sessionOpenCanonical(env, entry);
   const searchTimeout = searchTimeoutMs(env, entry);
+  const laggingMaxAgeMs = laggingAsComplete(env, entry);
   const loginSync = parseSelfhostLoginSync(env);
   const facts = factsBackends(env, entry);
   const coordinationEnabled = coordinationOverlapsEnabled(env[READ_API_COORDINATION_OVERLAPS_ENABLED]);
@@ -778,6 +813,10 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   const adapter = backend === "clickhouse" ? undefined : composeSearchService(composition!, { env, sql: pool, secrets: searchSecret(secret.search) }, "reader", poolTenantRunner(pool as never));
   if (adapter && await adapter.state.fromMs(new Date()) > completeSinceMs) throw new Error("read history floor is below search coverage");
   if (searchSkipPartial && adapter) assertSkipExcludes(adapter);
+  if (laggingMaxAgeMs !== undefined) {
+    if (!adapter) throw new Error(`session read api: ${READ_API_LAGGING_AS_COMPLETE} needs the Postgres or OpenSearch search binding`);
+    await assertLaggingReadable(pool, env.SEARCH_INDEX_POSTGRES_SCHEMA || "search_index");
+  }
   // The self-host service only: canonical S3 (LOCKER_*) behind timing, turns,
   // metadata and catalog. The hosted Lambda never builds it (those routes keep
   // their 501 `*_not_configured` there).
@@ -862,6 +901,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     ...(partialRetryable ? { sessionPartialRetryable: true } : {}),
     ...(openCanonical ? { sessionOpenCanonical: true } : {}),
     ...(searchTimeout !== undefined ? { timeoutMs: searchTimeout } : {}),
+    ...(laggingMaxAgeMs !== undefined ? { laggingMaxAgeMs } : {}),
     ...outputDeps,
     ...digestDeps,
     ...coordinationDeps,
