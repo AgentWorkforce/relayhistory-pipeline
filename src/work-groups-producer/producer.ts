@@ -59,7 +59,7 @@ export interface TaskRow extends ProducerWorkspace {
 export interface RefRow extends ProducerWorkspace {
   source: string;
   sessionId: string;
-  refKind: "task" | "pr";
+  refKind: "task" | "pr" | "relay_from" | "relay_msg";
   refValue: string;
   eventId: string;
   observedAt: string;
@@ -145,10 +145,14 @@ const compareWorkspace = (a: ProducerWorkspace, b: ProducerWorkspace) =>
 
 const TASK_REF = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const PR_REF = /^([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/[a-z0-9._-]{1,100})#([1-9][0-9]{0,8})$/u;
+const RELAY_AGENT = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
+const RELAY_MESSAGE = /^[0-9]{15,20}$/u;
 const refValue = (kind: unknown, value: unknown): { refKind: RefRow["refKind"]; refValue: string } => {
   const candidate = text(value, 160);
   if (kind === "task" && TASK_REF.test(candidate)) return { refKind: "task", refValue: candidate };
   if (kind === "pr" && PR_REF.test(candidate)) return { refKind: "pr", refValue: candidate };
+  if (kind === "relay_from" && RELAY_AGENT.test(candidate)) return { refKind: "relay_from", refValue: candidate };
+  if (kind === "relay_msg" && RELAY_MESSAGE.test(candidate)) return { refKind: "relay_msg", refValue: candidate };
   throw new Error("work_groups_candidate_invalid");
 };
 
@@ -472,6 +476,7 @@ export function suggestedRefGroups(rows: readonly RefRow[]): WorkGroup[] {
   for (const row of rows) {
     if (row.orgId !== rows[0]?.orgId || row.workspaceId !== rows[0]?.workspaceId)
       throw new Error("work_groups_cross_tenant_candidate");
+    if (row.refKind !== "task" && row.refKind !== "pr") continue;
     const key = `${row.refKind}\u0000${row.refValue}\u0000${ref(row.source, row.sessionId)}`;
     const previous = earliest.get(key);
     if (!previous || compareText(`${row.observedAt}\u0000${row.eventId}`, `${previous.observedAt}\u0000${previous.eventId}`) < 0)
@@ -527,6 +532,197 @@ export function suggestedRefGroups(rows: readonly RefRow[]): WorkGroup[] {
   return groups.sort(compareWorkGroupIds);
 }
 
+/** The UTC ISO week of an instant as `YYYY-Www`, matching ai-hist's weekly Grok Bot session ids. */
+export function isoWeek(at: string): string {
+  const date = new Date(at);
+  const day = (date.getUTCDay() + 6) % 7; // Monday = 0
+  const thursday = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() - day + 3));
+  const year = thursday.getUTCFullYear();
+  const firstThursday = new Date(Date.UTC(year, 0, 4));
+  const week = 1 + Math.round(((thursday.getTime() - firstThursday.getTime()) / 86_400_000 - 3 +
+    ((firstThursday.getUTCDay() + 6) % 7)) / 7);
+  return `${String(year).padStart(4, "0")}-W${String(week).padStart(2, "0")}`;
+}
+
+const compareMessageIds = (a: string, b: string) => a.length - b.length || compareText(a, b);
+const relayEvidenceOf = (row: RefRow, kind: WorkGroupEvidence["kind"]): WorkGroupEvidence => ({
+  session: { source: row.source, sessionId: row.sessionId },
+  eventId: row.eventId,
+  observedAt: row.observedAt,
+  kind,
+});
+
+/**
+ * Suggested relay-thread groups: sessions that hold the same Agent Relay message id exchanged it, and every
+ * session connected through shared ids forms one group. The id is anchored on the component's smallest message id,
+ * so it is stable while the conversation grows; when two threads later join, the group keeps the older anchor.
+ * Members cite their earliest message evidence; each shared id gives one peer edge per pair of its sessions.
+ */
+export function relayThreadGroups(rows: readonly RefRow[]): WorkGroup[] {
+  const messages = new Map<string, RefRow[]>();
+  for (const row of rows) {
+    if (row.orgId !== rows[0]?.orgId || row.workspaceId !== rows[0]?.workspaceId)
+      throw new Error("work_groups_cross_tenant_candidate");
+    if (row.refKind !== "relay_msg") continue;
+    (messages.get(row.refValue) ?? messages.set(row.refValue, []).get(row.refValue)!).push(row);
+  }
+  const parent = new Map<string, string>();
+  const find = (key: string): string => {
+    let root = key;
+    while (parent.get(root) !== root) root = parent.get(root)!;
+    parent.set(key, root);
+    return root;
+  };
+  const union = (a: string, b: string) => {
+    const [ra, rb] = [find(a), find(b)].sort(compareText);
+    if (ra !== rb) parent.set(rb!, ra!);
+  };
+  const sessions = new Map<string, RefRow>();
+  for (const holders of messages.values()) {
+    const keys = [...new Set(holders.map((row) => ref(row.source, row.sessionId)))];
+    if (keys.length < 2) continue;
+    for (const row of holders) {
+      const key = ref(row.source, row.sessionId);
+      if (!parent.has(key)) parent.set(key, key);
+      const previous = sessions.get(key);
+      if (!previous || compareText(`${row.observedAt}\u0000${row.eventId}`, `${previous.observedAt}\u0000${previous.eventId}`) < 0)
+        sessions.set(key, row);
+    }
+    for (const key of keys.slice(1)) union(keys[0]!, key);
+  }
+  const components = new Map<string, { anchor: string; members: Set<string>; messages: string[] }>();
+  for (const [message, holders] of [...messages].sort(([a], [b]) => compareMessageIds(a, b))) {
+    const keys = [...new Set(holders.map((row) => ref(row.source, row.sessionId)))];
+    if (keys.length < 2) continue;
+    const root = find(keys[0]!);
+    const component = components.get(root) ?? components.set(root, { anchor: message, members: new Set(), messages: [] }).get(root)!;
+    for (const key of keys) component.members.add(key);
+    component.messages.push(message);
+  }
+  const groups: WorkGroup[] = [];
+  for (const component of components.values()) {
+    const members = [...component.members].sort(compareText).map((key) => sessions.get(key)!);
+    const edges = new Map<string, WorkGroup["edges"][number]>();
+    for (const message of component.messages) {
+      const holders = [...new Map(messages.get(message)!.map((row) => [ref(row.source, row.sessionId), row])).values()]
+        .sort((a, b) => compareText(ref(a.source, a.sessionId), ref(b.source, b.sessionId)));
+      for (let i = 0; i < holders.length; i++)
+        for (let j = i + 1; j < holders.length; j++) {
+          const [a, b] = [holders[i]!, holders[j]!];
+          const key = `${ref(a.source, a.sessionId)}\u0000${ref(b.source, b.sessionId)}`;
+          if (!edges.has(key))
+            edges.set(key, {
+              kind: "peer",
+              from: { source: a.source, sessionId: a.sessionId },
+              to: { source: b.source, sessionId: b.sessionId },
+              evidence: [relayEvidenceOf(a, "peer"), relayEvidenceOf(b, "peer")]
+                .sort((x, y) => compareText(evidenceKey(x), evidenceKey(y))),
+            });
+        }
+    }
+    const evidence = members.map((row) => relayEvidenceOf(row, "peer")).sort((a, b) => compareText(evidenceKey(a), evidenceKey(b)));
+    groups.push({
+      id: `wg_suggested_relay_${createHash("sha256").update(JSON.stringify(["relay_msg", component.anchor])).digest("hex").slice(0, 32)}`,
+      kind: "suggested",
+      evidence,
+      summary: "Relay conversation",
+      outcome: { state: "unknown", reason: null, evidence: [] },
+      decisions: [],
+      ownerSessions: [],
+      state: "unknown",
+      memberCount: members.length,
+      members: members.map((row) => ({
+        session: { source: row.source, sessionId: row.sessionId },
+        displayName: row.displayName,
+        registrationRef: null,
+        membershipEvidence: [relayEvidenceOf(row, "peer")],
+        role: "unknown" as const,
+        presence: null,
+        lifecycle: lifecycle(row.state),
+        outcome: "unknown" as const,
+        humanDecision: "unknown" as const,
+      })),
+      edges: [...edges.entries()].sort(([a], [b]) => compareText(a, b)).map(([, edge]) => edge),
+      pullRequests: [],
+    });
+  }
+  return groups.sort(compareWorkGroupIds);
+}
+
+/**
+ * Coordinators join the groups their messages reached. A session that received an Agent Relay message from agent X
+ * (`relay_from`) puts X's Grok Bot session in every group that session belongs to, with a delegation edge from the
+ * bot to it citing the receiving event. The bot session is the one whose ISO week holds that event (weekly Grok Bot
+ * sessions, `<bot>@YYYY-Www`), else the bot's per-bot session. Rows naming a Grok Bot session itself
+ * (`source = "grok-bot"`) only say which sessions belong to agent X; they cite the bot's own opening event.
+ */
+export function attachRelaySenders(groups: WorkGroup[], rows: readonly RefRow[]): WorkGroup[] {
+  const bots = new Map<string, RefRow[]>();
+  const received = new Map<string, RefRow[]>();
+  for (const row of rows) {
+    if (row.refKind !== "relay_from") continue;
+    if (row.source === "grok-bot") (bots.get(row.refValue) ?? bots.set(row.refValue, []).get(row.refValue)!).push(row);
+    else {
+      const key = ref(row.source, row.sessionId);
+      (received.get(key) ?? received.set(key, []).get(key)!).push(row);
+    }
+  }
+  if (!bots.size || !received.size) return groups;
+  const botFor = (agent: string, at: string): RefRow | undefined => {
+    const candidates = bots.get(agent) ?? [];
+    const week = isoWeek(at);
+    return candidates.find((bot) => bot.sessionId.endsWith(`@${week}`)) ??
+      candidates.find((bot) => !/@[0-9]{4}-W[0-9]{2}$/u.test(bot.sessionId));
+  };
+  for (const group of groups) {
+    const members = new Map(group.members.map((member) => [ref(member.session.source, member.session.sessionId), member]));
+    const edgeKeys = new Set(group.edges.map((edge) => `${edge.kind}\u0000${ref(edge.from.source, edge.from.sessionId)}\u0000${edge.to ? ref(edge.to.source, edge.to.sessionId) : ""}`));
+    const evidence = new Map(group.evidence.map((item) => [evidenceKey(item), item]));
+    let changed = false;
+    for (const member of [...members.values()]) {
+      for (const row of received.get(ref(member.session.source, member.session.sessionId)) ?? []) {
+        const bot = botFor(row.refValue, row.observedAt);
+        if (!bot) continue;
+        changed = true;
+        const botKey = ref(bot.source, bot.sessionId);
+        const cite = relayEvidenceOf(row, "delegation");
+        if (!members.has(botKey))
+          members.set(botKey, {
+            session: { source: bot.source, sessionId: bot.sessionId },
+            displayName: bot.displayName,
+            registrationRef: null,
+            membershipEvidence: [cite],
+            role: "unknown",
+            presence: null,
+            lifecycle: lifecycle(bot.state),
+            outcome: "unknown",
+            humanDecision: "unknown",
+          });
+        const edgeKey = `delegation\u0000${botKey}\u0000${ref(member.session.source, member.session.sessionId)}`;
+        if (edgeKey !== `delegation\u0000${botKey}\u0000${botKey}` && !edgeKeys.has(edgeKey)) {
+          edgeKeys.add(edgeKey);
+          group.edges.push({
+            kind: "delegation",
+            from: { source: bot.source, sessionId: bot.sessionId },
+            to: member.session,
+            evidence: [cite],
+          });
+        }
+        evidence.set(evidenceKey(cite), cite);
+      }
+    }
+    if (!changed) continue;
+    group.members = [...members.entries()].sort(([a], [b]) => compareText(a, b)).map(([, member]) => member);
+    group.memberCount = group.members.length;
+    group.evidence = [...evidence.values()].sort((a, b) => compareText(evidenceKey(a), evidenceKey(b)));
+    group.edges.sort((a, b) => compareText(
+      `${a.kind}\u0000${ref(a.from.source, a.from.sessionId)}\u0000${a.to ? ref(a.to.source, a.to.sessionId) : ""}`,
+      `${b.kind}\u0000${ref(b.from.source, b.from.sessionId)}\u0000${b.to ? ref(b.to.source, b.to.sessionId) : ""}`,
+    ));
+  }
+  return groups;
+}
+
 export function workGroupsSnapshot(
   workspaceId: string,
   spawnRows: readonly SpawnRow[],
@@ -542,7 +738,11 @@ export function workGroupsSnapshot(
     snapshotId,
     asOf: now.toISOString(),
     sourceCoverage: sources.map((source) => ({ source, status: "complete", through: now.toISOString() })),
-    groups: [...explicitSpawnGroups(spawnRows), ...explicitTaskTitleGroups(taskRows), ...suggestedRefGroups(refRows)]
+    groups: attachRelaySenders(
+      [...explicitSpawnGroups(spawnRows), ...explicitTaskTitleGroups(taskRows), ...suggestedRefGroups(refRows),
+        ...relayThreadGroups(refRows)],
+      refRows,
+    )
       .sort(compareWorkGroupIds),
     nextCursor: null,
   });

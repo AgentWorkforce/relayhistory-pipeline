@@ -114,6 +114,7 @@ describe("unified sessions function-boundary generator", () => {
       "supabase/rollbacks/20261211001000_owner_session_erase.down.sql",
       "supabase/rollbacks/20261216060000_session_share_check.down.sql",
       "supabase/rollbacks/20261221140000_work_group_refs.down.sql",
+      "supabase/rollbacks/20261221150000_work_group_relay_refs.down.sql",
     ]);
   });
 

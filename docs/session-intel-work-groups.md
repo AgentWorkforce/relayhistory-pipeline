@@ -62,6 +62,30 @@ but it applies to every source alike. It has two switches and a migration:
   `mention` relation per member and no owner. These stay suggestions: a mention is not a declaration. An explicit
   Task Ledger tier needs the ledger's own declarations, which the pipeline does not receive.
 
+Relay references (migration `20261221150000_work_group_relay_refs.sql`, same two flags) add Agent Relay links
+without any new access to Relay: they come only from the scrubbed content the sessions already uploaded.
+
+- `relay_msg` is a numeric Relay message id. It is taken from the header Agent Relay puts on a message it injects
+  into a session (`[Agent Relay … message <id> …]`), from a reply that names its parent (`--reply-to <id>`) and, in
+  content that mentions Relay, from a send result (`"message_id":"<id>"`).
+- `relay_from` is the lower-case name of the agent that sent a message to the session, taken from the same header
+  (`from @<agent>`).
+- Each kind keeps its own share of the 256 references (task 64, pull request 96, relay_from 16, relay_msg 80), so a
+  session with heavy Relay traffic keeps its task and pull-request references.
+- The reader also lists each Grok Bot session under its bot's Relay name: its title without a weekly
+  ` · YYYY-Www` suffix, citing its own opening event. A `relay_from` reference is returned only when a Grok Bot
+  session and another session share it.
+
+The producer adds, under `WORK_GROUPS_REF_TIERS_ENABLED`:
+
+- **Relay conversations.** Sessions that hold the same message id exchanged it. Sessions connected through shared
+  ids form one `wg_suggested_relay_<hash>` group, anchored on the component's smallest message id, with one peer edge
+  per pair of sessions that share an id, citing both sides.
+- **Coordinators join the work they reached.** When a member of any group received a message from agent X, X's
+  Grok Bot session joins that group, with a delegation edge from the bot to the receiver citing the receiving
+  event. The session chosen is the bot's week session for the week of that event (`<bot>@YYYY-Www`), else its
+  per-bot session. A group the relay tier does not touch keeps its exact shape.
+
 References are written only by a pass that runs: after the flag is turned on, a session gets them on its next
 change, or on a re-index (a pass that `SEARCH_INDEX_SKIP_CURRENT_ENABLED` proves current writes nothing). Turning
 `WORK_GROUP_REFS_ENABLED` off later leaves the last written references in place until the next readiness

@@ -799,6 +799,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "column sessions.session_directory.work_group_refs, its guard trigger and function sessions.work_groups_ref_rows_v1",
     sql: "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='work_group_refs' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('sessions.session_directory') AND tgname='session_directory_work_group_refs_guard') AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_ref_rows_v1(text,text,integer)') AND prosecdef) AS applied",
   },
+  "upstream:20261221150000_work_group_relay_refs.sql": {
+    evidence: "the work-group references guard and reader accept the relay kinds",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.session_directory_work_group_refs_guard()') AND prosrc LIKE '%relay_msg%') AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_ref_rows_v1(text,text,integer)') AND prosecdef AND prosrc LIKE '%relay_from%') AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",

@@ -2762,8 +2762,15 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     expect(await names()).toContain(GC_DEFER);
     expect((await failure(rollback("20261206213000_session_claim_analysis_coverage.down.sql")))?.code).toBe("55000");
     expect((await failure(rollback("20261208000000_buffered_gc_defer_over_budget.down.sql")))?.code).toBe("55000");
-    // 20261221140000 (work-group references) is newest: the share check down refuses until it is off; its own down
-    // drops its reader, guard and column.
+    // 20261221150000 (work-group relay references) is newest: the references down refuses until it is off; its own
+    // down restores the 140000 guard and reader.
+    const workGroupRelayRefs = "upstream:20261221150000_work_group_relay_refs.sql";
+    expect(await names()).toContain(workGroupRelayRefs);
+    expect((await failure(rollback("20261221140000_work_group_refs.down.sql")))?.code).toBe("55000");
+    await rollback("20261221150000_work_group_relay_refs.down.sql");
+    expect(await names()).not.toContain(workGroupRelayRefs);
+    // 20261221140000 (work-group references) is newest now: the share check down refuses until it is off; its own
+    // down drops its reader, guard and column.
     const workGroupRefs = "upstream:20261221140000_work_group_refs.sql";
     expect(await names()).toContain(workGroupRefs);
     expect((await failure(rollback("20261216060000_session_share_check.down.sql")))?.code).toBe("55000");

@@ -34,6 +34,9 @@ const SHARE_CHECK_DOWN = read("supabase/rollbacks/20261216060000_session_share_c
 // 20261221140000 (work-group references) is the tip and comes off before the share check.
 const WORK_GROUP_REFS_STEP = "upstream:20261221140000_work_group_refs.sql";
 const WORK_GROUP_REFS_DOWN = read("supabase/rollbacks/20261221140000_work_group_refs.down.sql");
+// 20261221150000 (work-group relay references) is the tip and comes off before the references.
+const WORK_GROUP_RELAY_REFS_STEP = "upstream:20261221150000_work_group_relay_refs.sql";
+const WORK_GROUP_RELAY_REFS_DOWN = read("supabase/rollbacks/20261221150000_work_group_relay_refs.down.sql");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
 const CLAIM = "sessions.ingest_buffer_gc_claim(jsonb)";
 const PREIMAGE = "897cf68a127dc331dfbf2170aae11a1405d515641349ae5ba30092bdc0fdfcfc";
@@ -89,7 +92,9 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
     { name: OWNER_ERASE_STEP },
     { name: SHARE_CHECK_STEP },
     { name: WORK_GROUP_REFS_STEP },
+    { name: WORK_GROUP_RELAY_REFS_STEP },
   ]);
+  await db.exec(WORK_GROUP_RELAY_REFS_DOWN);
   await db.exec(WORK_GROUP_REFS_DOWN);
   await db.exec(SHARE_CHECK_DOWN);
   await db.exec(OWNER_ERASE_DOWN);
@@ -146,7 +151,7 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
   expect(await applied()).toBe(true);
   expect((await db.query<{ name: string }>(
     `SELECT name FROM ${ledger} WHERE name=ANY($1::text[]) ORDER BY name`,
-    [[HOSTED_EVIDENCE_STEP, EVIDENCE_CATCH_UP_STEP, EVIDENCE_ACTIVATION_STEP, OWNER_ERASE_STEP, SHARE_CHECK_STEP, WORK_GROUP_REFS_STEP]],
+    [[HOSTED_EVIDENCE_STEP, EVIDENCE_CATCH_UP_STEP, EVIDENCE_ACTIVATION_STEP, OWNER_ERASE_STEP, SHARE_CHECK_STEP, WORK_GROUP_REFS_STEP, WORK_GROUP_RELAY_REFS_STEP]],
   )).rows).toEqual([
     { name: HOSTED_EVIDENCE_STEP },
     { name: EVIDENCE_CATCH_UP_STEP },
@@ -154,6 +159,7 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
     { name: OWNER_ERASE_STEP },
     { name: SHARE_CHECK_STEP },
     { name: WORK_GROUP_REFS_STEP },
+    { name: WORK_GROUP_RELAY_REFS_STEP },
   ]);
 
   async function refuses_after_down() {

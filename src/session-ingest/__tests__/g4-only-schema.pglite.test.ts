@@ -296,6 +296,7 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       // Work-group references are post-G4 derived directory metadata only: one nullable column, its guard and a
       // service-role reader; no G4 table, function or grant changes.
       "20261221140000_work_group_refs.sql",
+      "20261221150000_work_group_relay_refs.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);

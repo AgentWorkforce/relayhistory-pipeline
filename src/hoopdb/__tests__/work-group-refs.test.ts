@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   extractWorkGroupRefs,
   WORK_GROUP_REFS_MAX,
+  WORK_GROUP_REFS_PER_KIND,
   WORK_GROUP_REFS_SCAN_CHARS,
   WorkGroupRefsBuilder,
   workGroupRefsFromProjection,
@@ -83,16 +84,16 @@ describe("WorkGroupRefsBuilder", () => {
     ]).map((ref) => ref.value)).toEqual(["o/r#1", TASK]);
   });
 
-  test("keeps the smallest keys past the cap, independent of arrival order", () => {
-    const many = Array.from({ length: WORK_GROUP_REFS_MAX + 20 }, (_, i) =>
+  test("keeps each kind's smallest keys past its share, independent of arrival order", () => {
+    const many = Array.from({ length: WORK_GROUP_REFS_PER_KIND.pr + 20 }, (_, i) =>
       row(`e${i}`, `o/r#${i + 1}`, `2026-12-01T00:00:${String(i % 60).padStart(2, "0")}.000000Z`));
     const forward = workGroupRefsFromProjection(many);
     const reversed = new WorkGroupRefsBuilder();
     for (let i = many.length - 1; i >= 0; i--) reversed.add(many[i]!, i);
-    expect(forward).toHaveLength(WORK_GROUP_REFS_MAX);
+    expect(forward).toHaveLength(WORK_GROUP_REFS_PER_KIND.pr);
     expect(reversed.finish()).toEqual(forward);
     const keys = many.map((_, i) => `pr\u0000o/r#${i + 1}`).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
-    expect(forward.map((ref) => `${ref.kind}\u0000${ref.value}`)).toEqual(keys.slice(0, WORK_GROUP_REFS_MAX));
+    expect(forward.map((ref) => `${ref.kind}\u0000${ref.value}`)).toEqual(keys.slice(0, WORK_GROUP_REFS_PER_KIND.pr));
   });
 
   test("finish ends the builder", () => {
@@ -100,5 +101,50 @@ describe("WorkGroupRefsBuilder", () => {
     builder.finish();
     expect(() => builder.add(rows[0]!)).toThrow("work_group_refs_builder_finished");
     expect(() => builder.finish()).toThrow("work_group_refs_builder_finished");
+  });
+});
+
+describe("relay references", () => {
+  const MSG = "260772778702946304";
+  const REPLY = "260789092528046080";
+
+  test("injected headers give the sender and message id; replies and send results give message ids", () => {
+    expect(extractWorkGroupRefs(
+      `[Agent Relay native input — from @Coordinator-Bot (coordinator-bot@machine-a) to @coder · message ${MSG} · ref e2fb8f945317]\n` +
+        `Please review example-org/widget#42.`,
+    )).toEqual([
+      { kind: "pr", value: "example-org/widget#42" },
+      { kind: "relay_from", value: "coordinator-bot" },
+      { kind: "relay_msg", value: MSG },
+    ]);
+    expect(extractWorkGroupRefs("[via Agent Relay — spawned as @coder (coder@m) · from @lead-agent · ref 33b042c84172]"))
+      .toEqual([{ kind: "relay_from", value: "lead-agent" }]);
+    expect(extractWorkGroupRefs(`agent-relay-probe send --address lead@m --reply-to ${REPLY} --body 'done'`))
+      .toEqual([{ kind: "relay_msg", value: REPLY }]);
+    expect(extractWorkGroupRefs(`curl --unix-socket /run/relay.sock ... {"ok":true,"data":{"message_id":"${MSG}"}}`))
+      .toEqual([{ kind: "relay_msg", value: MSG }]);
+  });
+
+  test("ignores ids outside Relay context and names outside a header", () => {
+    expect(extractWorkGroupRefs(`{"message_id":"${MSG}"} from @someone message ${MSG}`)).toEqual([]);
+    expect(extractWorkGroupRefs("[Agent Relay — from @x · message 123]")).toEqual([{ kind: "relay_from", value: "x" }]);
+    expect(extractWorkGroupRefs(`--reply-to ${MSG}0000`)).toEqual([]);
+  });
+
+  test("each kind keeps its own share, so relay traffic never pushes out task or pull-request references", () => {
+    const rows = [
+      row("t", `task ${TASK}`, "2026-12-01T00:00:00.000000Z"),
+      row("p", "o/r#1", "2026-12-01T00:00:00.000000Z"),
+      ...Array.from({ length: WORK_GROUP_REFS_PER_KIND.relay_msg + 10 }, (_, i) =>
+        row(`m${i}`, `--reply-to ${String(100_000_000_000_000_000n + BigInt(i))}`, "2026-12-01T00:00:01.000000Z")),
+    ];
+    const refs = workGroupRefsFromProjection(rows);
+    expect(refs.filter((ref) => ref.kind === "relay_msg")).toHaveLength(WORK_GROUP_REFS_PER_KIND.relay_msg);
+    expect(refs.find((ref) => ref.kind === "task")?.value).toBe(TASK);
+    expect(refs.find((ref) => ref.kind === "pr")?.value).toBe("o/r#1");
+    const reversed = new WorkGroupRefsBuilder();
+    for (let i = rows.length - 1; i >= 0; i--) reversed.add(rows[i]!, i);
+    expect(reversed.finish()).toEqual(refs);
+    expect(Object.values(WORK_GROUP_REFS_PER_KIND).reduce((a, b) => a + b, 0)).toBe(WORK_GROUP_REFS_MAX);
   });
 });

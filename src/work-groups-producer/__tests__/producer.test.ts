@@ -5,6 +5,9 @@ import {
   explicitTaskTitleGroups,
   produceWorkGroupsOnce,
   REF_ROWS_SQL,
+  attachRelaySenders,
+  isoWeek,
+  relayThreadGroups,
   sqlWorkGroupsProducerStore,
   spawnSnapshot,
   suggestedRefGroups,
@@ -614,5 +617,81 @@ describe("reference tiers (WORK_GROUPS_REF_TIERS_ENABLED)", () => {
     for (const value of ["1", "TRUE", " true", "false"])
       expect(workGroupsProducerConfig({ WORK_GROUPS_REF_TIERS_ENABLED: value }).refTiers).toBeUndefined();
     expect(workGroupsProducerConfig({ WORK_GROUPS_REF_TIERS_ENABLED: "true" }).refTiers).toBe(true);
+  });
+});
+
+describe("relay tier (approach A)", () => {
+  const row = (source: string, sessionId: string, refKind: RefRow["refKind"], refValue: string, observedAt: string,
+    eventId = `e-${sessionId}-${refValue}`): RefRow => ({
+    orgId: "org-a", workspaceId: "ws-a", source, sessionId, refKind, refValue, eventId, observedAt,
+    displayName: sessionId, state: "active",
+  });
+  const M1 = "260772778702946304";
+  const M2 = "260789092528046080";
+  const M3 = "260789092528046099";
+
+  test("isoWeek matches ISO 8601 across year ends", () => {
+    expect(isoWeek("2026-12-31T10:00:00.000Z")).toBe("2026-W53");
+    expect(isoWeek("2027-01-04T10:00:00.000Z")).toBe("2027-W01");
+    expect(isoWeek("2024-12-30T00:00:00.000Z")).toBe("2025-W01");
+    expect(isoWeek("2023-11-14T22:13:20.000Z")).toBe("2023-W46");
+    expect(isoWeek("2021-01-03T12:00:00.000Z")).toBe("2020-W53");
+  });
+
+  test("sessions joined by shared message ids form one thread anchored on the smallest id", () => {
+    const rows = [
+      row("claude", "a", "relay_msg", M2, "2026-12-21T10:00:00.000Z"),
+      row("codex", "b", "relay_msg", M2, "2026-12-21T10:01:00.000Z"),
+      row("codex", "b", "relay_msg", M3, "2026-12-21T10:02:00.000Z"),
+      row("claude", "c", "relay_msg", M3, "2026-12-21T10:03:00.000Z"),
+      row("claude", "x", "relay_msg", M1, "2026-12-21T09:00:00.000Z"),
+      row("codex", "y", "relay_msg", M1, "2026-12-21T09:01:00.000Z"),
+      row("codex", "lonely", "relay_msg", "260000000000000001", "2026-12-21T09:01:00.000Z"),
+    ];
+    const groups = relayThreadGroups(rows);
+    expect(groups.map((group) => group.members.map((member) => member.session.sessionId).sort())).toEqual(
+      expect.arrayContaining([["a", "b", "c"], ["x", "y"]]));
+    expect(groups).toHaveLength(2);
+    const abc = groups.find((group) => group.memberCount === 3)!;
+    expect(abc.kind).toBe("suggested");
+    expect(abc.id).toBe(relayThreadGroups([...rows].reverse()).find((group) => group.memberCount === 3)!.id);
+    expect(abc.edges.map((edge) => [edge.kind, edge.from.sessionId, edge.to?.sessionId])).toEqual([
+      ["peer", "a", "b"], ["peer", "c", "b"],
+    ].map(([k, f, t]) => [k, f, t]).sort());
+    expect(abc.edges.every((edge) => edge.evidence.length === 2)).toBe(true);
+  });
+
+  test("a sender's Grok Bot week session joins every group its receivers are in, by the week of the message", () => {
+    const rows = [
+      // Two coding sessions mention the same PR; one also received a message from the bot in 2026-W52.
+      row("claude", "coder-1", "pr", "o/r#7", "2026-12-21T10:00:00.000Z"),
+      row("codex", "coder-2", "pr", "o/r#7", "2026-12-21T11:00:00.000Z"),
+      row("claude", "coder-1", "relay_from", "lead-bot", "2026-12-21T09:30:00.000Z", "hdr-1"),
+      // The bot's sessions: the per-bot session from before weekly mode and two week sessions.
+      row("grok-bot", "bot-7", "relay_from", "lead-bot", "2026-11-01T00:00:00.000Z", "open-legacy"),
+      row("grok-bot", "bot-7@2026-W51", "relay_from", "lead-bot", "2026-12-14T00:00:00.000Z", "open-51"),
+      row("grok-bot", "bot-7@2026-W52", "relay_from", "lead-bot", "2026-12-21T00:00:00.000Z", "open-52"),
+    ];
+    const page = workGroupsSnapshot("ws-a", [], [], new Date(at), "snapshot-relay", rows);
+    const pr = page.groups.find((group) => group.summary === "Pull request o/r#7")!;
+    expect(pr.members.map((member) => member.session.sessionId)).toEqual(["coder-1", "coder-2", "bot-7@2026-W52"]);
+    const bot = pr.members.find((member) => member.session.source === "grok-bot")!;
+    expect(bot.membershipEvidence).toEqual([{ session: { source: "claude", sessionId: "coder-1" }, eventId: "hdr-1",
+      observedAt: "2026-12-21T09:30:00.000Z", kind: "delegation" }]);
+    expect(pr.edges).toEqual([{ kind: "delegation", from: { source: "grok-bot", sessionId: "bot-7@2026-W52" },
+      to: { source: "claude", sessionId: "coder-1" }, evidence: bot.membershipEvidence }]);
+    expect(pr.memberCount).toBe(3);
+    // Without a week session for that week, the per-bot session is used; with neither, nothing is added.
+    const legacyOnly = workGroupsSnapshot("ws-a", [], [], new Date(at), "s2",
+      rows.filter((r) => !r.sessionId.startsWith("bot-7@")));
+    expect(legacyOnly.groups[0]!.members.map((member) => member.session.sessionId)).toContain("bot-7");
+    const none = workGroupsSnapshot("ws-a", [], [], new Date(at), "s3", rows.filter((r) => r.source !== "grok-bot"));
+    expect(none.groups[0]!.members.map((member) => member.session.sessionId)).toEqual(["coder-1", "coder-2"]);
+  });
+
+  test("groups the relay tier does not touch keep their exact shape", () => {
+    const groups = explicitTaskTitleGroups([task("a", "T", 1), task("b", "T", 2)]);
+    const before = structuredClone(groups);
+    expect(attachRelaySenders(groups, [row("grok-bot", "bot", "relay_from", "lead", at)])).toEqual(before);
   });
 });

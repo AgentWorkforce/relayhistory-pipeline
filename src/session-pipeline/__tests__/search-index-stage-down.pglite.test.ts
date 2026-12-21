@@ -60,6 +60,9 @@ const PUB_AZURE_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rol
 const holdOff = async (pg: PGlite) => {
   // 20261221140000 (work-group references) is the tip when present: its down comes off first, then 20261216060000
   // (share check), then 20261211001000 (owner session erase).
+  // 20261221150000 (work-group relay references) sits above it when present and comes off first.
+  const relayRefs = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261221150000_work_group_relay_refs.sql"])).rows.length;
+  if (relayRefs) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261221150000_work_group_relay_refs.down.sql"), "utf8"));
   const refs = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261221140000_work_group_refs.sql"])).rows.length;
   if (refs) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261221140000_work_group_refs.down.sql"), "utf8"));
   const shareCheck = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261216060000_session_share_check.sql"])).rows.length;
