@@ -53,9 +53,18 @@ activates delivery, applies a migration, or provisions a credential.
     `session_created_v1_state.erase_cursor`, over every intent that still holds raw ids. An erased pending
     intent is suppressed, due or not, leased or not: its raw ids, envelope and lease are cleared, so it is never
     sent and a sender still holding the old lease settles nothing (settle needs the lease and a pending state).
-    An erased retained intent keeps its state and only its digests. Rows another transaction holds are skipped
-    without waiting and are reached in a later round. With N intents holding ids, an erasure is acted on within
-    about N / 40 + 1 claims, at the sender's 5 s poll.
+    An erased retained intent keeps its state and only its digests. The page is read without locks, and only
+    the erased rows in it are locked (`FOR UPDATE SKIP LOCKED`), so the sweep never holds a row a settle or a
+    commit waits for unless it is about to clear it. A row another transaction holds is skipped without waiting
+    and is reached in a later round.
+    Bound, in claims: with N intents holding ids and the sender's limit of 10, an erasure is acted on within
+    one round of about N / 40 + 1 claims, or two rounds if its row was locked when the sweep passed. Time per
+    claim is the sender's poll (5 s when idle). There are three exceptions. A pass with sends takes longer before
+    the next poll. During a 401/403/404 pause (300 s) the sender does not claim, so nothing is swept. And with no
+    sender running nothing is swept at all.
+    Erased retained intents used to be scrubbed at the very next claim, because the old scrub evaluated erasure
+    over every retained row on each claim (an unbounded scan). They now wait for the round robin like any other
+    intent: a bounded scan in exchange for up to one round of latency.
   - `session_created_v1_cutover()`: owner only. It backfills historical keys (stored revisions, claims,
     deselections, erase fences, and the session index with its aliases), then marks history complete. The
     migration's own `CREATE TRIGGER` is the gap-free watermark.
@@ -206,8 +215,13 @@ first. The migration adopts it (`IF NOT EXISTS`) instead of building it under a 
   self-host on the canonical SQL ledger has none, and buffered acceptance never mints.
 - Erase flows do not touch the intents table. The sender's claim sweeps erased intents (pending or retained),
   so with the producer disabled they keep their raw ids until it runs again or the rows are reconciled.
-- Without the witness, pending intents that are not erased are never sent or aged out. They keep their raw
-  ids until the witness returns (then the 7-day age bound applies) or a disabled-era gap retires them.
+- Without the witness, pending intents that are not erased are never sent or aged out. They stay pending
+  until the witness returns (then the 7-day age bound applies) or a disabled-era gap retires them. Once retired
+  they are exhausted and, like any exhausted intent, keep their ids for reconciliation until erased.
+- The erase sweep's work per claim is bounded, but its latency grows with N, the number of intents that hold
+  ids. Without the witness, N grows for as long as intents are minted, for example about 35 hours per round at
+  1M intents. That is dormant while every admission is `unknown`. A targeted pass over erasures recorded since the
+  last claim would remove the dependence on N.
 - A fence is claimed for every key a batch names, even one the commit stores nothing for (for example an
   invalidated commit). That session then stays private for ever: it fails closed.
 - The seen fence is a global row per id. Plain writers for two users touching the same two never-seen ids in

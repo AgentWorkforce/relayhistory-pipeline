@@ -472,7 +472,7 @@ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 DECLARE
  v_limit integer; v_lease integer; v_age integer; v_gap integer; r sessions.session_created_v1_intents%ROWTYPE;
  v_ts timestamptz; v_body text; v_token uuid; v_out jsonb := '[]'::jsonb; v_attempt integer; v_prev timestamptz;
- v_reconciled integer := 0; v_cursor uuid; v_scan integer; v_swept integer := 0; v_last uuid;
+ v_reconciled integer := 0; v_cursor uuid; v_scan integer; v_page uuid[];
  e record;
 BEGIN
  PERFORM sessions.ingest_require_role('bulls96_session_ingest');
@@ -489,8 +489,8 @@ BEGIN
    OR v_gap NOT BETWEEN 60 AND 86400 THEN
   RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'session.created.v1: claim input is out of range';
  END IF;
+ -- Claims serialize here: the heartbeat and the erase cursor are read and written under this one row lock.
  SELECT sender_heartbeat_at, erase_cursor INTO v_prev, v_cursor FROM sessions.session_created_v1_state WHERE singleton FOR UPDATE;
- UPDATE sessions.session_created_v1_state SET sender_heartbeat_at = clock_timestamp() WHERE singleton;
  IF v_prev IS NOT NULL AND v_prev < clock_timestamp() - make_interval(secs => v_gap) THEN
   -- Only what was minted before the gap ended: an intent a restarting process minted just now is not of that era.
   UPDATE sessions.session_created_v1_intents SET state = 'exhausted', reason = 'reconcile', lease_token = NULL,
@@ -501,19 +501,22 @@ BEGIN
  -- Erasure wins whether or not a witness is available (the early return below must never strand an erased
  -- pending intent with its raw ids and a persisted envelope). Retained intents keep their raw ids for
  -- reconciliation only until the session or its creator is erased. Rows another transaction holds are skipped and
- -- come round again.
+ -- come round again. The page is read without locks; only the erased rows in it are locked (SKIP LOCKED, the
+ -- predicate rechecked on the latest version), so the sweep never holds a row a settle or a commit is waiting for
+ -- unless it is about to clear it.
  v_scan := v_limit * 4;
- FOR e IN
-  SELECT j.event_id, j.state, j.org_id, j.workspace_id, j.harness, j.canonical_session_id, j.creator_user_id, j.created_at
-    FROM sessions.session_created_v1_intents AS j
+ v_page := ARRAY(SELECT j.event_id FROM sessions.session_created_v1_intents AS j
    WHERE j.state IN ('pending','quarantined','exhausted') AND j.org_id IS NOT NULL
      AND (v_cursor IS NULL OR j.event_id > v_cursor)
+   ORDER BY j.event_id LIMIT v_scan);
+ FOR e IN
+  SELECT j.event_id, j.state
+    FROM sessions.session_created_v1_intents AS j
+   WHERE j.event_id = ANY(v_page) AND j.state IN ('pending','quarantined','exhausted') AND j.org_id IS NOT NULL
+     AND sessions.session_created_v1_erased(j.org_id, j.workspace_id, j.harness, j.canonical_session_id, j.creator_user_id, j.created_at)
    ORDER BY j.event_id
-   LIMIT v_scan
    FOR UPDATE SKIP LOCKED
  LOOP
-  v_swept := v_swept + 1; v_last := e.event_id;
-  CONTINUE WHEN NOT sessions.session_created_v1_erased(e.org_id, e.workspace_id, e.harness, e.canonical_session_id, e.creator_user_id, e.created_at);
   IF e.state = 'pending' THEN
    PERFORM sessions.session_created_v1_suppress(e.event_id, 'erased');
   ELSE
@@ -523,8 +526,10 @@ BEGIN
     WHERE event_id = e.event_id;
   END IF;
  END LOOP;
- -- A short page means the end was reached: the next claim starts over.
- UPDATE sessions.session_created_v1_state SET erase_cursor = CASE WHEN v_swept < v_scan THEN NULL ELSE v_last END WHERE singleton;
+ -- One write of the state row: the heartbeat, and the cursor (a short page means the end was reached: the next
+ -- claim starts over).
+ UPDATE sessions.session_created_v1_state SET sender_heartbeat_at = clock_timestamp(),
+   erase_cursor = CASE WHEN cardinality(v_page) < v_scan THEN NULL ELSE v_page[cardinality(v_page)] END WHERE singleton;
  IF current_setting('track_commit_timestamp') IS DISTINCT FROM 'on' THEN
   RETURN jsonb_build_object('witness', 'unavailable', 'reconciled', v_reconciled, 'intents', '[]'::jsonb);
  END IF;

@@ -726,31 +726,33 @@ describe.each(PATHS)("%s admission path, production provenance: no live intent",
 });
 
 describe("the claim's erase sweep", () => {
-  test("is bounded per claim and round robin: every erased intent is cleared within a bounded number of claims, witness or not", async () => {
+  test("is bounded per claim and round robin: exactly 4 x limit intents per claim, every one within a round, witness or not", async () => {
     const f = await liveFixture("direct", { witness: false });
     const N = 30;
     await f.upload(Array.from({ length: N }, (_, i) => ({ record_id: `sw-${i}`, session_id: `sess-sweep-${i}` })), { batch_id: "b-sweep" });
     expect(await f.rows()).toHaveLength(N);
-    for (let i = 0; i < N; i += 2)
-      await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', $3)", [TENANT.orgId, TENANT.workspaceId, `sess-sweep-${i}`]);
+    const fence = (session: string) => f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', $3)", [TENANT.orgId, TENANT.workspaceId, session]);
+    for (let i = 0; i < N; i++) await fence(`sess-sweep-${i}`);
     const claim = async () => (await f.run("SELECT sessions.session_created_v1_claim($1::jsonb) AS r",
       [JSON.stringify({ limit: 1, leaseSeconds: 600, maxAgeSeconds: 604800, reconcileGapSeconds: 900 })])).rows[0]!.r;
     const suppressed = async () => (await f.rows()).filter((r) => r.state === "suppressed").length;
-    // limit 1: at most 4 intents examined per claim.
+    const cursor = async () => (await f.db.query<{ c: string | null }>("SELECT erase_cursor::text AS c FROM sessions.session_created_v1_state")).rows[0]!.c;
+    // Every intent erased, limit 1: exactly 4 examined (and cleared) per claim, until the short last page.
     for (let k = 1; k <= Math.ceil(N / 4); k++) {
       expect(await claim()).toMatchObject({ witness: "unavailable", intents: [] });
-      expect(await suppressed()).toBeLessThanOrEqual(4 * k);
+      expect(await suppressed()).toBe(Math.min(4 * k, N));
+      expect(await cursor()).toBe(4 * k < N ? (await f.db.query<{ c: string }>(
+        "SELECT event_id::text AS c FROM sessions.session_created_v1_intents ORDER BY event_id OFFSET $1 LIMIT 1", [4 * k - 1])).rows[0]!.c : null);
     }
-    expect(await suppressed()).toBe(N / 2);
-    for (const r of await f.rows()) {
-      if (r.state === "suppressed") expect(r).toMatchObject({ reason: "erased", org_id: null, canonical_session_id: null, body: null });
-      else expect(r).toMatchObject({ state: "pending", org_id: TENANT.orgId });
-    }
-    // The cursor wraps: an intent erased after the sweep passed it is reached again within one more round.
-    await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'sess-sweep-1')", [TENANT.orgId, TENANT.workspaceId]);
-    let rounds = 0;
-    while ((await suppressed()) < N / 2 + 1 && rounds < Math.ceil(N / 4) + 2) { await claim(); rounds++; }
-    expect(await suppressed()).toBe(N / 2 + 1);
+    for (const r of await f.rows()) expect(r).toMatchObject({ state: "suppressed", reason: "erased", org_id: null, canonical_session_id: null, body: null });
+    // The cursor wrapped: intents minted and erased after the sweep passed start over from the beginning.
+    await f.upload(Array.from({ length: 5 }, (_, i) => ({ record_id: `sw2-${i}`, session_id: `sess-sweep2-${i}` })), { batch_id: "b-sweep2" });
+    for (let i = 0; i < 5; i++) await fence(`sess-sweep2-${i}`);
+    await claim();
+    expect(await suppressed()).toBe(N + 4);
+    await claim();
+    expect(await suppressed()).toBe(N + 5);
+    expect(await cursor()).toBe(null);
     expect(f.ctl.sent).toHaveLength(0);
   });
 });

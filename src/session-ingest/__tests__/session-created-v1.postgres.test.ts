@@ -11,10 +11,12 @@
  *       revision, against a minting commit that arrives in between. The minting entry waits on the fence before
  *       it claims any seen fence, so the writer's trigger never waits on it (no 40P01), and the session the
  *       writer stored first is not new to the minting commit.
- *   R6  erasure racing a sender that still holds a lease (with a persisted envelope): the stale settle and the
- *       claim's erase sweep run at once. Whichever goes first, the intent ends suppressed with every raw id and
- *       its envelope cleared, the stale lease settles nothing afterwards, and a row the sweep skips (locked) is
- *       reached by the next claim. With or without the commit witness.
+ *   R6  erasure racing a sender that still holds a lease (with a persisted envelope), both orders forced with held
+ *       transactions. Settle first: the claim skips the locked row without waiting, and the next claim sweeps it
+ *       (or it was delivered). Claim first: the stale settle waits on the sweep, then settles nothing. Either way
+ *       the intent is never resurrected and no raw id or envelope survives. R6b: a leased, not-due row (which only
+ *       the sweep can reach) that is locked is skipped, then suppressed. The witness mode follows the server's
+ *       track_commit_timestamp; the sweep runs before the witness check either way.
  * Each run creates and drops its own database.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -216,56 +218,78 @@ describe.skipIf(!url)("20261221120000 session.created.v1 minting under concurren
     expect(await intents("r5-y")).toEqual([{ state: "pending", reason: null, creator_user_id: who.userId }]);
   });
 
-  test("R6: erasure racing a stale lease's settle: suppressed, ids and envelope cleared, the lease settles nothing", async () => {
+  test("R6: erasure racing a stale lease's settle, both orders forced: suppressed or settled, never resurrected", async () => {
     const up = edge(ENABLED, scratch.store);
     const who = { userId: "user-r6" };
-    // Earlier races' intents are retired so the sweep's first page reaches this one.
-    await pool.query("UPDATE sessions.session_created_v1_intents SET state = 'exhausted', reason = 'reconcile', lease_token = NULL, lease_until = NULL WHERE state = 'pending'");
-    const claim = () => run("SELECT sessions.session_created_v1_claim($1::jsonb) AS r", [JSON.stringify({ limit: 50, leaseSeconds: 600, maxAgeSeconds: 604800, reconcileGapSeconds: 900 })]);
-    const settle = (eventId: string, leaseToken: string, outcome: string) => run("SELECT sessions.session_created_v1_settle($1::jsonb) AS r",
-      [JSON.stringify({ eventId, leaseToken, outcome, status: outcome === "retry" ? 503 : 200, code: null, retryAfterSeconds: outcome === "retry" ? 30 : null, refund: false })])
+    // Few enough intents hold ids here that one 200-row page (limit 50) covers them all: every claim sweeps all.
+    expect(Number((await pool.query("SELECT count(*) AS n FROM sessions.session_created_v1_intents WHERE org_id IS NOT NULL")).rows[0].n)).toBeLessThan(150);
+    const CLAIM = ["SELECT sessions.session_created_v1_claim($1::jsonb)", [JSON.stringify({ limit: 50, leaseSeconds: 600, maxAgeSeconds: 604800, reconcileGapSeconds: 900 })]] as const;
+    const claim = () => run(CLAIM[0], [...CLAIM[1]]);
+    const settleArgs = (eventId: string, leaseToken: string, outcome: string) => [JSON.stringify({ eventId, leaseToken, outcome,
+      status: outcome === "retry" ? 503 : 200, code: null, retryAfterSeconds: outcome === "retry" ? 30 : null, refund: false })];
+    const SETTLE = "SELECT sessions.session_created_v1_settle($1::jsonb)";
+    const settle = (eventId: string, leaseToken: string, outcome: string) => run(SETTLE + " AS r", settleArgs(eventId, leaseToken, outcome))
       .then((x) => (x.rows[0] as { r: { settled: boolean } }).r.settled);
     const row = async (session: string) => (await pool.query(`SELECT event_id::text, state, reason, body, accepted_at, org_id, workspace_id, harness, canonical_session_id, creator_user_id, origin_id, lease_token
       FROM sessions.session_created_v1_intents WHERE id_digest = sessions.session_created_v1_id_digest($1)`, [session])).rows[0];
-    const cleared = { state: "suppressed", reason: "erased", body: null, accepted_at: null, org_id: null, workspace_id: null, harness: null,
-      canonical_session_id: null, creator_user_id: null, origin_id: null, lease_token: null };
-    let settledFirst = 0;
-    for (let round = 0; round < 40; round++) {
-      const session = `r6-${round}`;
-      expect(await up([{ record_id: `${session}-1`, session_id: session }], `r6-o${round}`, `r6-b${round}`, who)).toBe(200);
+    const ids = { body: null, org_id: null, workspace_id: null, harness: null, canonical_session_id: null, creator_user_id: null, origin_id: null, lease_token: null };
+    const cleared = { state: "suppressed", reason: "erased", accepted_at: null, ...ids };
+    /** A minted, leased and built intent whose session is then erased: the sender still holds `stale`. */
+    async function leasedThenErased(session: string, round: number) {
+      expect(await up([{ record_id: `${session}-1`, session_id: session }], `${session}-o`, `${session}-b`, who)).toBe(200);
       const minted = await row(session);
       expect(minted).toMatchObject({ state: "pending" });
-      // A sender leased and built it, and is about to settle (delivered or retry) under that lease.
       const stale = crypto.randomUUID();
       await pool.query(`UPDATE sessions.session_created_v1_intents SET accepted_at = clock_timestamp(), body = '{"prior":"envelope"}',
         lease_token = $2, lease_until = clock_timestamp() + interval '10 minutes', attempts = 1 WHERE event_id = $1::uuid`, [minted.event_id, stale]);
       await pool.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', $3)", [TENANT.orgId, TENANT.workspaceId, session]);
-      // Issued in alternating order, so both interleavings occur.
-      const outcome = round % 4 < 2 ? "retry" : "delivered";
-      const settled = round % 2
-        ? (await Promise.all([settle(minted.event_id, stale, outcome), claim()]))[0]
-        : (await Promise.all([claim(), settle(minted.event_id, stale, outcome)]))[1];
-      if (settled) settledFirst++;
-      // A row the sweep skipped (locked by the settle) is reached by the next claim.
-      await claim();
-      const after = await row(session);
-      // A delivered settle that won the race already cleared the ids (Control fences the rest); otherwise erasure wins.
-      if (after.state === "delivered") expect(after).toMatchObject({ body: null, org_id: null, canonical_session_id: null, creator_user_id: null, origin_id: null });
-      else expect(after).toMatchObject(cleared);
-      expect(await settle(minted.event_id, stale, "delivered")).toBe(false);
-      expect(await row(session)).toEqual(after);
+      return { eventId: minted.event_id as string, stale, outcome: round % 2 ? "retry" : "delivered" };
     }
-    // Both interleavings happened: the stale settle first (then the sweep), and the sweep first (the settle refused).
-    expect(settledFirst).toBeGreaterThan(0);
-    expect(settledFirst).toBeLessThan(40);
+    for (let round = 0; round < 10; round++) {
+      // Settle first: the stale settle holds the row; a claim meanwhile skips it without waiting.
+      {
+        const session = `r6-s-${round}`;
+        const { eventId, stale, outcome } = await leasedThenErased(session, round);
+        const s1 = await held(SETTLE, settleArgs(eventId, stale, outcome), true);
+        expect(await s1.done).toEqual({ ok: true });
+        const t0 = Date.now();
+        await claim();
+        expect(Date.now() - t0).toBeLessThan(5000);
+        expect(await row(session)).toMatchObject({ state: "pending", lease_token: stale });
+        await s1.end("COMMIT");
+        await claim();
+        // A delivered settle that won already cleared the ids (Control fences the rest); a retry is then swept.
+        expect(await row(session)).toMatchObject(outcome === "delivered" ? { state: "delivered", ...ids } : cleared);
+        const after = await row(session);
+        expect(await settle(eventId, stale, "delivered")).toBe(false);
+        expect(await row(session)).toEqual(after);
+      }
+      // Claim first: the sweep suppresses and holds the row; the stale settle waits on it, then settles nothing.
+      {
+        const session = `r6-c-${round}`;
+        const { eventId, stale, outcome } = await leasedThenErased(session, round);
+        const c1 = await held(CLAIM[0], [...CLAIM[1]], true);
+        expect(await c1.done).toEqual({ ok: true });
+        const s1 = await held(SETTLE, settleArgs(eventId, stale, outcome), true);
+        await waitBlockedBy(s1.pid, c1.pid);
+        await c1.end("COMMIT");
+        expect(await s1.done).toEqual({ ok: true });
+        await s1.end("COMMIT");
+        expect(await row(session)).toMatchObject(cleared);
+        expect(await settle(eventId, stale, "delivered")).toBe(false);
+        expect(await row(session)).toMatchObject(cleared);
+      }
+    }
     expect(errors.filter((e) => e === "40P01" || e === "55P03")).toEqual([]);
   });
 
-  test("R6b: a row another transaction holds is skipped without waiting, then suppressed by the next claim", async () => {
+  test("R6b: a locked row is skipped without waiting, then suppressed by the next claim; only the sweep can reach it", async () => {
     const up = edge(ENABLED, scratch.store);
     const who = { userId: "user-r6b" };
-    await pool.query("UPDATE sessions.session_created_v1_intents SET state = 'exhausted', reason = 'reconcile', lease_token = NULL, lease_until = NULL WHERE state = 'pending'");
     expect(await up([{ record_id: "r6b-1", session_id: "r6b" }], "r6b-o", "r6b-b", who)).toBe(200);
+    // Leased and not due: the send loop never looks at it (witness on or off), so only the erase sweep can.
+    await pool.query(`UPDATE sessions.session_created_v1_intents SET lease_token = gen_random_uuid(), lease_until = clock_timestamp() + interval '10 minutes',
+      next_attempt_at = clock_timestamp() + interval '10 minutes' WHERE id_digest = sessions.session_created_v1_id_digest('r6b')`);
     await pool.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'r6b')", [TENANT.orgId, TENANT.workspaceId]);
     const lock = await held("SELECT 1 FROM sessions.session_created_v1_intents WHERE id_digest = sessions.session_created_v1_id_digest('r6b') FOR UPDATE", [], false);
     expect(await lock.done).toEqual({ ok: true });
