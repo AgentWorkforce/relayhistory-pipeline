@@ -16,7 +16,8 @@
  *       (or it was delivered). Claim first: the stale settle waits on the sweep, then settles nothing. Either way
  *       the intent is never resurrected and no raw id or envelope survives. R6b: a leased, not-due row (which only
  *       the sweep can reach) that is locked is skipped, then suppressed. The witness mode follows the server's
- *       track_commit_timestamp; the sweep runs before the witness check either way.
+ *       track_commit_timestamp; the sweep runs before the witness check either way. R6c: the sweep locks only
+ *       erased rows, so a settle of a live, leased row is never held up by a claim in flight.
  * Each run creates and drops its own database.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -301,5 +302,29 @@ describe.skipIf(!url)("20261221120000 session.created.v1 minting under concurren
     await lock.end("ROLLBACK");
     await claim();
     expect(await intents("r6b")).toEqual([{ state: "suppressed", reason: "erased", creator_user_id: null }]);
+  });
+
+  test("R6c: a claim in flight never holds up the settle of a live (not erased) intent it swept past", async () => {
+    const up = edge(ENABLED, scratch.store);
+    const who = { userId: "user-r6c" };
+    expect(await up([{ record_id: "r6c-1", session_id: "r6c" }], "r6c-o", "r6c-b", who)).toBe(200);
+    // Leased by a sender and not due: in the sweep's page, but neither erased nor claimable by the send loop.
+    const lease = crypto.randomUUID();
+    const [{ event_id: eventId }] = (await pool.query(`UPDATE sessions.session_created_v1_intents SET lease_token = $1, lease_until = clock_timestamp() + interval '10 minutes',
+      next_attempt_at = clock_timestamp() + interval '10 minutes' WHERE id_digest = sessions.session_created_v1_id_digest('r6c') RETURNING event_id::text`, [lease])).rows;
+    // A claim, held open after it ran (its sweep's locks, if any, are still held).
+    const c1 = await held("SELECT sessions.session_created_v1_claim($1::jsonb)", [JSON.stringify({ limit: 50, leaseSeconds: 600, maxAgeSeconds: 604800, reconcileGapSeconds: 900 })], true);
+    expect(await c1.done).toEqual({ ok: true });
+    // The sender settles its intent meanwhile: it must not wait on the claim.
+    const t0 = Date.now();
+    const settled = await Promise.race([
+      run("SELECT sessions.session_created_v1_settle($1::jsonb) AS r", [JSON.stringify({ eventId, leaseToken: lease, outcome: "delivered", status: 200, code: null, retryAfterSeconds: null, refund: false })])
+        .then((x) => (x.rows[0] as { r: unknown }).r),
+      Bun.sleep(3000).then(() => "blocked"),
+    ]);
+    expect(settled).toEqual({ settled: true });
+    expect(Date.now() - t0).toBeLessThan(3000);
+    await c1.end("COMMIT");
+    expect(await intents("r6c")).toEqual([{ state: "delivered", reason: null, creator_user_id: null }]);
   });
 });

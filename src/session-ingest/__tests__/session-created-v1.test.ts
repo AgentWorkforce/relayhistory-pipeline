@@ -112,19 +112,24 @@ describe("provenance", () => {
 
 describe("the sender's settle", () => {
   const EVENT = "00000000-0000-4000-8000-000000000001";
-  /** A sender over a fake ledger: one leased intent, Control answers `status`, settle answers `settle`. */
-  function sender(settle: unknown, status = 200) {
+  /**
+   * A sender over a fake ledger: `count` leased intents, Control answers `status`, settle answers `settle` (or
+   * `settle(n)` for the n-th settle).
+   */
+  function sender(settle: unknown, status = 200, count = 1) {
     const l = logger();
     const settles: Record<string, unknown>[] = [];
+    let posts = 0;
     const run = async (text: string, params: unknown[]) => {
       if (text.includes("session_created_v1_claim"))
-        return { rows: [{ result: { witness: "on", reconciled: 0, intents: [{ eventId: EVENT, body: "{}", attempt: 1, leaseToken: "lease-1" }] } }] };
+        return { rows: [{ result: { witness: "on", reconciled: 0, intents: Array.from({ length: count }, (_, i) =>
+          ({ eventId: EVENT.slice(0, -1) + String(i + 1), body: "{}", attempt: 1, leaseToken: `lease-${i + 1}` })) } }] };
       settles.push(JSON.parse(String(params[0])));
-      return { rows: [{ result: settle }] };
+      return { rows: [{ result: typeof settle === "function" ? (settle as (n: number) => unknown)(settles.length) : settle }] };
     };
     const s = sessionCreatedV1Sender({ endpoint: "https://control.staging.test" + SESSION_CREATED_V1_PATH, secret: SECRET, run, log: l.log,
-      fetch: async () => new Response("{}", { status }), random: () => 0.5 });
-    return { s, l, settles };
+      fetch: async () => { posts++; return new Response("{}", { status }); }, random: () => 0.5 });
+    return { s, l, settles, posts: () => posts };
   }
   const sends = (l: ReturnType<typeof logger>) => l.lines.filter((x) => x.message === "session.created.v1 send" || x.message === "session.created.v1 send settled without delivery");
   const refusals = (l: ReturnType<typeof logger>) => l.lines.filter((x) => x.fields.outcome === "settle_refused");
@@ -146,6 +151,19 @@ describe("the sender's settle", () => {
         expect(refusals(l)).toEqual([expect.objectContaining({ fields: expect.objectContaining({ reason, attempted: status === 200 ? "delivered" : status === 503 ? "retry" : "quarantined" }) })]);
       }
     }
+  });
+
+  test("a refusal during a refused-credential pause is labelled as never sent", async () => {
+    // Control refuses the credential on the first POST: the second intent is put back unsent, and its settle is refused.
+    const { s, l, settles, posts } = sender((n: number) => (n === 1 ? { settled: true } : { settled: false, reason: "lease_lost" }), 401, 2);
+    expect(await s.pass()).toEqual({ claimed: 2, delivered: 0, retried: 1, quarantined: 0, tombstoned: 0, exhausted: 0, refused: 1, witness: "on" });
+    expect(posts()).toBe(1);
+    expect(settles.map((x) => [x.outcome, x.refund])).toEqual([["retry", true], ["retry", true]]);
+    expect(refusals(l)).toEqual([expect.objectContaining({ fields: expect.objectContaining({ reason: "lease_lost", attempted: "paused", sent: false }) })]);
+    // A refusal of an intent that was sent says so.
+    const sentOne = sender({ settled: false, reason: "suppressed" }, 200);
+    await sentOne.s.pass();
+    expect(refusals(sentOne.l)).toEqual([expect.objectContaining({ fields: expect.objectContaining({ attempted: "delivered", sent: true }) })]);
   });
 
   test("a malformed settle answer is a failed settle: nothing counted, logged as settle_failed", async () => {

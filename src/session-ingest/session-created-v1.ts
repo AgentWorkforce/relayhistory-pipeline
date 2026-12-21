@@ -218,8 +218,9 @@ function leasedOf(v: unknown): Leased[] {
 }
 
 /**
- * One pass's counts. `refused`: the send happened but the settle was refused (the lease was no longer held: the
- * intent was suppressed, settled or re-leased meanwhile), so it counts as nothing else and the row is as SQL left it.
+ * One pass's counts. `refused`: the intent was sent, or put back unsent during a refused-credential pause, but its
+ * settle was refused (the lease was no longer held: suppressed, settled or re-leased meanwhile). It counts as
+ * nothing else, and the row is as SQL left it.
  */
 export interface SenderSummary { claimed: number; delivered: number; retried: number; quarantined: number; tombstoned: number; exhausted: number; refused: number; witness: "on" | "unavailable" }
 
@@ -303,6 +304,7 @@ export function sessionCreatedV1Sender(opts: SenderOptions): SessionCreatedV1Sen
       for (const intent of intents) {
         const t0 = now();
         // Paused (Control refused the credential or route): put the rest back unsent, their attempts refunded.
+        const sent = paused === undefined;
         const result = paused ?? await send(intent);
         if (result.outcome === "retry" && result.refund) { paused = result; pausedUntilMs = now() + PAUSE_S * 1000; }
         let settled: true | string;
@@ -322,7 +324,7 @@ export function sessionCreatedV1Sender(opts: SenderOptions): SessionCreatedV1Sen
           // re-leased), and nothing here counts or logs it as a send.
           summary.refused++;
           logger.warn("session.created.v1 settle refused: the lease is no longer held, nothing recorded", { route: "ingest.session_created_v1",
-            outcome: "settle_refused", reason: settled, attempted: result.outcome, attempt: intent.attempt, duration_ms: now() - t0 });
+            outcome: "settle_refused", reason: settled, attempted: sent ? result.outcome : "paused", sent, attempt: intent.attempt, duration_ms: now() - t0 });
           continue;
         }
         if (result.outcome === "delivered") summary.delivered++;

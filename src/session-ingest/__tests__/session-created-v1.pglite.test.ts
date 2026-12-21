@@ -742,6 +742,38 @@ describe.each(PATHS)("%s admission path, production provenance: no live intent",
   });
 });
 
+describe("settle's answer", () => {
+  test("accepted only under the held lease; otherwise refused with its reason: lease_lost, settled, suppressed, missing", async () => {
+    const f = await liveFixture("direct");
+    await f.upload([{ record_id: "sa1", session_id: "sess-settle-answer" }]);
+    const claim = async () => ((await f.run("SELECT sessions.session_created_v1_claim($1::jsonb) AS r",
+      [JSON.stringify({ limit: 10, leaseSeconds: 600, maxAgeSeconds: 604800, reconcileGapSeconds: 900 })])).rows[0]!.r as { intents: { eventId: string; leaseToken: string }[] }).intents;
+    const settle = async (eventId: string, leaseToken: string, outcome: string) => (await f.run("SELECT sessions.session_created_v1_settle($1::jsonb) AS r",
+      [JSON.stringify({ eventId, leaseToken, outcome, status: outcome === "retry" ? 503 : 200, code: null, retryAfterSeconds: outcome === "retry" ? 30 : null, refund: false })])).rows[0]!.r;
+    const due = () => f.db.query("UPDATE sessions.session_created_v1_intents SET next_attempt_at = clock_timestamp()");
+    const [first] = await claim();
+    const id = first!.eventId;
+    expect(await settle(id, crypto.randomUUID(), "delivered")).toEqual({ settled: false, reason: "lease_lost" }); // another lease
+    expect(await settle(id, first!.leaseToken, "retry")).toEqual({ settled: true });
+    expect(await settle(id, first!.leaseToken, "delivered")).toEqual({ settled: false, reason: "lease_lost" }); // released by the retry
+    expect((await f.rows())[0]).toMatchObject({ state: "pending", lease_token: null });
+    await due();
+    const [second] = await claim();
+    expect(second!.eventId).toBe(id);
+    expect(await settle(id, second!.leaseToken, "delivered")).toEqual({ settled: true });
+    expect(await settle(id, second!.leaseToken, "delivered")).toEqual({ settled: false, reason: "settled" });
+    expect(await settle(id, second!.leaseToken, "quarantined")).toEqual({ settled: false, reason: "settled" });
+    expect((await f.rows())[0]).toMatchObject({ state: "delivered", body: null, org_id: null });
+    // A suppressed one (erased while leased), and an id that never existed.
+    await f.upload([{ record_id: "sa2", session_id: "sess-settle-answer-2" }], { batch_id: "b-sa2" });
+    const [third] = await claim();
+    await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'sess-settle-answer-2')", [TENANT.orgId, TENANT.workspaceId]);
+    await claim();
+    expect(await settle(third!.eventId, third!.leaseToken, "delivered")).toEqual({ settled: false, reason: "suppressed" });
+    expect(await settle(crypto.randomUUID(), crypto.randomUUID(), "delivered")).toEqual({ settled: false, reason: "missing" });
+  });
+});
+
 describe("the claim's erase sweep", () => {
   test("is bounded per claim and round robin: exactly 4 x limit intents per claim, every one within a round, witness or not", async () => {
     const f = await liveFixture("direct", { witness: false });

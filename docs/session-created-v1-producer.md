@@ -54,11 +54,12 @@ activates delivery, applies a migration, or provisions a credential.
     intent is suppressed, due or not, leased or not: its raw ids, envelope and lease are cleared, so it is never
     sent and a sender still holding the old lease settles nothing (settle needs the lease and a pending state).
     An erased retained intent keeps its state and only its digests. The page is read without locks, and only
-    the erased rows in it are locked (`FOR UPDATE SKIP LOCKED`), so the sweep never holds a row a settle or a
-    commit waits for unless it is about to clear it. A row another transaction holds is skipped without waiting
-    and is reached in a later round.
+    the erased rows in it are locked (`FOR UPDATE SKIP LOCKED`). So the sweep never holds a row a settle or a
+    commit waits for, unless it is clearing that row or the row no longer holds ids. A row another transaction
+    holds is skipped without waiting and is reached in a later round.
     Bound, in claims: with N intents holding ids and the sender's limit of 10, an erasure is acted on within
-    one round of about N / 40 + 1 claims, or two rounds if its row was locked when the sweep passed. Time per
+    one round of about N / 40 + 1 claims, plus one more round for each pass that finds its row locked (in
+    practice two at most). A due pending intent is also caught sooner, by the send loop's own erasure check. Time per
     claim is the sender's poll (5 s when idle). There are three exceptions. A pass with sends takes longer before
     the next poll. During a 401/403/404 pause (300 s) the sender does not claim, so nothing is swept. And with no
     sender running nothing is swept at all.
@@ -94,8 +95,8 @@ Delivery is at least once. The sender posts the persisted bytes and never rebuil
 A settle counts only when SQL accepts it. A settle under a lease the sender no longer holds is refused with a
 reason:
 - `suppressed`: erased, ambiguous or contested meanwhile;
-- `settled`: already settled;
-- `lease_lost`: re-leased after expiry;
+- `settled`: already settled, by a sender or retired by a claim (reconcile or expired);
+- `lease_lost`: still pending, but no longer under this lease (re-leased after expiry, or released by a retry);
 - `missing`.
 
 A refused settle is not a delivery, whatever Control answered. The sender counts it as `refused`, logs one
@@ -229,9 +230,11 @@ first. The migration adopts it (`IF NOT EXISTS`) instead of building it under a 
   until the witness returns (then the 7-day age bound applies) or a disabled-era gap retires them. Once retired
   they are exhausted and, like any exhausted intent, keep their ids for reconciliation until erased.
 - The erase sweep's work per claim is bounded, but its latency grows with N, the number of intents that hold
-  ids. Without the witness, N grows for as long as intents are minted, for example about 35 hours per round at
-  1M intents. That is dormant while every admission is `unknown`. A targeted pass over erasures recorded since the
-  last claim would remove the dependence on N.
+  ids. N grows without bound in both witness modes. Retained intents (quarantined, expired or reconciled) keep
+  their ids and stay in the set until erased. Without the witness, pending intents also never leave it. At 1M
+  intents a round takes about 35 hours. Only intents that aren't due yet and retained ones depend on the round;
+  a due pending intent is checked by the send loop first. This is dormant while every admission is `unknown`. A
+  targeted pass over erasures recorded since the last claim would remove the dependence on N.
 - A fence is claimed for every key a batch names, even one the commit stores nothing for (for example an
   invalidated commit). That session then stays private for ever: it fails closed.
 - The seen fence is a global row per id. Plain writers for two users touching the same two never-seen ids in
