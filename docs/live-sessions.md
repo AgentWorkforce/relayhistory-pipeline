@@ -22,14 +22,15 @@ of the window leaves its newest revision (or delete) behind, so a stale copy tha
 later revision of a record from before anything the stream held (after a reconnect, say), or a delete of one,
 is a `resync`. Within one machine, ingest never stores a revision at or below one it already stored.
 
-Across machines the session keeps, for each record, the copy accepted last (`accepted_seq`, from one seat
-allocator), and a machine's chunks are stored in acceptance order. So each machine the stream reads knows the
-latest seat it has not shown: that of the chunk just before its window (read once), or of what it trimmed. A
-seated copy from another machine accepted no later than that may lose to a copy the stream never read: while
-following, or after a reconnect, it is a `resync` (`acceptance_without_history`); in an opening it is left to
-`/events`, which folds the whole session, when `/events` reaches its chunk, and is `index_behind` until then.
-A copy without a seat (the live writer stores none) never wins that way: the fold refuses a contended record
-without seats, so there is no winner to differ from.
+Across machines the session keeps, for each record, the copy accepted last (`accepted_seq`). Seats are
+allocation order, not storage order, so nothing the stream holds bounds the seats of what it does not. A seated
+copy from one machine while another machine has history the stream never held (before its window, or trimmed)
+may therefore lose to a copy it cannot see: while following, or after a reconnect, it is a `resync`
+(`acceptance_without_history`); in an opening it is left to `/events`, which folds the whole session, when
+`/events` reaches its chunk, and is `index_behind` until then. A copy without a seat (the live writer stores
+none) never wins that way: the fold refuses a contended record without seats, so there is no winner to differ
+from. A session spans machines only when two origins capture the same provider files ("Continue here" starts a
+new session), so seated multi-machine sessions with long histories fall back to `/events` on each change.
 
 ## `GET /v1/sessions/:sessionId/live`
 

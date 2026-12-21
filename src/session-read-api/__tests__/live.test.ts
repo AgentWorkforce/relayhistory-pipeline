@@ -256,13 +256,13 @@ describe("LiveTail", () => {
   // (seat 5). The session (/events) shows A's; the stream must never show B's. Seated lines need the buffered
   // publication path, so these sessions are exported (stream-fixture.ts), and which machines are visible is set
   // through their pointers.
-  async function seated(b: Line[], a: "upsert" | "delete" = "upsert") {
+  async function seated(b: Line[], a: "upsert" | "delete" = "upsert", bigs = 24) {
     const at = (i: number) => SF_T0 + i * 1000;
     const say = (machine: string, id: string, i: number, text: string, seq: number) =>
       activity(machine, `capacity:${machine}`, "session_event", id, at(i), { role: "assistant", text }, "1", seq);
     const linesA: Line[] = a === "upsert" ? [say("a", "x", 0, "x from A", 20)]
       : [say("a", "x", 0, "x from A", 18), { machine: "a", record: { ...say("a", "x", 1, "", 20).record, revision: "2", operation: "delete", payload: null } }];
-    for (let i = 0; i < 24; i++) linesA.push(say("a", `big${i}`, 2 + i, `b${i} ${BIG}`, 21 + i));
+    for (let i = 0; i < bigs; i++) linesA.push(say("a", `big${i}`, 2 + i, `b${i} ${BIG}`, 21 + i));
     const x = await exportStreamScope([...linesA, ...b], 1500);
     cleanup.push(() => void x.dispose());
     const all = await Promise.all(x.keys.map(async (key) => {
@@ -308,16 +308,21 @@ describe("LiveTail", () => {
     f.state.pointers = [...f.only("a"), { ...b, content_sha256: head.chain[0]! }]; // the index has B's first chunk only
     await expect(f.open()).rejects.toThrow("index_behind");
   }, 60_000);
-  test("another machine's copy accepted after everything a machine has not shown is live", async () => {
+  test("a seated copy is live while every other machine is held whole, and resyncs once one has unseen history, whatever its seat", async () => {
     const probe = await seated([]);
     const f = await seated([probe.say("b", "z", 30, "z from B", 1000)]);
     f.state.pointers = f.only("a");
     const { tail } = await f.open();
     f.state.pointers = f.all;
     expect(await tail.refresh(signal)).toBe(true);
-    expect(texts((await tail.poll(signal))!.events)).toEqual(["z from B"]);
-    const g = await seated([probe.say("b", "z", 30, "z from B", 1000)]);
-    expect(texts((await g.open()).first.events)).toContain("z from B");
+    await expect(tail.poll(signal)).rejects.toThrow("acceptance_without_history"); // seats are not storage order
+    const g = await seated([probe.say("b", "z", 30, "z from B", 3)], "upsert", 0); // A held whole, B's seat lower
+    g.state.pointers = g.only("a");
+    const held = await g.open();
+    expect(texts(held.first.events)).toEqual(["x from A"]);
+    g.state.pointers = g.all;
+    expect(await held.tail.refresh(signal)).toBe(true);
+    expect(texts((await held.tail.poll(signal))!.events)).toEqual(["z from B"]); // the fold decides, nothing hidden
   }, 60_000);
 
   test("without seats (the live writer stores none), a second machine stays live after the first one's window moved on", async () => {

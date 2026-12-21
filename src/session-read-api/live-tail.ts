@@ -106,13 +106,10 @@ interface Evidence { revision: bigint; deleted: boolean }
  * later revision of one of them cannot be placed; `evidence` remembers every record trimmed since.
  */
 /**
- * `unseen`: the latest acceptance (accepted_seq) among this source's records the stream does not hold, those
- * before its window and those trimmed from it: -1 when it holds them all, UNSEEN_UNKNOWN when it cannot tell.
- * Seats come from one allocator and a machine's chunks are stored in acceptance order, so the chunk just before
- * the window holds the latest of them.
+ * `unseen`: this source has records the stream does not hold (before its window, or trimmed from it) that may
+ * carry a seat. Seats are allocation order, not storage order, so nothing the stream holds bounds theirs.
  */
-interface Source { key: string; manifest: ManifestV1; position: Position; window: Windowed[]; from: number; evidence: Map<string, Evidence>; unseen: bigint }
-const UNSEEN_UNKNOWN = 1n << 64n;
+interface Source { key: string; manifest: ManifestV1; position: Position; window: Windowed[]; from: number; evidence: Map<string, Evidence>; unseen: boolean }
 interface Head { manifest: ManifestV1; chain: string[]; storedAtMs: number }
 
 export interface LiveTailDeps {
@@ -258,16 +255,14 @@ export class LiveTail {
         }
       }
       if (start > 0) complete = false;
-      // Twice the chunks: the window it keeps and the batch it returns (held until sent), at most the same bytes;
-      // plus the chunk before the window, read once for its acceptance order.
-      plans.push({ key, head, start, end, bytes: 2 * chunks.slice(start, end).reduce((n, c) => n + size(c), 0) + chunks.length * LIVE_MANIFEST_ENTRY_BYTES
-        + (start > 0 ? size(chunks[start - 1]!) : 0) });
+      // Twice the chunks: the window it keeps and the batch it returns (held until sent), at most the same bytes.
+      plans.push({ key, head, start, end, bytes: 2 * chunks.slice(start, end).reduce((n, c) => n + size(c), 0) + chunks.length * LIVE_MANIFEST_ENTRY_BYTES });
     }
     // Every source's opening is charged at its peak before any of it is read, so concurrent opens cannot overrun the budget.
     if (!this.reserve(plans.reduce((n, p) => n + p.bytes, 0))) throw new LiveBusy();
     for (const { key, head, start, end } of plans)
       this.sources.set(key, { key, manifest: head.manifest, position: position(head, end), window: await this.read(head.manifest, start, end, signal), from: start, evidence: new Map(),
-        unseen: start > 0 ? await this.latestBefore(head.manifest, start, signal) : -1n });
+        unseen: start > 0 });
     this.complete = resume === undefined && complete && !this.skipped;
     if (resume) return this.advance(signal);
     // A copy another machine's unseen history may outrank: /events (which folds the whole session) shows the winner
@@ -367,10 +362,9 @@ export class LiveTail {
           seen.add(k);
         }
       }
-      // A copy another machine's unseen history may outrank (it was accepted no later than a record that machine
-      // stored before the window, or trimmed from it): which copy wins is not guessed.
+      // A seated copy while another machine has history this stream never held: which copy wins is not guessed.
       for (const r of added.flatMap((w) => w.records)) if (this.unproven(r, key)) throw new LiveResync("acceptance_without_history");
-      this.sources.set(key, { key, manifest: head.manifest, position: position(head, to), window: [...(known?.window ?? []), ...added], from: from0, evidence: known?.evidence ?? new Map(), unseen: known?.unseen ?? -1n });
+      this.sources.set(key, { key, manifest: head.manifest, position: position(head, to), window: [...(known?.window ?? []), ...added], from: from0, evidence: known?.evidence ?? new Map(), unseen: known?.unseen ?? false });
       storedAtMs = Math.max(storedAtMs ?? 0, head.storedAtMs);
     }
     const after = this.project();
@@ -386,22 +380,12 @@ export class LiveTail {
   /**
    * Whether a delivery record's copy could lose, across machines, to one the stream does not hold. A copy without a
    * seat never loses that way: the session's fold refuses a contended record without seats (lastAccepted), so
-   * /events has no winner to differ from.
+   * /events has no winner to differ from. (One machine is one origin: deliveryMachine.)
    */
   private unproven(r: RelayhistoryStreamRecord, key: string): boolean {
     if (r.kind === CONVERGENCE_EVENT_KIND || r.accepted_seq === undefined) return false;
-    const seat = BigInt(r.accepted_seq);
-    for (const other of this.sources.values()) if (other.key !== key && seat <= other.unseen) return true;
+    for (const other of this.sources.values()) if (other.key !== key && other.unseen) return true;
     return false;
-  }
-
-  /** The latest acceptance in the chunk before `start` (see Source.unseen). */
-  private async latestBefore(manifest: ManifestV1, start: number, signal: AbortSignal): Promise<bigint> {
-    const skipped = this.skipped;
-    const [chunk] = await this.read(manifest, start - 1, start, signal);
-    this.skipped = skipped; // migrated evidence before the window is /events' to show
-    // A chunk of convergence events only says nothing about the seats before it.
-    return chunk!.records.some((r) => r.kind !== CONVERGENCE_EVENT_KIND) ? latestSeat(chunk!.records) : UNSEEN_UNKNOWN;
   }
 
   /** Each manifest body this reads is admitted against the budget first, on top of what the tail holds. */
@@ -504,17 +488,6 @@ export class LiveTail {
 }
 
 const hiddenKey = (r: RelayhistoryStreamRecord) => JSON.stringify([r.origin_id, r.record_id, String(r.revision)]);
-/** The latest seat among seated delivery records, -1 with none (an unseated copy never outranks: see unproven). */
-function latestSeat(records: RelayhistoryStreamRecord[]): bigint {
-  let latest = -1n;
-  for (const r of records) {
-    if (r.kind === CONVERGENCE_EVENT_KIND || r.accepted_seq === undefined) continue;
-    const seat = BigInt(r.accepted_seq);
-    if (seat > latest) latest = seat;
-  }
-  return latest;
-}
-
 function trim(source: Source): boolean {
   const had = source.window.length;
   let bytes = source.window.reduce((n, w) => n + w.bytes, 0);
@@ -523,8 +496,7 @@ function trim(source: Source): boolean {
     const gone = source.window.shift()!;
     bytes -= gone.bytes;
     // What a trimmed record proves is kept, so a stale copy that arrives later is not shown as new.
-    const latest = latestSeat(gone.records);
-    if (latest > source.unseen) source.unseen = latest;
+    if (gone.records.some((r) => r.kind !== CONVERGENCE_EVENT_KIND && r.accepted_seq !== undefined)) source.unseen = true;
     for (const r of gone.records) {
       const k = relayhistoryRecordKey(r), revision = BigInt(r.revision), prev = source.evidence.get(k);
       if (!prev || revision > prev.revision) source.evidence.set(k, { revision, deleted: r.operation === "delete" });
