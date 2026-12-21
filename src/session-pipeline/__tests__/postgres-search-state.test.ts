@@ -100,7 +100,10 @@ test("ensureSchema grants the read API role only the search privileges its reads
       `SELECT a.attname AS col FROM pg_attribute a
         WHERE a.attrelid='search_index.projection_state'::regclass AND a.attnum>0 AND NOT a.attisdropped
           AND has_column_privilege('bulls96_read_api', a.attrelid, a.attnum, 'SELECT') ORDER BY 1`);
-    expect(rows.map(r => r.col)).toEqual(["backend_id", "canonical_session_id", "complete", "coverage_from_ms", "org_id", "session_id", "source", "source_epoch", "workspace_id"]);
+    // The nine completeness columns, plus the content-free lag-safe metadata READ_API_LAGGING_AS_COMPLETE reads
+    // (epochs and times; never last_complete_sources, which names manifest keys).
+    expect(rows.map(r => r.col)).toEqual(["backend_id", "canonical_session_id", "complete", "coverage_from_ms", "lag_safe_at", "lag_safe_epoch",
+      "last_complete_at", "last_complete_epoch", "org_id", "session_id", "source", "source_epoch", "updated_at", "workspace_id"]);
     const writes = await db.query<{ w: boolean; e: boolean }>(`SELECT has_table_privilege('bulls96_read_api','search_index.projection_state','INSERT, UPDATE, DELETE, TRUNCATE') AS w,
       has_table_privilege('bulls96_read_api','search_index.transcript_events','INSERT, UPDATE, DELETE, TRUNCATE') AS e`);
     expect(writes.rows[0]).toEqual({ w: false, e: false });
