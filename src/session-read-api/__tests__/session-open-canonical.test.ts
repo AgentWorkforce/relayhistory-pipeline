@@ -185,3 +185,52 @@ test("the index being down never blocks an open: every backend, every session ag
     }
   }
 });
+
+// A client that does not know the session's source (an iOS session row the list has not described
+// yet) leaves `source` out: the open resolves it from the live pointer rows, never guesses.
+const sourceRow = (harness: string) => ({ org_id: "org-a", workspace_id: "ws-a", harness, session_ids: ["new"], canonical_ids: [] });
+const getNoSource = (deps: ReadApiDeps) =>
+  createReadApi(deps).request(`/v1/sessions/new/events?workspace=ws-a`, { headers: { authorization: "Bearer synthetic" } });
+
+test("an open without source resolves the one live source and serves its objects", async () => {
+  const f = fixture();
+  f.deps.sessionSources = async () => [sourceRow("claude")] as never;
+  const res = await getNoSource(f.deps);
+  expect(res.status).toBe(200);
+  expect(await ids(res)).toEqual(["e-1", "e-2"]);
+  expect(f.counts()).toEqual({ reads: 1, queries: 0, partials: 0 });
+});
+
+test("an open without source and no single live source is left to the index, as before", async () => {
+  for (const rows of [[], [sourceRow("claude"), sourceRow("codex")]]) {
+    const f = fixture();
+    f.deps.sessionSources = async () => rows as never;
+    const res = await getNoSource(f.deps);
+    expect(f.counts().reads, `${rows.length} sources`).toBe(0);
+    expect(res.status, `${rows.length} sources`).not.toBe(200);
+  }
+  // Without the sources reader the open never resolves anything.
+  const f = fixture();
+  const res = await getNoSource(f.deps);
+  expect(f.counts().reads).toBe(0);
+  expect(res.status).not.toBe(200);
+});
+
+test("a resolved source erased before or during the read answers 404 and no content leaves", async () => {
+  const before = fixture();
+  before.deps.sessionSources = async () => [sourceRow("claude")] as never;
+  before.deps.operatorErased = async () => true;
+  const r1 = await getNoSource(before.deps);
+  expect(r1.status).toBe(404);
+  expect(before.counts().reads).toBe(0);
+
+  const during = fixture();
+  let fenced = false;
+  during.deps.sessionSources = async () => [sourceRow("claude")] as never;
+  during.deps.operatorErased = async () => fenced;
+  const read = during.deps.canonicalEvents!.source;
+  during.deps.canonicalEvents!.source = async (identity) => { const out = await read(identity); fenced = true; return out; };
+  const r2 = await getNoSource(during.deps);
+  expect(r2.status).toBe(404);
+  expect(JSON.stringify(await r2.json())).not.toContain("live-message");
+});

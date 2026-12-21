@@ -1200,12 +1200,33 @@ export function createReadApi(deps: ReadApiDeps) {
       // READ_API_SESSION_OPEN_CANONICAL: every session with a live pointer opens from its objects, never gated on
       // the search index; an index cursor (a first page that fell back) stays on the index.
       const openCanonical = deps.sessionOpenCanonical === true && cursor === undefined;
-      if (source !== undefined && deps.selfhost && deps.canonicalEvents && (openCanonical || deps.adapter?.index.backend === "postgres") &&
-          (deps.directoryWorkspaces === "*" || deps.directoryWorkspaces?.has(identity.workspaceId))) {
-        start ??= await deps.liveness.sessionStart(identity.orgId, identity.workspaceId, sessionId, source);
+      const directoryCovered = deps.directoryWorkspaces === "*" || deps.directoryWorkspaces?.has(identity.workspaceId) === true;
+      // An open without `source` (a client that does not know it) resolves it from the session's live
+      // pointer rows (READ_API_SESSION_SOURCES_ENABLED), erase-fenced as the /sources route; none or
+      // several leave the request to the index exactly as before. The resolved forms are rechecked after the read.
+      let openSource = source;
+      let openForms: string[] | undefined;
+      if (openCanonical && openSource === undefined && deps.sessionSources && deps.selfhost && deps.canonicalEvents && directoryCovered) {
+        let resolved: Awaited<ReturnType<typeof hostedSource>>;
+        try {
+          resolved = await hostedSource(identity, sessionId, deps.sessionSources);
+        } catch (error) {
+          if (!(error instanceof HttpError && error.reason === "events_canonical_source_ambiguous")) throw error;
+          resolved = undefined;
+        }
+        if (resolved) {
+          openSource = resolved.source;
+          openForms = resolved.forms;
+        }
+      }
+      if (openSource !== undefined && deps.selfhost && deps.canonicalEvents && (openCanonical || deps.adapter?.index.backend === "postgres") &&
+          directoryCovered) {
+        const canonicalStart = openSource === source
+          ? (start ??= await deps.liveness.sessionStart(identity.orgId, identity.workspaceId, sessionId, openSource))
+          : await deps.liveness.sessionStart(identity.orgId, identity.workspaceId, sessionId, openSource);
         const eligible = openCanonical
-          ? start.live > 0
-          : start.live > 0 && start.createdAtMs !== null && (start.createdAtMs < deps.completeSinceMs || objectCursor);
+          ? canonicalStart.live > 0
+          : canonicalStart.live > 0 && canonicalStart.createdAtMs !== null && (canonicalStart.createdAtMs < deps.completeSinceMs || objectCursor);
         if (eligible) {
           if (cursor) throw unsupported("canonical_cursor_required");
           // The search index's completeness says nothing about these objects; it gates only the old-session path.
@@ -1220,7 +1241,7 @@ export function createReadApi(deps: ReadApiDeps) {
           let page;
           try {
             page = await canonicalEventPage(deps.canonicalEvents, deps.liveness,
-              { orgId: identity.orgId, workspaceId: identity.workspaceId, sessionId, source, order, limit, maxContent, cursor }, objectCursor ? rawCursor : undefined,
+              { orgId: identity.orgId, workspaceId: identity.workspaceId, sessionId, source: openSource, order, limit, maxContent, cursor }, objectCursor ? rawCursor : undefined,
               { followGeneration: openCanonical });
           } catch (error) {
             if (!(error instanceof CanonicalReadError)) throw error;
@@ -1232,8 +1253,11 @@ export function createReadApi(deps: ReadApiDeps) {
             } else throw error.status === 400 ? bad("canonical cursor is not valid") : unsupported(`events_canonical_${error.reason}`, error.details);
           }
           if (page) {
-            const events = includeMessageId ? await withMessageIds(identity, sessionId, source, page.events) : page.events;
+            const events = includeMessageId ? await withMessageIds(identity, sessionId, openSource, page.events) : page.events;
             await check();
+            // A fence that committed during the object read wins before any content leaves (the
+            // middleware rechecks only a `source` the request named).
+            if (openForms && await hostedFenced(identity, openSource, openForms)) throw new HttpError(404, "not_found", "Session not found");
             return c.json({ sessionId, events, nextCursor: page.nextCursor, correlationId: c.get("correlationId") });
           }
         }
