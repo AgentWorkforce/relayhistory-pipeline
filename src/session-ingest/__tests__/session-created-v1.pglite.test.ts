@@ -47,8 +47,13 @@ const PGLITE_PARAMS = ["--single", "-F", "-O", "-j", "-c", "search_path=public",
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => { for (const f of cleanups.splice(0).reverse()) await f(); });
 
-type Path = "direct" | "async";
-const PATHS: readonly Path[] = ["direct", "async"];
+/**
+ * `async-serialized` adds SELFHOST_ADMISSION_SERIALIZE_SESSIONS=on (the admission-session-serialize branch's opt-in
+ * same-session ordering). Where that option does not exist yet the variable is ignored and it is the async path
+ * again; where it does, the matrix also runs under it. Ordering is never the commit witness either way.
+ */
+type Path = "direct" | "async" | "async-serialized";
+const PATHS: readonly Path[] = ["direct", "async", "async-serialized"];
 
 interface Db { db: PGlite; run: SqlRun; texts: string[]; failNext: (match: string) => void; forceSource: (source: string | undefined) => void }
 
@@ -121,7 +126,8 @@ function edge(d: Db, store: ObjectStore, path: Path, env: NodeJS.ProcessEnv | un
   let consumer: SelfhostAdmissionConsumer | undefined;
   let sender: SessionCreatedV1Sender | undefined;
   const quiet = { info: () => {}, warn: () => {}, error: () => {} };
-  const admission = path === "async" ? selfhostAdmissionSettings({ SELFHOST_INGEST_ADMISSION: "async", SELFHOST_ADMISSION_MAX_ATTEMPTS: "5" })! : undefined;
+  const admission = path === "direct" ? undefined : selfhostAdmissionSettings({ SELFHOST_INGEST_ADMISSION: "async", SELFHOST_ADMISSION_MAX_ATTEMPTS: "5",
+    ...(path === "async-serialized" ? { SELFHOST_ADMISSION_SERIALIZE_SESSIONS: "on" } : {}) })!;
   const runtime = selfhostIngestRuntime(
     { keyRoot: "96bulls", maxPerUser: 8, maxPerOrg: 32, ...(admission ? { admission } : {}) },
     { run: d.run, store, verify: async () => { throw new Error("unused"); }, ready: async () => true, close: async () => {} },
@@ -232,7 +238,7 @@ describe.each(PATHS)("%s admission path", (path) => {
     const b = await batch([record({ record_id: "c1", session_id: "sess-crash" })], { batch_id: "b-crash" });
     f.failNext("ingest_commit_batch_session_created_v1");
     const status = await f.e.post(b);
-    if (path === "async") {
+    if (path !== "direct") {
       // The queued receipt is a staged ACK: nothing is minted for it, and nothing is sent.
       expect(status).toBe(200);
       expect(await f.rows()).toHaveLength(0);
