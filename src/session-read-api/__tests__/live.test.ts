@@ -6,7 +6,8 @@ import type { AddressInfo } from "node:net";
 import { createReadApi, type ReadApiDeps } from "../app.ts";
 import type { CanonicalDeps, CanonicalIdentity, CanonicalPointer } from "../canonical.ts";
 import { LiveSlots, liveBody, liveFrames, livePollMs, type LiveStats } from "../live-stream.ts";
-import { LIVE_CATCHUP_CHUNKS, LIVE_CURSOR_PREFIX, LIVE_FOLLOW_BYTES, LIVE_WINDOW_CHUNKS, LiveBusy, LiveResync, LiveTail, sharedManifests } from "../live-tail.ts";
+import { LIVE_CATCHUP_CHUNKS, LIVE_CURSOR_PREFIX, LIVE_FOLLOW_BYTES, LIVE_MANIFEST_ENTRY_BYTES, LIVE_WINDOW_CHUNKS, LiveBusy, LiveResync, LiveTail, SharedManifests, sharedManifests } from "../live-tail.ts";
+import { objectStoreManifestReader } from "../../../packages/pipeline/src/lib/pipeline/adapter.ts";
 import { readApiHttpServer, writeBody } from "../server.ts";
 import { EventEmitter } from "node:events";
 import type { ServerResponse } from "node:http";
@@ -325,19 +326,89 @@ describe("LiveTail", () => {
     expect(texts((await held.tail.poll(signal))!.events)).toEqual(["z from B"]); // the fold decides, nothing hidden
   }, 60_000);
 
-  test("without seats (the live writer stores none), a second machine stays live after the first one's window moved on", async () => {
+  for (const winner of ["upsert", "delete"] as const) {
+    test(`without seats too: after a reconnect, another machine's copy of a record whose ${winner} is before the window is a resync`, async () => {
+      const f = await fixture();
+      await f.put("x", "x from A");
+      if (winner === "delete") await f.put("x", "", { revision: 2, operation: "delete" }, null);
+      for (let i = 0; i < 24; i++) await f.put(`big${i}`, `b${i} ${BIG}`);
+      await f.index();
+      const cursor = (await opened(f)).tail.cursor();
+      await f.put("x", "x from B", {}, {}, "origin-2"); await f.index();
+      await expect(opened(f, cursor)).rejects.toThrow("acceptance_without_history");
+    }, 60_000);
+  }
+  test("a second machine is live while the first is held whole", async () => {
     const f = await fixture();
-    for (let i = 0; i < 24; i++) await f.put(`big${i}`, `b${i} ${BIG}`);
-    await f.index();
+    await f.put("r0", "from A"); await f.index();
     const { tail } = await opened(f);
-    expect([...(tail as unknown as { sources: Map<string, { from: number }> }).sources.values()][0]!.from).toBeGreaterThan(0);
     await f.put("r1", "from B", {}, {}, "origin-2"); await f.index();
     expect(await tail.refresh(signal)).toBe(true);
     expect(texts((await tail.poll(signal))!.events)).toEqual(["from B"]);
     await f.put("r2", "more from B", {}, {}, "origin-2");
     expect(texts((await tail.poll(signal))!.events)).toEqual(["more from B"]);
-    expect(texts((await opened(f)).first.events)).toContain("more from B");
   }, 60_000);
+
+  test("a manifest body larger than its HEAD said is refused, not read past what was admitted", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const store = f.canonical.store, head = store.head.bind(store);
+    store.head = (async (...args: Parameters<typeof head>) => {
+      const meta = await head(...args);
+      return meta && String(args[0]).endsWith("manifest.json") ? { ...meta, size: meta.size - 100 } : meta; // replaced after the HEAD
+    }) as typeof store.head;
+    try {
+      const admitted: number[] = [];
+      const t = new LiveTail({ canonical: () => f.canonical, manifests: sharedManifests(f.canonical, 0) }, ID);
+      t.reserve = (b) => { admitted.push(b); return true; };
+      expect(await t.refresh(signal)).toBe(true);
+      await expect(t.open(signal)).rejects.toThrow("source_replaced");
+      expect(admitted.length).toBeGreaterThan(0);
+    } finally { store.head = head; }
+  });
+
+  test("the manifest cache keeps at most its byte cap across many sessions read one after another", async () => {
+    const f = await fixture();
+    for (let m = 0; m < 6; m++) for (let i = 0; i < 20; i++) await f.put(`m${m}r${i}`, "t", {}, {}, `origin-${m}`);
+    await f.index();
+    const keys = f.state.pointers.map((p) => p.manifest_key);
+    expect(keys).toHaveLength(6);
+    const one = 20 * LIVE_MANIFEST_ENTRY_BYTES;
+    const cache = new SharedManifests(f.canonical.store,
+      (max) => objectStoreManifestReader(f.canonical.store, { provider: "s3", bucket: "fixture", maxBytes: max }), 0, 3000, Date.now, 2 * one);
+    for (const key of keys) {
+      expect(await cache.head(key)).not.toBeNull();
+      expect(cache.cachedBytes()).toBeLessThanOrEqual(2 * one);
+    }
+  });
+
+  test("a failed chunk read is reported only once the reads beside it have ended", async () => {
+    const f = await fixture();
+    for (let i = 0; i < 4; i++) await f.put(`r${i}`, `t${i}`);
+    await f.index();
+    const store = f.canonical.store, get = store.getObject.bind(store);
+    let release!: () => void, chunks = 0, siblingDone = false;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    store.getObject = (async (...args: Parameters<typeof get>) => {
+      if (String(args[0]).endsWith("manifest.json")) return get(...args);
+      const n = ++chunks;
+      if (n === 1) throw new Error("chunk read failed");
+      if (n === 2) { await gate; const out = await get(...args); siblingDone = true; return out; }
+      return get(...args);
+    }) as typeof store.getObject;
+    try {
+      const t = new LiveTail({ canonical: () => f.canonical, manifests: sharedManifests(f.canonical, 0) }, ID);
+      expect(await t.refresh(signal)).toBe(true);
+      let settled = false;
+      const opening = t.open(signal).finally(() => { settled = true; });
+      opening.catch(() => {});
+      await Bun.sleep(30);
+      expect(settled).toBe(false); // the blocked sibling is still reading
+      release();
+      await expect(opening).rejects.toThrow();
+      expect(siblingDone).toBe(true);
+    } finally { store.getObject = get; }
+  });
 
   test("a second machine that joins while nobody was connected is sent in full; one that leaves is a resync", async () => {
     const f = await fixture();
@@ -578,6 +649,19 @@ describe("liveFrames", () => {
     a();
     expect(slots.take("u")!.charge(60)).toBe(true);
     b(); expect(b.charge(1)).toBe(false); // a released slot takes no charge
+  });
+  test("a slot stays held while its stream is still settling, however long that takes", () => {
+    let at = 0;
+    const slots = new LiveSlots(10, 1, () => at);
+    const release = slots.take("u")!;
+    expect(release.charge(1000)).toBe(true);
+    at += 10 * 60_000; // far past any stall deadline: a blocked next has not settled yet
+    expect(slots.take("u")).toBeNull();
+    const other = new LiveSlots(1, 1, () => at, 1500);
+    other.take("a")!.charge(1000);
+    expect(other.take("b")).toBeNull();
+    release();
+    expect(slots.take("u")).not.toBeNull();
   });
   test("stopping a live body errors it and returns its generator", async () => {
     let finished = false, closed = 0;

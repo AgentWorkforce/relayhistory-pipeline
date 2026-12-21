@@ -22,15 +22,15 @@ of the window leaves its newest revision (or delete) behind, so a stale copy tha
 later revision of a record from before anything the stream held (after a reconnect, say), or a delete of one,
 is a `resync`. Within one machine, ingest never stores a revision at or below one it already stored.
 
-Across machines the session keeps, for each record, the copy accepted last (`accepted_seq`). Seats are
-allocation order, not storage order, so nothing the stream holds bounds the seats of what it does not. A seated
-copy from one machine while another machine has history the stream never held (before its window, or trimmed)
-may therefore lose to a copy it cannot see: while following, or after a reconnect, it is a `resync`
-(`acceptance_without_history`); in an opening it is left to `/events`, which folds the whole session, when
-`/events` reaches its chunk, and is `index_behind` until then. A copy without a seat (the live writer stores
-none) never wins that way: the fold refuses a contended record without seats, so there is no winner to differ
-from. A session spans machines only when two origins capture the same provider files ("Continue here" starts a
-new session), so seated multi-machine sessions with long histories fall back to `/events` on each change.
+Across machines the session keeps one copy of each record: the one accepted last, by a seat that is
+allocation order, not storage order (and the fold refuses a contended record without seats). Nothing the stream
+holds tells which copy that is when a machine has history the stream never read. So while any machine has such
+history (before its window, or trimmed), a delivery record from another machine is not guessed at: while
+following, or after a reconnect, it is a `resync` (`acceptance_without_history`); in an opening it is left to
+`/events`, which folds the whole session, when `/events` reaches its chunk, and is `index_behind` until then.
+A session spans machines only when two origins capture the same provider files ("Continue here" starts a new
+session); such a session with a long history falls back to `/events` on each change, and one whose machines
+are all held whole stays live.
 
 ## `GET /v1/sessions/:sessionId/live`
 
@@ -78,7 +78,10 @@ idle time above 10 seconds.
 A stream lasts at most 30 seconds, and a reconnect runs every check again. A client that stops reading
 without leaving is ended after 60 seconds: its body errors (so node:http and the Worker runtime drop the
 response; the Worker's wrapper sees the failure even if nothing pulls again, and closes the tenant client once),
-any read the stream is waiting on is aborted, and its slot is given back only once the generator has settled. Separately, node:http closes any
+any read the stream is waiting on is aborted, and its slot (with its charge) is given back only once the
+generator has settled; a slot never lapses on a timer. A failed chunk read is reported only once the reads beside
+it have ended. Parsed manifests no stream holds stay cached for up to 10 seconds, at most 16 MiB per process (a
+hosted stream's cache is its own, and ends with it). Separately, node:http closes any
 response that makes no progress for 65 seconds. While it is open, the live
 pointer of every machine the content came from, the erasure fences and the operator fence are read again
 right before each frame with content, and every 5 seconds in between. If any of them changed, the frame
@@ -96,7 +99,8 @@ Each open stream holds its window and the parsed manifest of every machine it re
 upload (some 6 MiB for a session at the manifest limit), plus about 200 bytes per record that aged out of its
 window, plus the batch it last returned until that has been sent. A stream reserves that before it reads
 anything: each manifest body before it is fetched and parsed (about twice its stored size; at most four are
-fetched and parsed at once per process or isolate), its whole opening at its peak (window and batch, a stretched
+fetched and parsed at once per process or isolate, and the body read is held to the size its HEAD gave, so a
+manifest replaced by a larger one in between is a `resync`), its whole opening at its peak (window and batch, a stretched
 opening included), and each advance with the manifest's growth. One that would take the total past the budget (128 MiB per self-host process, 48 MiB per hosted isolate, where
 each stream reads its manifests for itself) is refused with `live_busy` (503) when it opens, and ends with a `resync` (reason `live_busy`) while it follows.
 

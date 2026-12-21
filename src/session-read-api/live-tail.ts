@@ -27,6 +27,7 @@ import {
   objectKey,
   parseSessionKey,
   type ManifestV1,
+  ObjectStoreError,
   type ObjectStore,
 } from "../../packages/object-store/src/index.ts";
 import { objectStoreManifestReader, prefixAllowed, type ManifestReader } from "../../packages/pipeline/src/lib/pipeline/adapter.ts";
@@ -106,8 +107,8 @@ interface Evidence { revision: bigint; deleted: boolean }
  * later revision of one of them cannot be placed; `evidence` remembers every record trimmed since.
  */
 /**
- * `unseen`: this source has records the stream does not hold (before its window, or trimmed from it) that may
- * carry a seat. Seats are allocation order, not storage order, so nothing the stream holds bounds theirs.
+ * `unseen`: this source has delivery records the stream does not hold (before its window, or trimmed from it).
+ * The session keeps one copy of a record across machines; nothing the stream holds says which copies those are.
  */
 interface Source { key: string; manifest: ManifestV1; position: Position; window: Windowed[]; from: number; evidence: Map<string, Evidence>; unseen: boolean }
 interface Head { manifest: ManifestV1; chain: string[]; storedAtMs: number }
@@ -122,10 +123,33 @@ export interface LiveTailDeps {
  * One process-wide view of the manifests being watched. Viewers of the same session
  * share a HEAD, and the body is fetched only when the ETag moved.
  */
+/** Parsed manifests kept by a SharedManifests that no stream may be holding: at most this much, oldest out first. */
+export const LIVE_MANIFEST_CACHE_BYTES = 16 * 1024 * 1024;
+const headBytes = (head: Head) => head.manifest.raw.chunks.length * LIVE_MANIFEST_ENTRY_BYTES;
+
 export class SharedManifests {
   private readonly entries = new Map<string, { at: number; etag: string; head?: Head; pending?: Promise<Head | null> }>();
-  constructor(private readonly store: ObjectStore, private readonly reader: ManifestReader, private readonly freshMs = 100,
-    private readonly timeoutMs = 3000, private readonly now: () => number = Date.now) {}
+  /** `reader(maxBytes)`: a manifest reader that refuses a body larger than maxBytes. */
+  constructor(private readonly store: ObjectStore, private readonly reader: (maxBytes: number) => ManifestReader, private readonly freshMs = 100,
+    private readonly timeoutMs = 3000, private readonly now: () => number = Date.now, private readonly cacheBytes = LIVE_MANIFEST_CACHE_BYTES) {}
+
+  /** About what the cache keeps in memory. */
+  cachedBytes(): number {
+    let bytes = 0;
+    for (const e of this.entries.values()) if (e.head) bytes += headBytes(e.head);
+    return bytes;
+  }
+
+  /** Oldest first, until the cache fits; `keep` (just read, and about to be charged to its stream) stays. */
+  private evict(keep: string): void {
+    let bytes = this.cachedBytes();
+    for (const [k, e] of [...this.entries].sort((a, b) => a[1].at - b[1].at)) {
+      if (bytes <= this.cacheBytes) return;
+      if (k === keep || e.pending || !e.head) continue;
+      bytes -= headBytes(e.head);
+      this.entries.delete(k);
+    }
+  }
 
   /**
    * `admit` is asked, with the body's estimated parsed size, before a manifest body is read; false refuses the read
@@ -152,7 +176,13 @@ export class SharedManifests {
     if (!entry.head || tag === ":" || tag !== entry.etag) {
       if (!admit(Math.ceil(meta.size * LIVE_MANIFEST_PARSE_FACTOR))) throw new LiveBusy();
       const loaded = await oneLoad(async () => {
-        const read = await this.reader.read(key, { signal });
+        // The body read is held to the size admitted: one replaced by a larger object since the HEAD is refused.
+        let read: Awaited<ReturnType<ManifestReader["read"]>>;
+        try { read = await this.reader(meta.size).read(key, { signal }); }
+        catch (error) {
+          if (error instanceof ObjectStoreError && error.code === "invalid_argument") throw new LiveResync("source_replaced");
+          throw error;
+        }
         if (!read) return null;
         const chain: string[] = [];
         for await (const step of contentSha256Chain(read.manifest.raw.chunks)) chain.push(step);
@@ -164,13 +194,14 @@ export class SharedManifests {
       entry.etag = tag;
     }
     entry.at = this.now();
+    this.evict(key);
     return entry.head;
   }
 }
 
 export function sharedManifests(deps: Pick<CanonicalDeps, "store" | "provider" | "bucket">, freshMs?: number): SharedManifests {
   return new SharedManifests(deps.store,
-    objectStoreManifestReader(deps.store, { provider: deps.provider as "s3", bucket: deps.bucket, maxBytes: CANONICAL_MANIFEST_BYTES }), freshMs);
+    (maxBytes) => objectStoreManifestReader(deps.store, { provider: deps.provider as "s3", bucket: deps.bucket, maxBytes: Math.min(maxBytes, CANONICAL_MANIFEST_BYTES) }), freshMs);
 }
 
 const size = (c: ManifestV1["raw"]["chunks"][number]) => Math.max(c.bytes, c.stored_raw_bytes ?? 0);
@@ -362,7 +393,7 @@ export class LiveTail {
           seen.add(k);
         }
       }
-      // A seated copy while another machine has history this stream never held: which copy wins is not guessed.
+      // Another machine's record while one machine has history this stream never held: which copy wins is not guessed.
       for (const r of added.flatMap((w) => w.records)) if (this.unproven(r, key)) throw new LiveResync("acceptance_without_history");
       this.sources.set(key, { key, manifest: head.manifest, position: position(head, to), window: [...(known?.window ?? []), ...added], from: from0, evidence: known?.evidence ?? new Map(), unseen: known?.unseen ?? false });
       storedAtMs = Math.max(storedAtMs ?? 0, head.storedAtMs);
@@ -378,12 +409,11 @@ export class LiveTail {
   }
 
   /**
-   * Whether a delivery record's copy could lose, across machines, to one the stream does not hold. A copy without a
-   * seat never loses that way: the session's fold refuses a contended record without seats (lastAccepted), so
-   * /events has no winner to differ from. (One machine is one origin: deliveryMachine.)
+   * Whether a delivery record's copy could lose (or meet a delete), across machines, to one the stream does not
+   * hold: with or without seats, only the whole session's fold can tell. (One machine is one origin.)
    */
   private unproven(r: RelayhistoryStreamRecord, key: string): boolean {
-    if (r.kind === CONVERGENCE_EVENT_KIND || r.accepted_seq === undefined) return false;
+    if (r.kind === CONVERGENCE_EVENT_KIND) return false;
     for (const other of this.sources.values()) if (other.key !== key && other.unseen) return true;
     return false;
   }
@@ -411,11 +441,12 @@ export class LiveTail {
     const out: Windowed[] = new Array(chunks.length);
     const canonical = this.deps.canonical(signal);
     const prefix = parseSessionKey(this.pointers.find((p) => this.keyOf(p, manifest))!.manifest_key)!.prefix ?? "";
-    let next = 0, failed = false;
+    let next = 0, failed = false, first: unknown;
+    // A failed read stops the others taking more, and is thrown only once every read under way has ended.
     const reader = async () => {
       while (!failed && next < chunks.length) {
         const i = next++;
-        try { out[i] = await one(chunks[i]!); } catch (error) { failed = true; throw error; }
+        try { out[i] = await one(chunks[i]!); } catch (error) { if (!failed) first = error; failed = true; }
       }
     };
     const one = async (chunk: ManifestV1["raw"]["chunks"][number]): Promise<Windowed> => {
@@ -428,6 +459,7 @@ export class LiveTail {
       return { seq: chunk.seq, bytes: size(chunk), records };
     };
     await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, chunks.length) }, reader));
+    if (failed) throw first;
     return out;
   }
 
@@ -496,7 +528,7 @@ function trim(source: Source): boolean {
     const gone = source.window.shift()!;
     bytes -= gone.bytes;
     // What a trimmed record proves is kept, so a stale copy that arrives later is not shown as new.
-    if (gone.records.some((r) => r.kind !== CONVERGENCE_EVENT_KIND && r.accepted_seq !== undefined)) source.unseen = true;
+    if (gone.records.some((r) => r.kind !== CONVERGENCE_EVENT_KIND)) source.unseen = true;
     for (const r of gone.records) {
       const k = relayhistoryRecordKey(r), revision = BigInt(r.revision), prev = source.evidence.get(k);
       if (!prev || revision > prev.revision) source.evidence.set(k, { revision, deleted: r.operation === "delete" });

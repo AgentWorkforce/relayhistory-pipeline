@@ -184,20 +184,20 @@ export type LiveLease = (() => void) & { charge(bytes: number): boolean };
  * A slot is a lease a little longer than any stream lives: a Worker request that is killed releases nothing.
  */
 export class LiveSlots {
-  private readonly open = new Map<symbol, { user: string; until: number; bytes: number }>();
+  /**
+   * A slot is held, with its charge, until its stream has cleaned up and released it: never on a timer, as a
+   * stream's generator may still be settling. A stuck stream is ended by its stall timer (stop), which releases.
+   */
+  private readonly open = new Map<symbol, { user: string; bytes: number }>();
   constructor(private readonly max = 256, private readonly perUser = 32, private readonly now: () => number = Date.now,
     // A quarter of the charts' 512Mi read API limit; streams of one session share its manifest here, so this overcounts.
     private readonly budgetBytes = 128 * 1024 * 1024) {}
   take(user: string): LiveLease | null {
-    const at = this.now();
     let held = 0;
-    for (const [id, slot] of this.open) {
-      if (slot.until <= at) this.open.delete(id);
-      else if (slot.user === user) held++;
-    }
+    for (const slot of this.open.values()) if (slot.user === user) held++;
     if (this.open.size >= this.max || held >= this.perUser) return null;
     const id = Symbol();
-    this.open.set(id, { user, until: at + LIVE_STALLED_MS + 5_000, bytes: 0 });
+    this.open.set(id, { user, bytes: 0 });
     const release = () => { this.open.delete(id); };
     return Object.assign(release, {
       /** False, and nothing charged: the stream would take the open streams past the budget. */
