@@ -11,10 +11,14 @@ import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
+// The script needs shasum. Some hosts keep it outside the pinned PATH (Arch: /usr/bin/core_perl), so add its own
+// directory; the fake gh still comes first.
+const SHASUM = Bun.which("shasum");
+const HOST_PATH = ["/usr/bin", "/bin", "/opt/homebrew/bin", ...(SHASUM ? [dirname(SHASUM)] : [])].join(":");
 const SCRIPT_SRC = join(ROOT, "scripts/ops/direct-s3-empty-cohort.sh");
 let SCRIPT = "";   // the tests' own copy, with its one fixed HOSTDIR line rewritten to a per-test directory
 const HOSTDIR_LINE = "HOSTDIR=/var/tmp/relayhistory-direct-s3-executor";
@@ -43,7 +47,7 @@ let dir = "", fake = "", state = "", cohort = "";
 let host = "";
 function shAt(stateRoot: string, ...a: string[]) {
   const r = Bun.spawnSync(["bash", SCRIPT, ...a], {
-    env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin:/opt/homebrew/bin`, FAKE: fake, HOME: dir,
+    env: { PATH: `${join(dir, "bin")}:${HOST_PATH}`, FAKE: fake, HOME: dir,
       DIRECT_S3_STATE: stateRoot, DIRECT_S3_POLL_SECONDS: "0", DIRECT_S3_EXECUTOR_HOST: host },
   });
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
