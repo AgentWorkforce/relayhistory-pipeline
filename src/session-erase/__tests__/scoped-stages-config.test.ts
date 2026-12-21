@@ -1,6 +1,6 @@
 /**
  * SESSION_ERASE_STAGES (flags.ts, selfhost-config.ts): the operator erase on async admission, direct upload and the
- * S3 ledger, through the scoped staged-payload step (scoped-stages.ts). Default "global" keeps every earlier refusal.
+ * S3 ledger, through the inbox lifecycle rule (inbox-lifecycle.ts). Default "global" keeps every earlier refusal.
  */
 import { describe, expect, test } from "bun:test";
 import { eraseRuntimeSettings, eraseStagesMode } from "../flags.ts";
@@ -53,8 +53,24 @@ describe("SESSION_ERASE_STAGES on the S3 ledger (selfhost-config.ts)", () => {
     const { SELFHOST_INGEST_ADMISSION: _a, ...sync } = full;
     expect(selfhostIngestConfig(sync)).toMatchObject({ eraseBytesEnabled: true, eraseStagesScoped: true });
     expect(() => selfhostIngestConfig({ ...sync, SESSION_ERASE_STAGES: "global" })).toThrow(/INGEST_LEDGER=s3 refuses the operator session erase/);
-    expect(() => selfhostIngestConfig({ ...full, INGEST_S3_ERASE_FENCE: "off" })).toThrow(/INGEST_LEDGER=s3 refuses the operator session erase/);
+    expect(() => selfhostIngestConfig({ ...full, INGEST_S3_ERASE_FENCE: "off" })).toThrow(/SESSION_ERASE_STAGES=scoped needs INGEST_LEDGER=s3 and INGEST_S3_ERASE_FENCE=on/);
     expect(() => selfhostIngestConfig({ ...full, SESSION_ERASE_STAGES: "global" })).toThrow(/synchronous/);
+  });
+
+  test("scoped only on the direct-to-S3 path: the S3 ledger with its erase fence, on an S3 store", async () => {
+    const { selfhostIngestConfig } = await import("../../session-ingest/selfhost-config.ts");
+    const full = { ...enabled, ...erase, SELFHOST_INGEST_ADMISSION: "async", INGEST_S3_ERASE_FENCE: "on", SESSION_ERASE_STAGES: "scoped" };
+    const both = /SESSION_ERASE_STAGES=scoped needs INGEST_LEDGER=s3 and INGEST_S3_ERASE_FENCE=on/;
+    // The SQL ledger (explicit, unset or empty), even with async admission lifted by the flag itself.
+    const { INGEST_S3_ERASE_FENCE: _f, ...noFence } = full;
+    for (const ledger of ["sql", "", undefined]) {
+      const { INGEST_LEDGER: _l, ...rest } = noFence;
+      expect(() => selfhostIngestConfig(ledger === undefined ? rest : { ...rest, INGEST_LEDGER: ledger })).toThrow(both);
+    }
+    expect(() => selfhostIngestConfig(noFence)).toThrow(both);
+    expect(() => selfhostIngestConfig({ ...full, INGEST_S3_ERASE_FENCE: "off" })).toThrow(both);
+    expect(() => selfhostIngestConfig({ ...full, LOCKER_PROVIDER: "azure" })).toThrow(/SESSION_ERASE_STAGES=scoped is not supported with LOCKER_PROVIDER=azure/);
+    expect(selfhostIngestConfig(full)).toMatchObject({ eraseStagesScoped: true });
   });
 
   test("the fence alone (no bytes) on s3 + async needs scoped stages too, and the default render is unchanged", async () => {
