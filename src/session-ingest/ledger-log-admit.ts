@@ -44,7 +44,7 @@
  * The first take registers the stream (registerLogStream, just before it) so the sweeper finds it.
  */
 import { objectKey, type ObjectStore } from "../shared/vendor.ts";
-import { assertNoLaterPrivacyControl, PrivacyControlPending } from "./async-admission.ts";
+import { assertNoLaterPrivacyControl, PrivacyControlPending, type InboxCapturePolicy } from "./async-admission.ts";
 import { batchIdConflict, IngestUnavailable, revisionConflict } from "./deliver.ts";
 import { LedgerUnavailableError, type LedgerTenant } from "./ledger.ts";
 import { appendBatches, LogFenced, logKeys, openStream, putPayload, settlePending, takeStream, type LogAdmitSnapshot, type LogState } from "./ledger-log.ts";
@@ -77,6 +77,8 @@ export interface LogAdmitGates {
    * consent gate at apply time with the same cap (docs/design/s3-ledger-log-commit.md, Remaining 1).
    */
   consentCap?: OperatorSharingCap;
+  /** The capture policy the batch is judged under at apply time (capture-policy-hold.ts), carried in the payload. */
+  capturePolicy?: InboxCapturePolicy;
 }
 
 /** As the legacy core answers: accepted_all_deleted when the fence dropped every session the batch writes. */
@@ -243,7 +245,7 @@ export class LogStreams {
       // 6. The payload: the kept records, exactly as prepared, plus this attempt's nonce (a fresh object per attempt) and
       // the inbox's consent cap (the materializer re-runs consent at apply time with it).
       const ref = await putPayload(store, state.keys, new TextEncoder().encode(JSON.stringify({ v: 1, journalSeq: gates.journalSeq, attempt: attemptNonce(),
-        ...(gates.consentCap ? { consentCap: gates.consentCap } : {}), receipt: prepared.receipt, records: kept })));
+        ...(gates.consentCap ? { consentCap: gates.consentCap } : {}), ...(gates.capturePolicy ? { capturePolicy: gates.capturePolicy } : {}), receipt: prepared.receipt, records: kept })));
       // 7. Consent again, just before the commit.
       if (gates.consent) await gates.consent(dropped, "commit");
       // 8. The commit.

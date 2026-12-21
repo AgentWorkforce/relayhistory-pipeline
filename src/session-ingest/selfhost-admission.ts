@@ -53,6 +53,7 @@
  * Logs: one `ingest.admission` line per attempt (the hosted fields), one `ingest.admission_consumer`
  * line per scan (backlog, oldest age, dead letters, in flight). Never a key, body, token or header value.
  */
+import type { ConsumerCapturePolicy } from "./admission-consumer.ts";
 import type { UploadConsentConfig } from "./upload-consent.ts";
 import { zstdDecompressSync } from "node:zlib";
 import { createHash, randomBytes } from "node:crypto";
@@ -112,6 +113,8 @@ export interface SelfhostAdmissionOptions {
   uploadInbox?: { promote: (key: string) => Promise<PromoteResult>; batchSize: number; concurrency?: number };
   /** INGEST_UPLOAD_CONSENT (upload-consent.ts): re-checked at admission, at the current policy. */
   uploadConsent?: UploadConsentConfig;
+  /** "New sessions only" (capture-policy-hold.ts, admission-consumer.ts ConsumerCapturePolicy). Absent: nothing judged. */
+  capturePolicy?: ConsumerCapturePolicy;
   /**
    * INGEST_LEDGER=s3 (tenant-limiter.ts): a refusal by the per-replica tenant limit (429 `delivery_busy`, lock
    * `tenant_slots`) is a DEFERRAL: the object stays in the inbox, is retried after the limit's Retry-After, and the
@@ -479,6 +482,7 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
     const tags = admissionLogTags(key);
     const r: AdmissionAction = await admitMessage({ mode: opts.mode, deliver: opts.deliver, custodySource: "relayhistory", decompress, nowMs: now, ...(opts.uploadConsent ? { uploadConsent: opts.uploadConsent, log: (fields: Record<string, unknown>) => logger.warn("session ingest admission", fields) } : {}),
       ...(opts.logStreams ? { logStreams: opts.logStreams } : {}), ...(opts.logMaterializer ? { logMaterializer: opts.logMaterializer } : {}),
+      ...(opts.capturePolicy ? { capturePolicy: opts.capturePolicy } : {}),
       ...(learnUsers ? { onTenant: (tenant: { orgId: string; userId: string }) => learn(key, tenant) } : {}) }, { v: 1, kind: "ingest-admission", key }, entry.attempts)
       .catch((error: unknown): AdmissionAction => ({ action: "retry", delaySeconds: 300, code: "admission_failed", error }));
     if (r.action === "ack") {

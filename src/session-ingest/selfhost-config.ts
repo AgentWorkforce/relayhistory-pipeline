@@ -177,6 +177,7 @@
  *                                    the consumer. Set without the flag (or without async admission): refused.
  */
 import { shepherdSecret } from "./shepherd-secret.ts";
+import { holdHoursFromEnv } from "./capture-policy-hold.ts";
 import { UPLOAD_CONSENT_VAR, uploadConsentEnforcement, type UploadConsentEnforcement } from "./upload-consent.ts";
 import { INGEST_LEDGER_VAR, ingestLedgerMode } from "./ledger-s3.ts";
 import { LEDGER_HOME_GUARD_VAR, ledgerHomeGuard } from "./ledger-store.ts";
@@ -246,6 +247,11 @@ export interface SelfhostIngestSettings {
   shepherdBatch?: true;
   /** RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS: the capture policy upload check (capture-policy.ts). Default report. */
   capturePolicyUploads: CapturePolicyUploadsMode;
+  /**
+   * RELAYHISTORY_SELFHOST_CAPTURE_POLICY_HOLD_HOURS (capture-policy-hold.ts): how long the records of a session whose
+   * start is not known yet are held under an enforced "new sessions only" before they are deleted. Default 72, 1..336.
+   */
+  capturePolicyHoldHours: number;
   /** INGEST_UPLOAD_CONSENT (upload-consent.ts): off (default) | report | hold-only | enforce. */
   uploadConsent: UploadConsentEnforcement;
   /** RELAYHISTORY_SELFHOST_INTROSPECT_POSITIVE_TTL_MS: positive introspection cache, ms. 0 (default) = none. */
@@ -619,6 +625,7 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
   if (shepherdBatch && shepherdBatch !== "true" && shepherdBatch !== "false")
     throw new Error("RELAYHISTORY_SELFHOST_SHEPHERD_BATCH must be true or false");
   const capturePolicyUploads = selfhostCapturePolicyUploads(env);
+  const capturePolicyHoldHours = holdHoursFromEnv(env.RELAYHISTORY_SELFHOST_CAPTURE_POLICY_HOLD_HOURS);
   const uploadConsent = uploadConsentEnforcement(env[UPLOAD_CONSENT_VAR]);
   const introspectPositiveTtlMs = selfhostIntrospectPositiveTtlMs(env);
   const sessionErase = sessionEraseConfig(env);
@@ -676,6 +683,7 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
     heartbeatAccept,
     ...(shepherdBatch === "true" ? { shepherdBatch: true as const } : {}),
     capturePolicyUploads,
+    capturePolicyHoldHours,
     uploadConsent,
     introspectPositiveTtlMs,
     sessionErase,
