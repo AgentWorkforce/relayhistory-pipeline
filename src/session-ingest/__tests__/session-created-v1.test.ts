@@ -4,7 +4,7 @@ import type { CommitInput } from "../ledger.ts";
 import { sqlLedger } from "../ledger-sql.ts";
 import {
   BACKOFF_CAP_S, MAX_ATTEMPTS, PAUSE_S, RETRY_AFTER_MAX_S, SESSION_CREATED_V1_PATH, admissionProvenance, backoffSeconds, classify, selfhostSessionCreatedV1,
-  sessionCreatedSource, sessionCreatedV1Settings, type AdmissionProvenance,
+  sessionCreatedSource, sessionCreatedV1Sender, sessionCreatedV1Settings, type AdmissionProvenance,
 } from "../session-created-v1.ts";
 import { TENANT } from "./support.ts";
 
@@ -106,6 +106,54 @@ describe("provenance", () => {
       await ledger.commit(COMMIT).catch(() => {});
       expect(sent).toHaveLength(1);
       expect((sent[0] as { sessionCreated: unknown }).sessionCreated).toEqual({ source: "unknown" });
+    }
+  });
+});
+
+describe("the sender's settle", () => {
+  const EVENT = "00000000-0000-4000-8000-000000000001";
+  /** A sender over a fake ledger: one leased intent, Control answers `status`, settle answers `settle`. */
+  function sender(settle: unknown, status = 200) {
+    const l = logger();
+    const settles: Record<string, unknown>[] = [];
+    const run = async (text: string, params: unknown[]) => {
+      if (text.includes("session_created_v1_claim"))
+        return { rows: [{ result: { witness: "on", reconciled: 0, intents: [{ eventId: EVENT, body: "{}", attempt: 1, leaseToken: "lease-1" }] } }] };
+      settles.push(JSON.parse(String(params[0])));
+      return { rows: [{ result: settle }] };
+    };
+    const s = sessionCreatedV1Sender({ endpoint: "https://control.staging.test" + SESSION_CREATED_V1_PATH, secret: SECRET, run, log: l.log,
+      fetch: async () => new Response("{}", { status }), random: () => 0.5 });
+    return { s, l, settles };
+  }
+  const sends = (l: ReturnType<typeof logger>) => l.lines.filter((x) => x.message === "session.created.v1 send" || x.message === "session.created.v1 send settled without delivery");
+  const refusals = (l: ReturnType<typeof logger>) => l.lines.filter((x) => x.fields.outcome === "settle_refused");
+
+  test("delivered only when the settle is accepted: counted and logged once as a send", async () => {
+    const { s, l, settles } = sender({ settled: true });
+    expect(await s.pass()).toEqual({ claimed: 1, delivered: 1, retried: 0, quarantined: 0, tombstoned: 0, exhausted: 0, refused: 0, witness: "on" });
+    expect(settles).toEqual([expect.objectContaining({ eventId: EVENT, leaseToken: "lease-1", outcome: "delivered", status: 200 })]);
+    expect(sends(l)).toEqual([expect.objectContaining({ fields: expect.objectContaining({ outcome: "delivered" }) })]);
+    expect(refusals(l)).toHaveLength(0);
+  });
+
+  test("a refused (stale) settle is not delivered: no delivered count or send log, one refusal with its reason", async () => {
+    for (const reason of ["suppressed", "settled", "lease_lost", "missing"]) {
+      for (const status of [200, 503, 422]) {
+        const { s, l } = sender({ settled: false, reason }, status);
+        expect(await s.pass()).toEqual({ claimed: 1, delivered: 0, retried: 0, quarantined: 0, tombstoned: 0, exhausted: 0, refused: 1, witness: "on" });
+        expect(sends(l)).toHaveLength(0);
+        expect(refusals(l)).toEqual([expect.objectContaining({ fields: expect.objectContaining({ reason, attempted: status === 200 ? "delivered" : status === 503 ? "retry" : "quarantined" }) })]);
+      }
+    }
+  });
+
+  test("a malformed settle answer is a failed settle: nothing counted, logged as settle_failed", async () => {
+    for (const bad of [{}, { settled: "true" }, { settled: false }, { settled: false, reason: "erased" }, { settled: true, reason: "x" }, null]) {
+      const { s, l } = sender(bad);
+      expect(await s.pass()).toMatchObject({ claimed: 1, delivered: 0, refused: 0 });
+      expect(sends(l)).toHaveLength(0);
+      expect(l.lines.filter((x) => x.fields.outcome === "settle_failed")).toHaveLength(1);
     }
   });
 });

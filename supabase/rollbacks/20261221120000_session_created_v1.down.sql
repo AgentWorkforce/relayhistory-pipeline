@@ -11,7 +11,7 @@ DO $guard$ DECLARE v_sha text;BEGIN
  LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261221120000_session_created_v1.sql') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session.created.v1: later migration applied';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261221120000_session_created_v1.sql' FOR UPDATE;
- IF v_sha IS DISTINCT FROM '4c4a2ba7226e0b0ab001bf96b17508f3fbb7b4e81aa370e153b083dab7d4d2fe' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session.created.v1: own applied checksum required';END IF;
+ IF v_sha IS DISTINCT FROM 'd77476c360b0869c2cd768f53fd88c3f9cbe9ed0b49f11fb9ee13e7aa818c817' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session.created.v1: own applied checksum required';END IF;
  LOCK TABLE sessions.session_created_v1_intents IN EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.session_created_v1_intents WHERE state='pending') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session.created.v1: pending intents exist';END IF;
  IF EXISTS(SELECT 1 FROM sessions.session_created_v1_state WHERE history_complete_at IS NOT NULL)

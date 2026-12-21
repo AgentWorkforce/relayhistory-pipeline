@@ -600,10 +600,12 @@ END $claim$;
 --   quarantined  409 key_claimed / event_mismatch, 400 / 422: retained for reconciliation, never retried
 --   tombstoned   409 tombstoned: Control keeps the audience private; cleared like delivered
 --   exhausted    the attempt bound: retained for reconciliation
--- A lost lease (another sender re-leased it after expiry) settles nothing. Answers {settled}.
+-- A lost lease settles nothing and changes nothing. Answers {settled: true}, or {settled: false, reason}: suppressed
+-- (erased, ambiguous or contested meanwhile), settled (already settled), lease_lost (pending under another lease or
+-- none: re-leased after expiry, or released by a retry), or missing.
 CREATE FUNCTION sessions.session_created_v1_settle(p jsonb) RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $settle$
-DECLARE v_outcome text; v_retry integer; v_status integer; v_code text; v_refund boolean; v_clear boolean;
+DECLARE v_outcome text; v_retry integer; v_status integer; v_code text; v_refund boolean; v_clear boolean; v_state text;
 BEGIN
  PERFORM sessions.ingest_require_role('bulls96_session_ingest');
  IF jsonb_typeof(p) IS DISTINCT FROM 'object'
@@ -637,7 +639,10 @@ BEGIN
         origin_id = CASE WHEN v_clear THEN NULL ELSE i.origin_id END,
         lease_token = NULL, lease_until = NULL, last_status = v_status, last_code = v_code, updated_at = clock_timestamp()
   WHERE i.event_id = (p->>'eventId')::uuid AND i.lease_token = (p->>'leaseToken')::uuid AND i.state = 'pending';
- RETURN jsonb_build_object('settled', FOUND);
+ IF FOUND THEN RETURN jsonb_build_object('settled', true); END IF;
+ SELECT i.state INTO v_state FROM sessions.session_created_v1_intents AS i WHERE i.event_id = (p->>'eventId')::uuid;
+ RETURN jsonb_build_object('settled', false, 'reason', CASE WHEN v_state IS NULL THEN 'missing' WHEN v_state = 'suppressed' THEN 'suppressed'
+   WHEN v_state <> 'pending' THEN 'settled' ELSE 'lease_lost' END);
 END $settle$;
 
 -- Owner only (granted to no role). Backfills every historical key into the seen fence (stored revisions,

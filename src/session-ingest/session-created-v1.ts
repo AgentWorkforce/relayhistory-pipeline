@@ -217,7 +217,19 @@ function leasedOf(v: unknown): Leased[] {
   });
 }
 
-export interface SenderSummary { claimed: number; delivered: number; retried: number; quarantined: number; tombstoned: number; exhausted: number; witness: "on" | "unavailable" }
+/**
+ * One pass's counts. `refused`: the send happened but the settle was refused (the lease was no longer held: the
+ * intent was suppressed, settled or re-leased meanwhile), so it counts as nothing else and the row is as SQL left it.
+ */
+export interface SenderSummary { claimed: number; delivered: number; retried: number; quarantined: number; tombstoned: number; exhausted: number; refused: number; witness: "on" | "unavailable" }
+
+const SETTLE_REFUSALS: ReadonlySet<unknown> = new Set(["suppressed", "settled", "lease_lost", "missing"]);
+/** settle's answer: true, or the refusal reason. Anything else is a bad result (a failed settle). */
+function settledOf(r: Record<string, unknown>): true | string {
+  if (r.settled === true && Object.keys(r).length === 1) return true;
+  if (r.settled === false && SETTLE_REFUSALS.has(r.reason) && Object.keys(r).length === 2) return r.reason as string;
+  throw new Error("session.created.v1: bad result");
+}
 
 export interface SessionCreatedV1Sender {
   /** One pass: lease due intents and send each once. Never throws (a failed pass is logged and retried later). */
@@ -271,7 +283,7 @@ export function sessionCreatedV1Sender(opts: SenderOptions): SessionCreatedV1Sen
   }
 
   async function pass(): Promise<SenderSummary | undefined> {
-    const summary: SenderSummary = { claimed: 0, delivered: 0, retried: 0, quarantined: 0, tombstoned: 0, exhausted: 0, witness: "on" };
+    const summary: SenderSummary = { claimed: 0, delivered: 0, retried: 0, quarantined: 0, tombstoned: 0, exhausted: 0, refused: 0, witness: "on" };
     if (now() < pausedUntilMs) return summary;
     try {
       const claimed = await sqlCall(opts.run, "session_created_v1_claim", { limit: CLAIM_LIMIT, leaseSeconds: LEASE_S, maxAgeSeconds: MAX_INTENT_AGE_S, reconcileGapSeconds: RECONCILE_GAP_S });
@@ -293,15 +305,24 @@ export function sessionCreatedV1Sender(opts: SenderOptions): SessionCreatedV1Sen
         // Paused (Control refused the credential or route): put the rest back unsent, their attempts refunded.
         const result = paused ?? await send(intent);
         if (result.outcome === "retry" && result.refund) { paused = result; pausedUntilMs = now() + PAUSE_S * 1000; }
+        let settled: true | string;
         try {
-          await sqlCall(opts.run, "session_created_v1_settle", {
+          settled = settledOf(await sqlCall(opts.run, "session_created_v1_settle", {
             eventId: intent.eventId, leaseToken: intent.leaseToken, outcome: result.outcome, status: result.status, code: result.code,
             retryAfterSeconds: result.outcome === "retry" ? result.retryAfterSeconds : null,
             refund: result.outcome === "retry" && result.refund === true,
-          });
+          }));
         } catch (error) {
           // One lost settle never strands the rest of the pass: this intent's lease lapses and it is sent again (same bytes).
           logger.error("session.created.v1 settle failed", { route: "ingest.session_created_v1", outcome: "settle_failed", attempt: intent.attempt, error_name: (error as { name?: string })?.name === "LedgerUnavailableError" ? "LedgerUnavailableError" : "Error" });
+          continue;
+        }
+        if (settled !== true) {
+          // Not delivered, whatever Control answered: the intent is as SQL left it (suppressed, settled elsewhere, or
+          // re-leased), and nothing here counts or logs it as a send.
+          summary.refused++;
+          logger.warn("session.created.v1 settle refused: the lease is no longer held, nothing recorded", { route: "ingest.session_created_v1",
+            outcome: "settle_refused", reason: settled, attempted: result.outcome, attempt: intent.attempt, duration_ms: now() - t0 });
           continue;
         }
         if (result.outcome === "delivered") summary.delivered++;

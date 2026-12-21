@@ -91,6 +91,16 @@ so an erased intent is cleared even then.
 
 Delivery is at least once. The sender posts the persisted bytes and never rebuilds them.
 
+A settle counts only when SQL accepts it. A settle under a lease the sender no longer holds is refused with a
+reason:
+- `suppressed`: erased, ambiguous or contested meanwhile;
+- `settled`: already settled;
+- `lease_lost`: re-leased after expiry;
+- `missing`.
+
+A refused settle is not a delivery, whatever Control answered. The sender counts it as `refused`, logs one
+`settle_refused` warning with that reason, and leaves the intent as SQL left it.
+
 | Control's answer | What the sender does |
 | --- | --- |
 | 2xx | `delivered` |

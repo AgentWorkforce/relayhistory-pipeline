@@ -203,7 +203,7 @@ describe.each(PATHS)("%s admission path", (path) => {
     // What the database holds while the POST is in flight: the envelope is persisted (and committed) before the send.
     let during: Record<string, unknown> | undefined;
     f.ctl.answer(async () => { [during] = await f.rows(); return new Response("{}", { status: 200 }); });
-    expect(await f.pass()).toMatchObject({ claimed: 1, delivered: 1, witness: "on" });
+    expect(await f.pass()).toMatchObject({ claimed: 1, delivered: 1, refused: 0, witness: "on" });
     expect(f.ctl.sent).toHaveLength(1);
     const sent = f.ctl.sent[0]!;
     const row = during!;
@@ -432,10 +432,27 @@ describe.each(PATHS)("%s admission path", (path) => {
     // The sender still holding the old lease settles nothing, whatever it reports.
     for (const outcome of ["delivered", "quarantined", "exhausted"]) {
       const settled = await f.run("SELECT sessions.session_created_v1_settle($1::jsonb) AS r", [JSON.stringify({ eventId: event_id, leaseToken: stale, outcome, status: 200, code: null, retryAfterSeconds: null, refund: false })]);
-      expect(settled.rows[0]!.r).toEqual({ settled: false });
+      expect(settled.rows[0]!.r).toEqual({ settled: false, reason: "suppressed" });
     }
     expect((await f.rows())[0]).toMatchObject({ state: "suppressed", reason: "erased", body: null, org_id: null });
     expect(f.ctl.sent).toHaveLength(0);
+  });
+
+  test("a stale settle is not a delivery: erased mid-send, Control answers 2xx, the settle is refused and nothing counts", async () => {
+    const f = await liveFixture(path);
+    await f.upload([{ record_id: "ss1", session_id: "sess-stale-settle" }]);
+    // While the POST is in flight the session is erased and another claim sweeps it: the sender's lease is gone.
+    f.ctl.answer(async () => {
+      await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'sess-stale-settle')", [TENANT.orgId, TENANT.workspaceId]);
+      await f.run("SELECT sessions.session_created_v1_claim($1::jsonb)", [JSON.stringify({ limit: 10, leaseSeconds: 600, maxAgeSeconds: 604800, reconcileGapSeconds: 900 })]);
+      return new Response("{}", { status: 200 });
+    });
+    expect(await f.pass()).toEqual({ claimed: 1, delivered: 0, retried: 0, quarantined: 0, tombstoned: 0, exhausted: 0, refused: 1, witness: "on" });
+    expect(f.ctl.sent).toHaveLength(1);
+    // As SQL left it: suppressed by the sweep, not delivered; nothing to send again.
+    expect((await f.rows())[0]).toMatchObject({ state: "suppressed", reason: "erased", body: null, org_id: null, canonical_session_id: null, last_status: null });
+    expect(await f.pass()).toMatchObject({ claimed: 0, delivered: 0, refused: 0 });
+    expect(f.ctl.sent).toHaveLength(1);
   });
 
   test("erasure wins before the intent is due again: a retried envelope and a stale lease are cleared at the next claim", async () => {
@@ -455,7 +472,7 @@ describe.each(PATHS)("%s admission path", (path) => {
     expect((await f.rows())[0]).toMatchObject({ state: "suppressed", reason: "erased", body: null, accepted_at: null, org_id: null,
       canonical_session_id: null, creator_user_id: null, origin_id: null, lease_token: null });
     const settled = await f.run("SELECT sessions.session_created_v1_settle($1::jsonb) AS r", [JSON.stringify({ eventId: retried.event_id, leaseToken: stale, outcome: "delivered", status: 200, code: null, retryAfterSeconds: null, refund: false })]);
-    expect(settled.rows[0]!.r).toEqual({ settled: false });
+    expect(settled.rows[0]!.r).toEqual({ settled: false, reason: "suppressed" });
     expect(f.ctl.sent).toHaveLength(1); // only the first, refused, attempt
   });
 
