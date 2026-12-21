@@ -75,7 +75,7 @@ idle time above 10 seconds.
 
 ## When access ends
 
-A stream lasts at most 30 seconds, and a reconnect runs every check again. A client that stops reading
+A stream sends content for at most 30 seconds, counted from when its request was authorized (before the stream reads anything), however slowly it opens and however late the client first reads it; a body first read after that gets only the `end` frame. A reconnect runs every check again. A client that stops reading
 without leaving is ended after 60 seconds: its body errors (so node:http and the Worker runtime drop the
 response; the Worker's wrapper sees the failure even if nothing pulls again, and closes the tenant client once),
 any read the stream is waiting on is aborted, and its slot (with its charge) is given back only once the
@@ -90,7 +90,7 @@ response that makes no progress for 65 seconds. While it is open, the live
 pointer of every machine the content came from, the erasure fences and the operator fence are read again
 right before each frame with content, and every 5 seconds in between. If any of them changed, the frame
 is not sent and the stream ends with a `resync`. A revoked token can stay accepted for as long as its
-introspection is cached (up to 60 seconds) plus one stream, so about 90 seconds at worst.
+introspection is cached (up to 60 seconds) plus one stream's 30 seconds from authorization, so about 90 seconds at worst. The per-frame checks cover erasure and the operator fence, not the bearer: within a stream, the bearer is the one checked when it was authorized.
 
 ## Long sessions
 

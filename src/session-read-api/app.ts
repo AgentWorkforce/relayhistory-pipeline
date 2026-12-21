@@ -1278,6 +1278,8 @@ export function createReadApi(deps: ReadApiDeps) {
   });
 
   app.get("/v1/sessions/:sessionId/live", async (c) => {
+    // The bearer was verified before this handler: the stream's time runs from here, before any I/O.
+    const authorizedAt = Date.now();
     let release: LiveLease | null = null;
     const closed = new AbortController();
     try {
@@ -1347,7 +1349,7 @@ export function createReadApi(deps: ReadApiDeps) {
         log({ route: "/v1/sessions/:sessionId/live", reason: `live_${stats.reason}`, duration_ms: Date.now() - opened, frames: stats.frames, events: stats.events,
           ...(lag.length ? { live_lag_p50_ms: lag[Math.floor((lag.length - 1) / 2)], live_lag_max_ms: lag[lag.length - 1] } : {}), correlation_id: correlationId });
       };
-      const body = liveBody(liveFrames({ tail, identity: key, cursor, allowed, signal: closed.signal }, first, stats), close, () => closed.abort());
+      const body = liveBody(liveFrames({ tail, identity: key, cursor, allowed, signal: closed.signal, authorizedAt }, first, stats), close, () => closed.abort());
       return c.body(body, 200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         // Proxies must not collect frames before passing them on.

@@ -1,5 +1,5 @@
 /** GET /v1/sessions/:id/live over chunks and manifests the real ingest writer stored (fs object store). */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { request as httpRequest } from "node:http";
 import { zstdDecompressSync } from "node:zlib";
 import type { AddressInfo } from "node:net";
@@ -585,7 +585,7 @@ describe("LiveTail", () => {
 
 describe("liveFrames", () => {
   const collect = async (f: Awaited<ReturnType<typeof fixture>>, step: (n: number) => Promise<void> | void, allowed = async () => true,
-    over: { maxMs?: number; refreshMs?: number; cursor?: string; now?: () => number } = {}) => {
+    over: { maxMs?: number; refreshMs?: number; cursor?: string; now?: () => number; authorizedAt?: number } = {}) => {
     const { tail, first } = await opened(f, over.cursor);
     const stats: LiveStats = { frames: 0, events: 0, lagMs: [], reason: "closed" };
     const out: string[] = [];
@@ -597,6 +597,26 @@ describe("liveFrames", () => {
     return { out, stats };
   };
 
+  test("time runs from authorization: a body first pulled after it gets only the end frame", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const clock = 1_000_000;
+    // Authorized 35 s ago with a 30 s stream: the first pull comes after the window, before the 60 s stall cutoff.
+    const { out, stats } = await collect(f, () => {}, async () => true, { maxMs: 30_000, now: () => clock, authorizedAt: clock - 35_000 });
+    expect(out).toEqual([`event: end\ndata: {"reason":"renew"}\n\n`]);
+    expect(stats.events).toBe(0);
+  });
+  test("time runs from authorization: a slow open leaves only what is left of the window", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    let clock = 1_000_000;
+    // 25 s of the 30 s went on authorizing and opening; the snapshot fits, the next 6 s do not.
+    const { out } = await collect(f, async (n) => { if (n === 2) { clock += 6_000; await f.put("r2", "too late"); } },
+      async () => true, { maxMs: 30_000, refreshMs: 1e9, now: () => clock, authorizedAt: clock - 25_000 });
+    expect(out.join("")).toContain("one");
+    expect(out.join("")).not.toContain("too late");
+    expect(out.at(-1)!.startsWith("event: end")).toBe(true);
+  });
   test("ready, snapshot, live activity, then an end frame whose cursor resumes", async () => {
     const f = await fixture();
     await f.put("r1", "one"); await f.index();
@@ -828,6 +848,24 @@ describe("GET /v1/sessions/:id/live", () => {
     f.state.fenced = true; expect(await status()).toBe(404); f.state.fenced = false;
     f.state.erased = true; expect(await status()).toBe(404); f.state.erased = false;
     f.state.pointers = []; expect(await status()).toBe(404);
+  });
+
+  test("the route anchors the stream to authorization: an open that takes the whole window sends no content", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const real = Date.now;
+    let skew = 0;
+    const clock = spyOn(Date, "now").mockImplementation(() => real() + skew);
+    try {
+      const tail = () => {
+        const t = f.tail(), open = t.open.bind(t);
+        t.open = async (...args: Parameters<typeof open>) => { const out = await open(...args); skew = 31_000; return out; };
+        return t;
+      };
+      const res = await app(f, { live: { tail, slots: new LiveSlots(10, 1) } }).api.request(path, auth);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe(`event: end\ndata: {"reason":"renew"}\n\n`);
+    } finally { clock.mockRestore(); }
   });
 
   test("over real HTTP: activity arrives while connected, and a client that leaves frees its slot", async () => {

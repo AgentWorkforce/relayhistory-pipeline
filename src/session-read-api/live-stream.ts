@@ -11,8 +11,9 @@
  * the first advance carried the whole session; otherwise older events come from
  * /events, and the client merges the two by the same key.
  *
- * A stream is short (LIVE_MAX_MS): reconnecting runs the whole bearer, workspace
- * and proxy visibility check again, so no grant outlives it by more than that.
+ * A stream is short (LIVE_MAX_MS, counted from the request's authorization, not the first pull):
+ * reconnecting runs the whole bearer, workspace and proxy visibility check again, so no grant
+ * outlives it by more than that.
  * Within it, the live pointer of every source, the erasure fences and the operator
  * fence are read again right before each content frame, after its objects were read.
  */
@@ -44,6 +45,12 @@ export interface LiveStreamOptions {
   refreshMs?: number;
   pollMs?: (quietMs: number) => number;
   now?: () => number;
+  /**
+   * When the request was authorized (the route's clock, taken before any I/O). The stream's time runs from
+   * here, not from the client's first pull: a body pulled late, or an open that read slowly, never extends
+   * how long content can flow after the bearer and visibility checks. Defaults to the first pull.
+   */
+  authorizedAt?: number;
 }
 
 /** What the request line records: counts and timings only. */
@@ -77,7 +84,7 @@ function* frames(advance: LiveAdvance, cursor: string): Generator<string> {
 export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance, stats: LiveStats): AsyncGenerator<string> {
   const { tail, identity, signal } = options;
   const now = options.now ?? Date.now, pollMs = options.pollMs ?? livePollMs;
-  const opened = now(), refreshMs = options.refreshMs ?? LIVE_REFRESH_MS;
+  const opened = options.authorizedAt ?? now(), refreshMs = options.refreshMs ?? LIVE_REFRESH_MS;
   // Quiet since the session last moved, not since this stream opened: a stream is shorter than the first slow-down.
   let movedAt = first.storedAtMs === null ? opened : Math.min(opened, first.storedAtMs), refreshedAt = opened, sentAt = opened;
   const deadline = () => AbortSignal.any([signal, AbortSignal.timeout(READ_MS)]);
@@ -106,6 +113,8 @@ export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance
   };
   const renew = () => { stats.reason = "renew"; return frame("end", { reason: "renew", ...(given === undefined ? {} : { cursor: given }) }); };
   try {
+    // A body first pulled after its time has run gives nothing but the end frame.
+    if (now() - opened >= maxMs) { yield renew(); return; }
     yield frame("ready", { sessionId: identity.sessionId, source: identity.source, complete: tail.complete });
     // The opening snapshot's age says nothing about latency: it is as old as the session's last activity.
     if (!(yield* emit({ ...first, storedAtMs: options.cursor === undefined ? null : first.storedAtMs }))) {
