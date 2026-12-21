@@ -48,6 +48,9 @@ CREATE TABLE sessions.session_created_v1_state (
   history_complete_at timestamptz,
   backfilled bigint CHECK (backfilled IS NULL OR backfilled >= 0),
   sender_heartbeat_at timestamptz,
+  -- The claim's erase sweep resumes after this event_id (NULL: from the start). A round robin, so every intent that
+  -- still holds raw ids is rechecked within a bounded number of claims, witness or not.
+  erase_cursor uuid,
   CHECK ((history_complete_at IS NULL) = (backfilled IS NULL))
 );
 INSERT INTO sessions.session_created_v1_state(singleton) VALUES (true);
@@ -107,8 +110,9 @@ CREATE INDEX session_created_v1_intents_id ON sessions.session_created_v1_intent
   WHERE state = 'pending';
 CREATE INDEX session_created_v1_intents_origin ON sessions.session_created_v1_intents (origin_digest)
   WHERE state = 'pending';
-CREATE INDEX session_created_v1_intents_retained ON sessions.session_created_v1_intents (updated_at, event_id)
-  WHERE state IN ('quarantined','exhausted') AND org_id IS NOT NULL;
+-- Every intent that still holds raw ids: the claim's erase sweep walks it in event_id order.
+CREATE INDEX session_created_v1_intents_identified ON sessions.session_created_v1_intents (event_id)
+  WHERE state IN ('pending','quarantined','exhausted') AND org_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS session_created_v1_ownership_session
   ON sessions.ingest_session_ownership (org_id, workspace_id, source, session_id);
 
@@ -454,8 +458,11 @@ END $witness$;
 -- The sender's lease. p = {limit 1..50, leaseSeconds 5..900, maxAgeSeconds 60..2592000, reconcileGapSeconds
 -- 60..86400}. First the heartbeat: when the previous claim is older than reconcileGapSeconds (every sender was
 -- off: a disabled era), every pending intent minted before that gap ended is retired (exhausted, reason
--- reconcile), never sent on restart. Then the scrub (witness or not): a retained (quarantined or exhausted) intent
--- that was erased keeps only its digests. Then, without a commit witness, nothing. Then for each due pending
+-- reconcile), never sent on restart. Then the erase sweep, witness or not: a bounded round robin (at most 4 * limit
+-- intents per claim, resuming at session_created_v1_state.erase_cursor) over every intent that still holds raw ids.
+-- An erased pending intent, due or not, leased or not, is suppressed: raw ids, envelope and lease cleared, so it is
+-- never sent and a sender still holding its old lease settles nothing. An erased retained (quarantined or exhausted)
+-- intent keeps its state for reconciliation and only its digests. Then, without a commit witness, nothing. Then for each due pending
 -- intent: suppress it if erased since minting or ambiguous now, or, before its first send, if it is contested
 -- (session_created_v1_contested); retire it past maxAgeSeconds (exhausted, reason expired); otherwise finalize
 -- its accepted_at from the witness and persist its exact envelope (once), then lease it. An intent whose witness is missing is
@@ -465,7 +472,8 @@ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 DECLARE
  v_limit integer; v_lease integer; v_age integer; v_gap integer; r sessions.session_created_v1_intents%ROWTYPE;
  v_ts timestamptz; v_body text; v_token uuid; v_out jsonb := '[]'::jsonb; v_attempt integer; v_prev timestamptz;
- v_reconciled integer := 0;
+ v_reconciled integer := 0; v_cursor uuid; v_scan integer; v_swept integer := 0; v_last uuid;
+ e record;
 BEGIN
  PERFORM sessions.ingest_require_role('bulls96_session_ingest');
  IF jsonb_typeof(p) IS DISTINCT FROM 'object'
@@ -481,7 +489,7 @@ BEGIN
    OR v_gap NOT BETWEEN 60 AND 86400 THEN
   RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'session.created.v1: claim input is out of range';
  END IF;
- SELECT sender_heartbeat_at INTO v_prev FROM sessions.session_created_v1_state WHERE singleton FOR UPDATE;
+ SELECT sender_heartbeat_at, erase_cursor INTO v_prev, v_cursor FROM sessions.session_created_v1_state WHERE singleton FOR UPDATE;
  UPDATE sessions.session_created_v1_state SET sender_heartbeat_at = clock_timestamp() WHERE singleton;
  IF v_prev IS NOT NULL AND v_prev < clock_timestamp() - make_interval(secs => v_gap) THEN
   -- Only what was minted before the gap ended: an intent a restarting process minted just now is not of that era.
@@ -490,14 +498,33 @@ BEGIN
    WHERE state = 'pending' AND created_at <= v_prev + make_interval(secs => v_gap);
   GET DIAGNOSTICS v_reconciled = ROW_COUNT;
  END IF;
- -- Retained intents keep their raw ids for reconciliation, until the session or its creator is erased.
- UPDATE sessions.session_created_v1_intents AS i
-    SET body = NULL, org_id = NULL, workspace_id = NULL, harness = NULL, canonical_session_id = NULL,
-        creator_user_id = NULL, origin_id = NULL, last_code = 'erased', updated_at = clock_timestamp()
-  WHERE i.event_id IN (SELECT j.event_id FROM sessions.session_created_v1_intents AS j
-     WHERE j.state IN ('quarantined','exhausted') AND j.org_id IS NOT NULL
-       AND sessions.session_created_v1_erased(j.org_id, j.workspace_id, j.harness, j.canonical_session_id, j.creator_user_id, j.created_at)
-     ORDER BY j.updated_at, j.event_id LIMIT v_limit FOR UPDATE SKIP LOCKED);
+ -- Erasure wins whether or not a witness is available (the early return below must never strand an erased
+ -- pending intent with its raw ids and a persisted envelope). Retained intents keep their raw ids for
+ -- reconciliation only until the session or its creator is erased. Rows another transaction holds are skipped and
+ -- come round again.
+ v_scan := v_limit * 4;
+ FOR e IN
+  SELECT j.event_id, j.state, j.org_id, j.workspace_id, j.harness, j.canonical_session_id, j.creator_user_id, j.created_at
+    FROM sessions.session_created_v1_intents AS j
+   WHERE j.state IN ('pending','quarantined','exhausted') AND j.org_id IS NOT NULL
+     AND (v_cursor IS NULL OR j.event_id > v_cursor)
+   ORDER BY j.event_id
+   LIMIT v_scan
+   FOR UPDATE SKIP LOCKED
+ LOOP
+  v_swept := v_swept + 1; v_last := e.event_id;
+  CONTINUE WHEN NOT sessions.session_created_v1_erased(e.org_id, e.workspace_id, e.harness, e.canonical_session_id, e.creator_user_id, e.created_at);
+  IF e.state = 'pending' THEN
+   PERFORM sessions.session_created_v1_suppress(e.event_id, 'erased');
+  ELSE
+   UPDATE sessions.session_created_v1_intents
+      SET body = NULL, org_id = NULL, workspace_id = NULL, harness = NULL, canonical_session_id = NULL,
+          creator_user_id = NULL, origin_id = NULL, last_code = 'erased', updated_at = clock_timestamp()
+    WHERE event_id = e.event_id;
+  END IF;
+ END LOOP;
+ -- A short page means the end was reached: the next claim starts over.
+ UPDATE sessions.session_created_v1_state SET erase_cursor = CASE WHEN v_swept < v_scan THEN NULL ELSE v_last END WHERE singleton;
  IF current_setting('track_commit_timestamp') IS DISTINCT FROM 'on' THEN
   RETURN jsonb_build_object('witness', 'unavailable', 'reconciled', v_reconciled, 'intents', '[]'::jsonb);
  END IF;

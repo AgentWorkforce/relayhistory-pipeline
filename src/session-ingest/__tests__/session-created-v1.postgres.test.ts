@@ -11,6 +11,10 @@
  *       revision, against a minting commit that arrives in between. The minting entry waits on the fence before
  *       it claims any seen fence, so the writer's trigger never waits on it (no 40P01), and the session the
  *       writer stored first is not new to the minting commit.
+ *   R6  erasure racing a sender that still holds a lease (with a persisted envelope): the stale settle and the
+ *       claim's erase sweep run at once. Whichever goes first, the intent ends suppressed with every raw id and
+ *       its envelope cleared, the stale lease settles nothing afterwards, and a row the sweep skips (locked) is
+ *       reached by the next claim. With or without the commit witness.
  * Each run creates and drops its own database.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -210,5 +214,68 @@ describe.skipIf(!url)("20261221120000 session.created.v1 minting under concurren
     // x was the writer's first: not new to the minting commit. y was new: one intent.
     expect(await intents("r5-x")).toEqual([]);
     expect(await intents("r5-y")).toEqual([{ state: "pending", reason: null, creator_user_id: who.userId }]);
+  });
+
+  test("R6: erasure racing a stale lease's settle: suppressed, ids and envelope cleared, the lease settles nothing", async () => {
+    const up = edge(ENABLED, scratch.store);
+    const who = { userId: "user-r6" };
+    // Earlier races' intents are retired so the sweep's first page reaches this one.
+    await pool.query("UPDATE sessions.session_created_v1_intents SET state = 'exhausted', reason = 'reconcile', lease_token = NULL, lease_until = NULL WHERE state = 'pending'");
+    const claim = () => run("SELECT sessions.session_created_v1_claim($1::jsonb) AS r", [JSON.stringify({ limit: 50, leaseSeconds: 600, maxAgeSeconds: 604800, reconcileGapSeconds: 900 })]);
+    const settle = (eventId: string, leaseToken: string, outcome: string) => run("SELECT sessions.session_created_v1_settle($1::jsonb) AS r",
+      [JSON.stringify({ eventId, leaseToken, outcome, status: outcome === "retry" ? 503 : 200, code: null, retryAfterSeconds: outcome === "retry" ? 30 : null, refund: false })])
+      .then((x) => (x.rows[0] as { r: { settled: boolean } }).r.settled);
+    const row = async (session: string) => (await pool.query(`SELECT event_id::text, state, reason, body, accepted_at, org_id, workspace_id, harness, canonical_session_id, creator_user_id, origin_id, lease_token
+      FROM sessions.session_created_v1_intents WHERE id_digest = sessions.session_created_v1_id_digest($1)`, [session])).rows[0];
+    const cleared = { state: "suppressed", reason: "erased", body: null, accepted_at: null, org_id: null, workspace_id: null, harness: null,
+      canonical_session_id: null, creator_user_id: null, origin_id: null, lease_token: null };
+    let settledFirst = 0;
+    for (let round = 0; round < 40; round++) {
+      const session = `r6-${round}`;
+      expect(await up([{ record_id: `${session}-1`, session_id: session }], `r6-o${round}`, `r6-b${round}`, who)).toBe(200);
+      const minted = await row(session);
+      expect(minted).toMatchObject({ state: "pending" });
+      // A sender leased and built it, and is about to settle (delivered or retry) under that lease.
+      const stale = crypto.randomUUID();
+      await pool.query(`UPDATE sessions.session_created_v1_intents SET accepted_at = clock_timestamp(), body = '{"prior":"envelope"}',
+        lease_token = $2, lease_until = clock_timestamp() + interval '10 minutes', attempts = 1 WHERE event_id = $1::uuid`, [minted.event_id, stale]);
+      await pool.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', $3)", [TENANT.orgId, TENANT.workspaceId, session]);
+      // Issued in alternating order, so both interleavings occur.
+      const outcome = round % 4 < 2 ? "retry" : "delivered";
+      const settled = round % 2
+        ? (await Promise.all([settle(minted.event_id, stale, outcome), claim()]))[0]
+        : (await Promise.all([claim(), settle(minted.event_id, stale, outcome)]))[1];
+      if (settled) settledFirst++;
+      // A row the sweep skipped (locked by the settle) is reached by the next claim.
+      await claim();
+      const after = await row(session);
+      // A delivered settle that won the race already cleared the ids (Control fences the rest); otherwise erasure wins.
+      if (after.state === "delivered") expect(after).toMatchObject({ body: null, org_id: null, canonical_session_id: null, creator_user_id: null, origin_id: null });
+      else expect(after).toMatchObject(cleared);
+      expect(await settle(minted.event_id, stale, "delivered")).toBe(false);
+      expect(await row(session)).toEqual(after);
+    }
+    // Both interleavings happened: the stale settle first (then the sweep), and the sweep first (the settle refused).
+    expect(settledFirst).toBeGreaterThan(0);
+    expect(settledFirst).toBeLessThan(40);
+    expect(errors.filter((e) => e === "40P01" || e === "55P03")).toEqual([]);
+  });
+
+  test("R6b: a row another transaction holds is skipped without waiting, then suppressed by the next claim", async () => {
+    const up = edge(ENABLED, scratch.store);
+    const who = { userId: "user-r6b" };
+    await pool.query("UPDATE sessions.session_created_v1_intents SET state = 'exhausted', reason = 'reconcile', lease_token = NULL, lease_until = NULL WHERE state = 'pending'");
+    expect(await up([{ record_id: "r6b-1", session_id: "r6b" }], "r6b-o", "r6b-b", who)).toBe(200);
+    await pool.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'r6b')", [TENANT.orgId, TENANT.workspaceId]);
+    const lock = await held("SELECT 1 FROM sessions.session_created_v1_intents WHERE id_digest = sessions.session_created_v1_id_digest('r6b') FOR UPDATE", [], false);
+    expect(await lock.done).toEqual({ ok: true });
+    const claim = () => run("SELECT sessions.session_created_v1_claim($1::jsonb) AS r", [JSON.stringify({ limit: 50, leaseSeconds: 600, maxAgeSeconds: 604800, reconcileGapSeconds: 900 })]);
+    const t0 = Date.now();
+    await claim();
+    expect(Date.now() - t0).toBeLessThan(5000);
+    expect(await intents("r6b")).toEqual([{ state: "pending", reason: null, creator_user_id: who.userId }]);
+    await lock.end("ROLLBACK");
+    await claim();
+    expect(await intents("r6b")).toEqual([{ state: "suppressed", reason: "erased", creator_user_id: null }]);
   });
 });

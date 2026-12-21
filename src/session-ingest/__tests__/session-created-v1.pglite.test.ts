@@ -415,6 +415,50 @@ describe.each(PATHS)("%s admission path", (path) => {
     expect((await f.rows())[0]).toMatchObject({ state: "pending", body: null, accepted_at: null, attempts: 0 });
   });
 
+  test("erasure wins without a witness: a pending intent's ids, prior envelope and stale lease are cleared, nothing is sent", async () => {
+    const f = await liveFixture(path, { witness: false });
+    await f.upload([{ record_id: "nw1", session_id: "sess-erased-no-witness" }]);
+    // As if a sender had leased and built it while the witness was on: a persisted envelope and a lease still held.
+    const stale = crypto.randomUUID();
+    await f.db.query(`UPDATE sessions.session_created_v1_intents SET accepted_at = clock_timestamp(), body = '{"prior":"envelope"}',
+      lease_token = $1, lease_until = clock_timestamp() + interval '10 minutes', attempts = 1`, [stale]);
+    const [{ event_id }] = await f.rows() as [{ event_id: string }];
+    await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'sess-erased-no-witness')", [TENANT.orgId, TENANT.workspaceId]);
+    // A continuous heartbeat: claim after claim, the witness never returns, and the erasure still wins.
+    expect(await f.pass()).toMatchObject({ witness: "unavailable", claimed: 0 });
+    expect(await f.pass()).toMatchObject({ witness: "unavailable", claimed: 0 });
+    expect((await f.rows())[0]).toMatchObject({ state: "suppressed", reason: "erased", body: null, accepted_at: null, org_id: null, workspace_id: null,
+      harness: null, canonical_session_id: null, creator_user_id: null, origin_id: null, lease_token: null, lease_until: null });
+    // The sender still holding the old lease settles nothing, whatever it reports.
+    for (const outcome of ["delivered", "quarantined", "exhausted"]) {
+      const settled = await f.run("SELECT sessions.session_created_v1_settle($1::jsonb) AS r", [JSON.stringify({ eventId: event_id, leaseToken: stale, outcome, status: 200, code: null, retryAfterSeconds: null, refund: false })]);
+      expect(settled.rows[0]!.r).toEqual({ settled: false });
+    }
+    expect((await f.rows())[0]).toMatchObject({ state: "suppressed", reason: "erased", body: null, org_id: null });
+    expect(f.ctl.sent).toHaveLength(0);
+  });
+
+  test("erasure wins before the intent is due again: a retried envelope and a stale lease are cleared at the next claim", async () => {
+    const f = await liveFixture(path);
+    await f.upload([{ record_id: "nd1", session_id: "sess-erased-backoff" }]);
+    f.ctl.answer(() => new Response("{}", { status: 503 }));
+    expect(await f.pass()).toMatchObject({ claimed: 1, retried: 1 });
+    const [retried] = await f.rows() as [Record<string, unknown>];
+    expect(retried).toMatchObject({ state: "pending", attempts: 1 });
+    expect(retried.body).toBeTruthy();
+    expect(new Date(String(retried.next_attempt_at)).getTime()).toBeGreaterThan(Date.now());
+    const stale = crypto.randomUUID();
+    await f.db.query("UPDATE sessions.session_created_v1_intents SET lease_token = $1, lease_until = clock_timestamp() + interval '10 minutes'", [stale]);
+    await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'sess-erased-backoff')", [TENANT.orgId, TENANT.workspaceId]);
+    // Not due and leased, so the send loop would not look at it yet: the sweep suppresses it anyway.
+    expect(await f.pass()).toMatchObject({ witness: "on", claimed: 0 });
+    expect((await f.rows())[0]).toMatchObject({ state: "suppressed", reason: "erased", body: null, accepted_at: null, org_id: null,
+      canonical_session_id: null, creator_user_id: null, origin_id: null, lease_token: null });
+    const settled = await f.run("SELECT sessions.session_created_v1_settle($1::jsonb) AS r", [JSON.stringify({ eventId: retried.event_id, leaseToken: stale, outcome: "delivered", status: 200, code: null, retryAfterSeconds: null, refund: false })]);
+    expect(settled.rows[0]!.r).toEqual({ settled: false });
+    expect(f.ctl.sent).toHaveLength(1); // only the first, refused, attempt
+  });
+
   test("matrix 6: erasure racing delivery wins; reuse never shares; an ambiguous creator or a conflicting tenant stays private", async () => {
     const f = await liveFixture(path);
     // Erased after minting, before the send: suppressed, every raw id cleared, nothing sent.
@@ -678,6 +722,36 @@ describe.each(PATHS)("%s admission path, production provenance: no live intent",
     expect(f.sources.length).toBe(mid);
     expect(await f.rows()).toHaveLength(0);
     await live.close();
+  });
+});
+
+describe("the claim's erase sweep", () => {
+  test("is bounded per claim and round robin: every erased intent is cleared within a bounded number of claims, witness or not", async () => {
+    const f = await liveFixture("direct", { witness: false });
+    const N = 30;
+    await f.upload(Array.from({ length: N }, (_, i) => ({ record_id: `sw-${i}`, session_id: `sess-sweep-${i}` })), { batch_id: "b-sweep" });
+    expect(await f.rows()).toHaveLength(N);
+    for (let i = 0; i < N; i += 2)
+      await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', $3)", [TENANT.orgId, TENANT.workspaceId, `sess-sweep-${i}`]);
+    const claim = async () => (await f.run("SELECT sessions.session_created_v1_claim($1::jsonb) AS r",
+      [JSON.stringify({ limit: 1, leaseSeconds: 600, maxAgeSeconds: 604800, reconcileGapSeconds: 900 })])).rows[0]!.r;
+    const suppressed = async () => (await f.rows()).filter((r) => r.state === "suppressed").length;
+    // limit 1: at most 4 intents examined per claim.
+    for (let k = 1; k <= Math.ceil(N / 4); k++) {
+      expect(await claim()).toMatchObject({ witness: "unavailable", intents: [] });
+      expect(await suppressed()).toBeLessThanOrEqual(4 * k);
+    }
+    expect(await suppressed()).toBe(N / 2);
+    for (const r of await f.rows()) {
+      if (r.state === "suppressed") expect(r).toMatchObject({ reason: "erased", org_id: null, canonical_session_id: null, body: null });
+      else expect(r).toMatchObject({ state: "pending", org_id: TENANT.orgId });
+    }
+    // The cursor wraps: an intent erased after the sweep passed it is reached again within one more round.
+    await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'sess-sweep-1')", [TENANT.orgId, TENANT.workspaceId]);
+    let rounds = 0;
+    while ((await suppressed()) < N / 2 + 1 && rounds < Math.ceil(N / 4) + 2) { await claim(); rounds++; }
+    expect(await suppressed()).toBe(N / 2 + 1);
+    expect(f.ctl.sent).toHaveLength(0);
   });
 });
 

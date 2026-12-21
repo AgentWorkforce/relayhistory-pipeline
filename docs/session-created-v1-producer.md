@@ -48,6 +48,14 @@ activates delivery, applies a migration, or provisions a credential.
     envelope bytes, and its transaction commits before the POST. A delivered or tombstoned intent keeps only its
     digests. A quarantined or exhausted one keeps its ids and bytes for reconciliation until its session or
     creator is erased.
+    Every claim also runs an erase sweep first, whether or not the witness is available. It is a bounded round
+    robin: at most 4 x limit intents (40 for the sender's limit of 10) per claim, resuming at
+    `session_created_v1_state.erase_cursor`, over every intent that still holds raw ids. An erased pending
+    intent is suppressed, due or not, leased or not: its raw ids, envelope and lease are cleared, so it is never
+    sent and a sender still holding the old lease settles nothing (settle needs the lease and a pending state).
+    An erased retained intent keeps its state and only its digests. Rows another transaction holds are skipped
+    without waiting and are reached in a later round. With N intents holding ids, an erasure is acted on within
+    about N / 40 + 1 claims, at the sender's 5 s poll.
   - `session_created_v1_cutover()`: owner only. It backfills historical keys (stored revisions, claims,
     deselections, erase fences, and the session index with its aliases), then marks history complete. The
     migration's own `CREATE TRIGGER` is the gap-free watermark.
@@ -67,7 +75,8 @@ If the producer is enabled but the URL or secret is unset or malformed, it is a 
 `Idempotency-Key` is the event_id.
 
 The database also needs `track_commit_timestamp=on`, which is a server parameter and needs a restart. Without it,
-intents are minted but never sent, and the sender logs `witness_unavailable` once.
+intents are minted but never sent, and the sender logs `witness_unavailable` once. The erase sweep still runs,
+so an erased intent is cleared even then.
 
 ## Delivery
 
@@ -195,8 +204,10 @@ first. The migration adopts it (`IF NOT EXISTS`) instead of building it under a 
 - The cutover backfill is one statement and one jsonb array of every historical key. On a large history (millions
   of keys) it can fail, closed, and needs paging first. It also does not read staged (buffered) acceptance: a
   self-host on the canonical SQL ledger has none, and buffered acceptance never mints.
-- Erase flows do not touch the intents table. The sender's claim scrubs erased retained intents, so with the
-  producer disabled they keep their raw ids until it runs again or the rows are reconciled.
+- Erase flows do not touch the intents table. The sender's claim sweeps erased intents (pending or retained),
+  so with the producer disabled they keep their raw ids until it runs again or the rows are reconciled.
+- Without the witness, pending intents that are not erased are never sent or aged out. They keep their raw
+  ids until the witness returns (then the 7-day age bound applies) or a disabled-era gap retires them.
 - A fence is claimed for every key a batch names, even one the commit stores nothing for (for example an
   invalidated commit). That session then stays private for ever: it fails closed.
 - The seen fence is a global row per id. Plain writers for two users touching the same two never-seen ids in
