@@ -27,10 +27,14 @@ There is no generation in v1. Reuse stays private.
 ## Wire contract proposed for review
 
 One JSON object per HTTPS POST to the staging Control service at
-/internal/v1/events/session-created. Require mutual TLS with a dedicated
-staging Pipeline publisher identity allowlisted by Control, validate the
-server identity and reject other environments. No user credentials.
-Control and Infra must confirm the service address and trust binding before use.
+/internal/v1/events/session-created. Validate the server certificate and pin the configured service origin.
+Reject redirects. For staging only, Control may authenticate a dedicated,
+rotatable bearer scoped to this route and environment. Require the
+Authorization header, reject missing or invalid credentials before processing,
+and never log the header or persist it in the ledger. Use approved runtime
+secret injection only. No shared or user credential and no fallback on failure.
+Ingress mTLS requires a separate identity binding. This proposal grants no
+authority to provision credentials or activate delivery.
 
 | Required field | Type and meaning |
 | --- | --- |
@@ -41,6 +45,13 @@ Control and Infra must confirm the service address and trust binding before use.
 | attribution | verified or unknown. Require verified sole creator evidence for verified, otherwise null creator and unknown |
 | source | live, replay, reconstruction, legacy_replay or unknown. Only original trusted live acceptance is eligible |
 | accepted_at | RFC 3339 UTC string from the authoritative final transaction commit |
+
+Use the Control user ID for creator_user_id and the Control workspace ID
+from the upload claim for workspace_id. canonical_session_id must equal the
+exact Relaygate upload ID. Relaygate keys access by that ID alone. Ambiguous
+aliases or conflicting bindings across harnesses or tenants must stay private.
+Test each mismatched ID independently on both paths, including a same-ID
+cross-harness collision. Assert no audience grant.
 
 No transcript, titles or raw aliases. Reject malformed fields and conflicting
 identities. A batch uploader alone cannot prove the creator. Use a durable
@@ -55,7 +66,11 @@ Deliver at least once from committed intents only. Persist the exact envelope
 before first send. Use event_id as Idempotency-Key and retry the identical
 body after timeout, 429 or 5xx with bounded exponential backoff and jitter.
 A 2xx means Control durably committed its decision or recognized an identical
-duplicate. Conflicts and permanent rejection quarantine the intent for review.
+duplicate. The ACK covers both claim and decision commits, not the later Relaygate
+write or proof, which Control recovers. Quarantine 409 key_claimed (new ID
+for an existing key), 409 event_mismatch (changed body for the same ID)
+and 422 malformed bodies without retry. Test each response. A downstream
+409 tombstoned leaves the audience private even after a successful ACK.
 Bound attempts and retain exhausted intents for reconciliation. Never regenerate
 identity, source or commit time. Disable sending on rollback, preserve fences
 and reconcile outstanding intents before resuming. Do not publish disabled-era
