@@ -312,6 +312,13 @@ export interface StagedReconcile {
    * start a fresh one. Absent: one per StagedReconcile object.
    */
   refusals?: StagedRefusals;
+  /**
+   * CONSUMER_SEARCH_LANES only (the self-host consumer sets it): a staged run refused by a size budget that the same
+   * source always meets again (a read budget or the keyed-records cap, never the deadline) is cached in `refusals`
+   * like the G2 refusal, so the large-scope lane does not re-read a session it cannot index on every re-send. Any
+   * new upload changes the source stamp, so the scope is judged again. Absent: only the G2 refusal is cached.
+   */
+  cacheSizeRefusals?: boolean;
 }
 
 /**
@@ -1015,6 +1022,8 @@ function decodeScanCursor(cursor: string | null): { page: number; after?: Search
 }
 
 const STAGED_BUDGETS = new Set<string>([STREAM_READ_BYTES_BUDGET, STREAM_READ_EVENTS_BUDGET, STREAM_DEADLINE, STREAM_KEYED_RECORDS_CAP]);
+/** The staged budgets the same source always meets again (StagedReconcile.cacheSizeRefusals): not the deadline. */
+const STAGED_SIZE_REFUSALS = new Set<string>([STREAM_READ_BYTES_BUDGET, STREAM_READ_EVENTS_BUDGET, STREAM_KEYED_RECORDS_CAP]);
 
 /**
  * SEARCH_INDEX_STAGED_RECONCILE_ENABLED=true, adapter binding: the streamed reconcile of a scope
@@ -1160,6 +1169,8 @@ async function stagedSearchScopeRun(
     // run's pass did. Equivalent, except while a peer holds a live lease on the run: the old path then
     // answered staged_run_leased and wrote nothing; this one marks the scope owing (the peer's final step
     // records it current again).
+    // A cached size refusal answers exactly as the refused run did.
+    if (STAGED_SIZE_REFUSALS.has(refused)) return owing(["scope_too_large", refused], true);
     return owing([refused], false);
   }
   let deterministicAbandon = false;
@@ -1219,9 +1230,15 @@ async function stagedSearchScopeRun(
       const [reason] = outcome.reasons;
       if (reason === "source_incomplete") {
         const r = read!;
+        // The read itself refused the scope by a size budget (the keyed-records cap, a per-pass read budget).
+        const sized = r.partial && r.reasons.length === 2 && r.reasons[0] === "scope_too_large" ? r.reasons[1]! : undefined;
+        if (staged.cacheSizeRefusals && sized !== undefined && STAGED_SIZE_REFUSALS.has(sized)) refusals.set(refusalKey, refusalStamp, sized, nowMs);
         return owing(r.reasons.length ? r.reasons : ["canonical_metadata_incomplete"], r.partial);
       }
-      if (reason && STAGED_BUDGETS.has(reason)) return owing(["scope_too_large", reason], true);
+      if (reason && STAGED_BUDGETS.has(reason)) {
+        if (staged.cacheSizeRefusals && STAGED_SIZE_REFUSALS.has(reason)) refusals.set(refusalKey, refusalStamp, reason, nowMs);
+        return owing(["scope_too_large", reason], true);
+      }
       // A deterministic size refusal (a chunk, or the run's record bytes): the next pass of the same
       // source skips the claim and the read until it expires (StagedRefusals).
       if (reason === OUTPUT_FACTS_CHUNK_UNSTAGEABLE && deterministicAbandon) refusals.set(refusalKey, refusalStamp, reason, nowMs);

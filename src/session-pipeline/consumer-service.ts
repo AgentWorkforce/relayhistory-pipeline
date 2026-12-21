@@ -91,6 +91,14 @@ import {
  */
 export type WriterProjectionState = SearchProjectionState & { ensureSchema(owner: SqlExecutor): Promise<void> };
 
+/**
+ * CONSUMER_SEARCH_LANES: the large-scope lane's pacing (shared/manifest-advance.ts AdvanceLane). After a run a scope
+ * rests as long as the run took, at least 5 s and at most 5 min, so the other large scopes hinted meanwhile go first
+ * and one that keeps being written to cannot hold the lane. A scope whose pass keeps failing (thrown, not partial)
+ * backs off from 10 s, doubling, to 6 h; the tick's re-send cannot shorten that (a hint never moves a rest earlier).
+ */
+export const LARGE_LANE_PACE = { gapMs: 5_000, duty: 1, restMs: 300_000, failureRestMs: 6 * 3_600_000 } as const;
+
 /** Attempts past this mark the pending row dead (dead-letter state) instead of retrying it. */
 export const MAX_ATTEMPTS = 24;
 /** Pending rows are bounded per tick; the reconcile window re-discovers the rest. */
@@ -116,6 +124,13 @@ export interface ConsumerTickIo {
   pending: string[];
   requeued: string[];
   now?: () => number;
+  /**
+   * CONSUMER_SEARCH_LANES only: the tick completes (the high-water mark moves) with stale sessions left. Their passes
+   * do not depend on the mark: the freshness re-send reads every partial session again each tick, whatever `since`
+   * is, and a large one is the large-scope lane's. Without it, one session that stays partial (too large, or a large
+   * one still being written) freezes the mark for good. `stale` is still counted and logged. Absent: as before.
+   */
+  staleDoesNotBlock?: boolean;
 }
 
 export interface ConsumerTickSummary {
@@ -330,7 +345,7 @@ export async function runConsumerTick(io: ConsumerTickIo, since: Date): Promise<
       batchError === undefined &&
       link.complete &&
       !freshness.overflow &&
-      freshness.stale === 0 &&
+      (io.staleDoesNotBlock === true || freshness.stale === 0) &&
       freshness.tombstoned === 0 &&
       failedCount === 0 &&
       io.pending.length === 0,
@@ -1128,6 +1143,57 @@ export const CONSUMER_WORKER: Pick<WorkerOptions, "service" | "searchBackends" |
   ownLocker: true,
 };
 
+/** What composeSearchLanes builds: the manifest-advance lanes, and the search deps and handoff the scheduled tick uses. */
+export interface SearchLanes {
+  pointerLane: AdvanceLane;
+  searchLane: AdvanceLane;
+  /** CONSUMER_SEARCH_LANES only. */
+  largeLane?: AdvanceLane;
+  /** The search deps for every pass outside the large-scope lane. */
+  fitted: SearchIndexDeps;
+  handoff: Pick<ConsumerDeps, "largeHandoff">;
+  /** CONSUMER_SEARCH_LANES only: where a busy scope goes (the large lane), for the lanes and the tick's requeue. */
+  busy?: (key: string) => void;
+}
+
+/**
+ * The manifest-advance lanes (shared/manifest-advance.ts) and, with `lanes` (CONSUMER_SEARCH_LANES with streaming on;
+ * without streaming no scope streams, so there is nothing to split), the large-scope lane.
+ *
+ * - pointerLane: a hinted key's pointer stage, then the key is hinted to searchLane.
+ * - searchLane: the key's search pass.
+ * - largeLane: a scope that would stream or stage runs only here, one at a time, oldest hint first. Everywhere else
+ *   (searchLane and the tick, through `fitted`) a pass finds the stream slot already taken, so such a scope answers
+ *   `deferred` with nothing written and is handed here (consumer.ts largeHandoff). A small session then never waits
+ *   behind a large one, in the tick or in a lane.
+ *
+ * With `lanes`, a busy scope (another pass holds it, most often the large lane's own long pass) is hinted to the large
+ * lane (`busy`), which runs it after the pass holding it: never a busy row or dead letter in the tick, never a retry
+ * loop in the search lane. Without, the lanes leave it to the tick as before. `run` is a test seam (default
+ * processBatch).
+ */
+export function composeSearchLanes(
+  deps: { pointer: PointerDeps; search: SearchIndexDeps; lanes: boolean },
+  run: typeof processBatch = processBatch,
+): SearchLanes {
+  const { pointer, search, lanes } = deps;
+  const pass = async (key: string, consumer: Omit<ConsumerDeps, "requeue">, retry?: (key: string) => void) => {
+    const requeue = retry ? async (k: string) => { retry(k); } : async () => {};
+    const result = await run([{ messageId: "advance", body: reconcileBody(key) }], { ...consumer, requeue });
+    if (result.batchItemFailures.length > 0) throw new Error("advance pass failed");
+  };
+  const largeLane: AdvanceLane | undefined = lanes
+    ? new AdvanceLane((key) => pass(key, { pointer, search }, (k) => largeLane!.hint(k)), LARGE_LANE_PACE)
+    : undefined;
+  const fitted: SearchIndexDeps = lanes ? { ...search, streamSlot: { used: true } } : search;
+  const handoff: Pick<ConsumerDeps, "largeHandoff"> = largeLane ? { largeHandoff: (key) => largeLane.hint(key) } : {};
+  const busy = largeLane ? (key: string) => largeLane.hint(key) : undefined;
+  const searchLane: AdvanceLane = new AdvanceLane((key) => pass(key, { pointer, search: fitted, ...handoff }, busy),
+    { gapMs: 1_000, duty: 10, restMs: 60_000 });
+  const pointerLane = new AdvanceLane(async (key) => { await pass(key, { pointer }); searchLane.hint(key); }, { gapMs: 250, duty: 4, restMs: 5_000 });
+  return { pointerLane, searchLane, ...(largeLane ? { largeLane } : {}), fitted, handoff, ...(busy ? { busy } : {}) };
+}
+
 /**
  * The environment half of startup-option smuggling lives with pool creation
  * (refuseEnvOptions in lambda.ts): serve() calls it here so a set PGOPTIONS
@@ -1267,7 +1333,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
     prefixFor: (orgId) => `${config.keyPrefix}/${orgId}`,
     ...(Object.keys(searchLimits).length ? { limits: searchLimits } : {}),
     ...(searchStream ? { stream: searchStream } : {}),
-    ...(searchStaged ? { staged: searchStaged } : {}),
+    ...(searchStaged ? { staged: config.searchLanes ? { ...searchStaged, cacheSizeRefusals: true } : searchStaged } : {}),
     ...outputFactsDeps(config),
     ...(config.outputFacts && advisorTriggersEnabled(env) ? { markAdvisorDirty: postgresAdvisorDirtyMarker(config.secret.hoopdb_url, tls) } : {}),
     ...(config.originLabels ? { originLabels: true as const } : {}),
@@ -1276,19 +1342,17 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
 
   // Sessions ingest has just stored (shared/manifest-advance.ts), indexed now instead of at the next tick. The
   // pointer is cheap and makes a new session readable and live; the search pass re-reads the session, so it is
-  // paced by its own cost. A failed or busy pass is left to the tick, which owns retries and dead letters.
-  const pass = async (key: string, deps: ConsumerDeps) => {
-    const result = await processBatch([{ messageId: "advance", body: reconcileBody(key) }], { ...deps, requeue: async () => {} });
-    if (result.batchItemFailures.length > 0) throw new Error("advance pass failed");
-  };
-  const searchLane = new AdvanceLane((key) => pass(key, { pointer, search }), { gapMs: 1_000, duty: 10, restMs: 60_000 });
-  const pointerLane = new AdvanceLane(async (key) => { await pass(key, { pointer }); searchLane.hint(key); }, { gapMs: 250, duty: 4, restMs: 5_000 });
+  // paced by its own cost. A failed or busy pass is left to the tick, which owns retries and dead letters; with
+  // CONSUMER_SEARCH_LANES (composeSearchLanes) a busy one goes to the large-scope lane instead.
+  const lanes = config.searchLanes && search.stream !== undefined;
+  if (config.searchLanes && !lanes) log.info("pipeline consumer search lanes inactive: streaming is off, so every scope is indexed where it is found", {});
+  const { pointerLane, searchLane, largeLane, fitted, handoff, busy } = composeSearchLanes({ pointer, search, lanes });
   const advances = listenManifestAdvanced({ connectionString: postgresConnectionString(config.secret.hoopdb_url), ssl: tls, application_name: "96bulls-manifest-advance" },
     new HintSeal(raw.store, config.keyPrefix),
     (key) => { if (key.startsWith(`${config.keyPrefix}/`)) pointerLane.hint(key); });
   // Bounded: a pass cut off by the exit rolls back, and the next tick runs it again.
   const stopAdvances = () => Promise.race([
-    Promise.all([advances.close(), pointerLane.close(), searchLane.close()]), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
+    Promise.all([advances.close(), pointerLane.close(), searchLane.close(), largeLane?.close()]), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
 
   let lastRun = 0;
   let consecutiveFailures = 0;
@@ -1363,16 +1427,22 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
               consume: (records) =>
                 processBatch(records, {
                   pointer,
-                  search,
+                  search: fitted,
+                  ...handoff,
                   // The hosted requeue body (s3-events.ts requeueBody); runConsumerTick reads only its key and
                   // parks the consumed body when it has one, so the carried telemetry rarely survives here.
-                  requeue: async (key, time, noUploads) => {
-                    requeued.push(requeueBody(key, time, noUploads));
-                  },
+                  // CONSUMER_SEARCH_LANES: a busy scope (or a moved pointer) goes to the large lane, which runs it after the
+                  // pass holding it; it stays owing (partial) meanwhile, so a dropped hint is re-sent next tick.
+                  requeue: busy
+                    ? async (key) => { busy(key); }
+                    : async (key, time, noUploads) => {
+                      requeued.push(requeueBody(key, time, noUploads));
+                    },
                 }),
               pending,
               requeued,
               now: () => now,
+              ...(lanes ? { staleDoesNotBlock: true } : {}),
             },
             since,
           );

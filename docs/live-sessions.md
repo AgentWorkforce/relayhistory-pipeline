@@ -121,6 +121,31 @@ once a minute. So after each commit ingest sends the advanced manifest keys on t
 - **search lane:** indexes the content for search. It reads the session again, so each session rests
   for ten times as long as its last pass took (1 to 60 seconds).
 
+With `CONSUMER_SEARCH_LANES=true` (default off; streaming on) a third lane takes every session too large for one
+whole read:
+
+- **large-scope lane:** one such session at a time, oldest hint first. After a run a session rests as long as the
+  run took (5 seconds to 5 minutes), so the other large sessions hinted meanwhile go first.
+
+The search lane and the scheduled scan then never stream. A session that would stream is handed to the
+large-scope lane before anything is written for it. It stays owing a pass (partial in the search state) until that
+lane indexes it, and the scan's re-send of partial sessions finds it again if the hint is lost. A session that is
+busy (another pass holds it, most often the large-scope lane's own long pass) also goes to that lane, which runs it
+after the pass holding it. So there is no busy retry row or dead letter in the scan, and no retry loop in the
+search lane. A large session whose pass keeps failing backs off, from 10 seconds doubling up to 6 hours, until a pass
+succeeds. A small session therefore never waits behind a large one. Off, a pass that streams (25 minutes on a large session) holds the search
+lane, and every session hinted after it waits.
+
+The flag changes two other things:
+
+- **The scan completes with stale sessions left.** Its high-water mark used to wait until no session was partial.
+  A session too large to index, or a large one still being written, kept it frozen for good. The partial sessions
+  are re-sent every scan whatever the mark is, so their passes do not depend on it.
+- **Staged size refusals are cached per source stamp.** With staged reconcile, a session refused by a size
+  budget the same source always meets again (the keyed-records cap or a per-pass read budget) is not claimed or
+  read again on each re-send. The deadline is never cached. Any new upload changes the stamp, so a session that
+  grows or is rewritten is judged again, as is every session after a restart.
+
 The message is a hint and holds only a sealed manifest key. The indexer reads the manifest itself, under the
 session's lock, so a lost, repeated or forged message cannot change what is indexed. The scheduled
 scan stays the authority, with its retries and dead letters, and covers a dropped listener and
