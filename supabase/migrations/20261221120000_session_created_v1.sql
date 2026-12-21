@@ -74,6 +74,7 @@ CREATE TABLE sessions.session_created_v1_intents (
   harness text,
   canonical_session_id text,
   creator_user_id text,
+  origin_id text,
   attribution text NOT NULL CHECK (attribution = 'verified'),
   source text NOT NULL CHECK (source = 'live'),
   -- The minting transaction: its commit timestamp is the only accepted_at (the commit witness).
@@ -94,9 +95,9 @@ CREATE TABLE sessions.session_created_v1_intents (
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   CHECK (body IS NULL OR accepted_at IS NOT NULL),
   CHECK (state <> 'pending' OR (coalesce(org_id, '') <> '' AND coalesce(workspace_id, '') <> '' AND coalesce(harness, '') <> ''
-    AND coalesce(canonical_session_id, '') <> '' AND coalesce(creator_user_id, '') <> '')),
+    AND coalesce(canonical_session_id, '') <> '' AND coalesce(creator_user_id, '') <> '' AND origin_id IS NOT NULL)),
   CHECK (state <> 'suppressed' OR (body IS NULL AND org_id IS NULL AND workspace_id IS NULL AND harness IS NULL
-    AND canonical_session_id IS NULL AND creator_user_id IS NULL))
+    AND canonical_session_id IS NULL AND creator_user_id IS NULL AND origin_id IS NULL))
 );
 CREATE INDEX session_created_v1_intents_due ON sessions.session_created_v1_intents (next_attempt_at, event_id)
   WHERE state = 'pending';
@@ -155,7 +156,8 @@ BEGIN
    OR NOT (NEW.canonical_session_id IS NOT DISTINCT FROM OLD.canonical_session_id
          OR (NEW.canonical_session_id IS NULL AND NEW.state <> 'pending'))
    OR NOT (NEW.creator_user_id IS NOT DISTINCT FROM OLD.creator_user_id
-         OR (NEW.creator_user_id IS NULL AND NEW.state <> 'pending')) THEN
+         OR (NEW.creator_user_id IS NULL AND NEW.state <> 'pending'))
+   OR NOT (NEW.origin_id IS NOT DISTINCT FROM OLD.origin_id OR (NEW.origin_id IS NULL AND NEW.state <> 'pending')) THEN
   RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'session.created.v1: the envelope is never regenerated';
  END IF;
  RETURN NEW;
@@ -241,8 +243,8 @@ CREATE FUNCTION sessions.session_created_v1_suppress(p_event uuid, p_reason text
 LANGUAGE sql VOLATILE SET search_path = pg_catalog, pg_temp AS $suppress$
  UPDATE sessions.session_created_v1_intents
     SET state = 'suppressed', reason = p_reason, body = NULL, accepted_at = NULL, org_id = NULL, workspace_id = NULL,
-        harness = NULL, canonical_session_id = NULL, creator_user_id = NULL, lease_token = NULL, lease_until = NULL,
-        updated_at = clock_timestamp()
+        harness = NULL, canonical_session_id = NULL, creator_user_id = NULL, origin_id = NULL, lease_token = NULL,
+        lease_until = NULL, updated_at = clock_timestamp()
   WHERE event_id = p_event AND state = 'pending'
 $suppress$;
 
@@ -403,8 +405,9 @@ BEGIN
        AND coalesce(x.canonical_session_id, x.session_id) = c.session_id AND x.session_id <> c.session_id);
    INSERT INTO sessions.session_created_v1_intents
      (event_id, key_digest, id_digest, origin_digest, org_id, workspace_id, harness, canonical_session_id, creator_user_id,
-      attribution, source, commit_xid)
+      origin_id, attribution, source, commit_xid)
    VALUES (gen_random_uuid(), c.key_digest, c.id_digest, v_origin_digest, k.org_id, k.workspace_id, c.harness, c.session_id, k.user_id,
+      k.origin_id,
       'verified', 'live', pg_current_xact_id())
    ON CONFLICT (key_digest) DO NOTHING;
    IF FOUND THEN v_minted := v_minted + 1; END IF;
@@ -413,6 +416,23 @@ BEGIN
  RETURN v_result || jsonb_build_object('sessionCreated', jsonb_build_object('minted', v_minted,
    'reason', CASE WHEN v_reason IS NOT NULL THEN v_reason WHEN v_minted = 0 THEN 'ineligible' END));
 END $mint$;
+
+-- Rechecked before the first send, after any commit that raced the minting one has landed: another user's claim of
+-- the session, another user's batch on the minting origin, or an alias binding of the id. Any of them: not the
+-- sole creator, so the intent is suppressed.
+CREATE FUNCTION sessions.session_created_v1_contested(p_org text, p_ws text, p_harness text, p_session text, p_user text, p_origin text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $contested$
+ SELECT EXISTS(SELECT 1 FROM sessions.ingest_session_ownership AS o
+          WHERE o.org_id = p_org AND o.workspace_id = p_ws AND o.source = p_harness AND o.session_id = p_session AND o.user_id <> p_user)
+     OR EXISTS(SELECT 1 FROM sessions.ingest_batches AS b
+          WHERE b.org_id = p_org AND b.workspace_id = p_ws AND b.origin_id = p_origin AND b.user_id <> p_user)
+     OR EXISTS(SELECT 1 FROM sessions.session_index AS x
+          WHERE x.org_id = p_org AND x.session_id = p_session AND x.workspace_id = p_ws AND x.harness = p_harness
+            AND x.canonical_session_id IS NOT NULL AND x.canonical_session_id <> p_session)
+     OR EXISTS(SELECT 1 FROM sessions.session_index AS x
+          WHERE x.org_id = p_org AND x.workspace_id = p_ws AND x.harness = p_harness AND x.deleted_at IS NULL
+            AND coalesce(x.canonical_session_id, x.session_id) = p_session AND x.session_id <> p_session)
+$contested$;
 
 -- The commit witness: the minting transaction's commit timestamp, or NULL when it is not (yet) provable
 -- (track_commit_timestamp off, the transaction not committed, or its commit timestamp no longer retained).
@@ -429,11 +449,12 @@ END $witness$;
 
 -- The sender's lease. p = {limit 1..50, leaseSeconds 5..900, maxAgeSeconds 60..2592000, reconcileGapSeconds
 -- 60..86400}. First the heartbeat: when the previous claim is older than reconcileGapSeconds (every sender was
--- off: a disabled era), every pending intent is retired (exhausted, reason reconcile), never sent on restart.
--- Then, without a commit witness, nothing. Then the scrub: a retained (quarantined or exhausted) intent that was
--- erased keeps only its digests. Then for each due pending intent: suppress it if erased since minting or
--- ambiguous now; retire it past maxAgeSeconds (exhausted, reason expired); otherwise finalize its accepted_at
--- from the witness and persist its exact envelope (once), then lease it. An intent whose witness is missing is
+-- off: a disabled era), every pending intent minted before that gap ended is retired (exhausted, reason
+-- reconcile), never sent on restart. Then the scrub (witness or not): a retained (quarantined or exhausted) intent
+-- that was erased keeps only its digests. Then, without a commit witness, nothing. Then for each due pending
+-- intent: suppress it if erased since minting or ambiguous now, or, before its first send, if it is contested
+-- (session_created_v1_contested); retire it past maxAgeSeconds (exhausted, reason expired); otherwise finalize
+-- its accepted_at from the witness and persist its exact envelope (once), then lease it. An intent whose witness is missing is
 -- not sent (retried later, then expired). Answers {witness, reconciled, intents:[{eventId, body, attempt, leaseToken}]}.
 CREATE FUNCTION sessions.session_created_v1_claim(p jsonb) RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $claim$
@@ -459,22 +480,23 @@ BEGIN
  SELECT sender_heartbeat_at INTO v_prev FROM sessions.session_created_v1_state WHERE singleton FOR UPDATE;
  UPDATE sessions.session_created_v1_state SET sender_heartbeat_at = clock_timestamp() WHERE singleton;
  IF v_prev IS NOT NULL AND v_prev < clock_timestamp() - make_interval(secs => v_gap) THEN
+  -- Only what was minted before the gap ended: an intent a restarting process minted just now is not of that era.
   UPDATE sessions.session_created_v1_intents SET state = 'exhausted', reason = 'reconcile', lease_token = NULL,
     lease_until = NULL, updated_at = clock_timestamp()
-   WHERE state = 'pending';
+   WHERE state = 'pending' AND created_at <= v_prev + make_interval(secs => v_gap);
   GET DIAGNOSTICS v_reconciled = ROW_COUNT;
- END IF;
- IF current_setting('track_commit_timestamp') IS DISTINCT FROM 'on' THEN
-  RETURN jsonb_build_object('witness', 'unavailable', 'reconciled', v_reconciled, 'intents', '[]'::jsonb);
  END IF;
  -- Retained intents keep their raw ids for reconciliation, until the session or its creator is erased.
  UPDATE sessions.session_created_v1_intents AS i
     SET body = NULL, org_id = NULL, workspace_id = NULL, harness = NULL, canonical_session_id = NULL,
-        creator_user_id = NULL, last_code = 'erased', updated_at = clock_timestamp()
+        creator_user_id = NULL, origin_id = NULL, last_code = 'erased', updated_at = clock_timestamp()
   WHERE i.event_id IN (SELECT j.event_id FROM sessions.session_created_v1_intents AS j
      WHERE j.state IN ('quarantined','exhausted') AND j.org_id IS NOT NULL
        AND sessions.session_created_v1_erased(j.org_id, j.workspace_id, j.harness, j.canonical_session_id, j.creator_user_id, j.created_at)
      ORDER BY j.updated_at, j.event_id LIMIT v_limit FOR UPDATE SKIP LOCKED);
+ IF current_setting('track_commit_timestamp') IS DISTINCT FROM 'on' THEN
+  RETURN jsonb_build_object('witness', 'unavailable', 'reconciled', v_reconciled, 'intents', '[]'::jsonb);
+ END IF;
  FOR r IN
   SELECT * FROM sessions.session_created_v1_intents AS i
    WHERE i.state = 'pending' AND i.next_attempt_at <= clock_timestamp()
@@ -494,6 +516,11 @@ BEGIN
   IF r.created_at < clock_timestamp() - make_interval(secs => v_age) THEN
    UPDATE sessions.session_created_v1_intents SET state = 'exhausted', reason = 'expired', lease_token = NULL,
      lease_until = NULL, updated_at = clock_timestamp() WHERE event_id = r.event_id;
+   CONTINUE;
+  END IF;
+  IF r.body IS NULL AND sessions.session_created_v1_contested(r.org_id, r.workspace_id, r.harness, r.canonical_session_id,
+       r.creator_user_id, r.origin_id) THEN
+   PERFORM sessions.session_created_v1_suppress(r.event_id, 'contested');
    CONTINUE;
   END IF;
   IF r.body IS NULL THEN
@@ -571,6 +598,7 @@ BEGIN
         harness = CASE WHEN v_clear THEN NULL ELSE i.harness END,
         canonical_session_id = CASE WHEN v_clear THEN NULL ELSE i.canonical_session_id END,
         creator_user_id = CASE WHEN v_clear THEN NULL ELSE i.creator_user_id END,
+        origin_id = CASE WHEN v_clear THEN NULL ELSE i.origin_id END,
         lease_token = NULL, lease_until = NULL, last_status = v_status, last_code = v_code, updated_at = clock_timestamp()
   WHERE i.event_id = (p->>'eventId')::uuid AND i.lease_token = (p->>'leaseToken')::uuid AND i.state = 'pending';
  RETURN jsonb_build_object('settled', FOUND);
@@ -636,6 +664,7 @@ REVOKE ALL ON FUNCTION sessions.session_created_v1_intent_guard(),
   sessions.session_created_v1_record_deleted(),
   sessions.session_created_v1_record_claim(),
   sessions.ingest_commit_batch_session_created_v1(jsonb),
+  sessions.session_created_v1_contested(text,text,text,text,text,text),
   sessions.session_created_v1_witness(xid8),
   sessions.session_created_v1_claim(jsonb),
   sessions.session_created_v1_settle(jsonb),

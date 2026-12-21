@@ -354,7 +354,12 @@ describe.each(PATHS)("%s admission path", (path) => {
     await f.upload([{ record_id: "o1", session_id: "sess-off-era" }], { batch_id: "b-off", origin_id: "origin-2" }, {}, off);
     await off.close();
     // Re-enabled after a gap longer than the reconcile window: the outstanding intent is retired, not published.
-    await f.db.query("UPDATE sessions.session_created_v1_state SET sender_heartbeat_at = clock_timestamp() - interval '1 hour'");
+    // The last claim an hour ago, and the outstanding intent minted before it (the guard keeps created_at fixed, so
+    // the fixture steps around it to age the row).
+    await f.db.exec(`ALTER TABLE sessions.session_created_v1_intents DISABLE TRIGGER session_created_v1_intent_guard;
+      UPDATE sessions.session_created_v1_intents SET created_at = clock_timestamp() - interval '2 hours';
+      ALTER TABLE sessions.session_created_v1_intents ENABLE TRIGGER session_created_v1_intent_guard;
+      UPDATE sessions.session_created_v1_state SET sender_heartbeat_at = clock_timestamp() - interval '1 hour';`);
     f.ctl.answer(() => new Response("{}", { status: 200 }));
     const back = f.edgeOn(path, ENABLED);
     await f.upload([{ record_id: "o2", session_id: "sess-off-era" }], { batch_id: "b-off-2", origin_id: "origin-2" }, {}, back);
@@ -430,6 +435,17 @@ describe.each(PATHS)("%s admission path", (path) => {
     await f.upload([{ record_id: "u1", session_id: "sess-sole" }], { batch_id: "b-u1", origin_id: "origin-shared" });
     expect(await f.rows()).toHaveLength(settled + 1);
     expect((await f.rows()).find((r) => r.reason === "shared_origin")).toMatchObject({ state: "suppressed", creator_user_id: null });
+    // Contested after minting, before the first send: another person's claim of the session (their commit still in
+    // flight when this one minted) keeps it private, and so does a new alias binding.
+    await f.upload([{ record_id: "k1", session_id: "sess-contested" }], { batch_id: "b-k1", origin_id: "origin-13" });
+    // The race: that claim's own trigger ran while this commit's seen row was still invisible to it, so it marked
+    // nothing (modelled by inserting with the trigger off). Only the claim's recheck before the first send sees it.
+    await f.db.exec("ALTER TABLE sessions.ingest_session_ownership DISABLE TRIGGER session_created_v1_claim_insert");
+    await f.db.query("INSERT INTO sessions.ingest_session_ownership (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1, $2, 'user-5', 'origin-14', 'claude', 'sess-contested')", [TENANT.orgId, TENANT.workspaceId]);
+    await f.db.exec("ALTER TABLE sessions.ingest_session_ownership ENABLE TRIGGER session_created_v1_claim_insert");
+    await f.pass();
+    expect(f.ctl.sent).toHaveLength(0);
+    expect((await f.rows()).find((r) => r.reason === "contested")).toMatchObject({ state: "suppressed", origin_id: null });
     // An ambiguous creator: a second person uploads an id another person's pending intent names. Both stay private.
     await f.upload([{ record_id: "c1", session_id: "sess-two-creators" }], { batch_id: "b-c1", origin_id: "origin-10" });
     const first = (await f.rows()).find((r) => r.canonical_session_id === "sess-two-creators");
@@ -517,6 +533,10 @@ describe("Control's answers", () => {
     expect(await f.pass()).toMatchObject({ claimed: 3, retried: 3 });
     expect(f.ctl.sent).toHaveLength(1);
     for (const row of await f.rows()) expect(row).toMatchObject({ state: "pending", attempts: 0, last_code: "http_403", lease_token: null });
+    // The pause is sender-wide: even an intent due right now is not sent with the refused credential.
+    await f.db.query("UPDATE sessions.session_created_v1_intents SET next_attempt_at = clock_timestamp()");
+    expect(await f.pass()).toMatchObject({ claimed: 0 });
+    expect(f.ctl.sent).toHaveLength(1);
   });
 
   test("the envelope and identity are immutable once written; a settled intent stays settled", async () => {

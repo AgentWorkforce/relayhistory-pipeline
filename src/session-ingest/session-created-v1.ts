@@ -239,6 +239,8 @@ export function sessionCreatedV1Sender(opts: SenderOptions): SessionCreatedV1Sen
   let started = false;
   let stopped = false;
   let witnessWarned = false;
+  // Sender-wide: after a refused credential or route, no pass sends anything until then.
+  let pausedUntilMs = 0;
 
   async function send(intent: Leased): Promise<SendOutcome> {
     let response: Response | undefined;
@@ -259,6 +261,7 @@ export function sessionCreatedV1Sender(opts: SenderOptions): SessionCreatedV1Sen
 
   async function pass(): Promise<SenderSummary | undefined> {
     const summary: SenderSummary = { claimed: 0, delivered: 0, retried: 0, quarantined: 0, tombstoned: 0, exhausted: 0, witness: "on" };
+    if (now() < pausedUntilMs) return summary;
     try {
       const claimed = await sqlCall(opts.run, "session_created_v1_claim", { limit: CLAIM_LIMIT, leaseSeconds: LEASE_S, maxAgeSeconds: MAX_INTENT_AGE_S, reconcileGapSeconds: RECONCILE_GAP_S });
       if (typeof claimed.reconciled === "number" && claimed.reconciled > 0)
@@ -278,7 +281,7 @@ export function sessionCreatedV1Sender(opts: SenderOptions): SessionCreatedV1Sen
         const t0 = now();
         // Paused (Control refused the credential or route): put the rest back unsent, their attempts refunded.
         const result = paused ?? await send(intent);
-        if (result.outcome === "retry" && result.refund) paused = result;
+        if (result.outcome === "retry" && result.refund) { paused = result; pausedUntilMs = now() + PAUSE_S * 1000; }
         try {
           await sqlCall(opts.run, "session_created_v1_settle", {
             eventId: intent.eventId, leaseToken: intent.leaseToken, outcome: result.outcome, status: result.status, code: result.code,

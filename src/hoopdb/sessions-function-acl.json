@@ -1824,6 +1824,9 @@
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
+    "sessions.session_created_v1_contested(text,text,text,text,text,text)": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.session_created_v1_cutover()": [
       "<owner>:EXECUTE"
     ],

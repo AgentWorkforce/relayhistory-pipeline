@@ -77,19 +77,24 @@ Delivery is at least once. The sender posts the persisted bytes and never rebuil
 | 2xx | `delivered` |
 | 409 `key_claimed`, 409 `event_mismatch`, any other 409, 400, 422 | `quarantined`. Never retried, and kept for reconciliation. |
 | 409 `tombstoned` | `tombstoned` |
-| Timeout, network error, 429, 5xx, other statuses | Retried with exponential backoff and full jitter (2 s doubling, capped at 300 s, never under Retry-After). |
+| Timeout, network error, 429, 5xx, other statuses | Retried with exponential backoff and full jitter (2 s doubling, capped at 900 s, never under Retry-After). |
 
 401, 403 and 404 mean Control refused the credential or the route, not the event. The attempt is refunded, the
-rest of the pass is put back unsent, and the sender tries again after 300 s, so a bad secret rotation or an
-undeployed route never exhausts an intent. 400 is quarantined like 422: the bytes never change, so a retry
+rest of the pass is put back unsent, and the whole sender sends nothing for 300 s, so a bad secret rotation or an
+undeployed route never uses up attempts (the 7-day age bound still applies). 400 is quarantined like 422: the bytes never change, so a retry
 cannot help.
 
 Retries are bounded by age: 7 days (the 1000-attempt bound is not reached first with the 900 s cap). After that
 the intent is `exhausted` with reason `expired` and kept.
 
 A gap of more than 15 minutes between two claims means no sender ran: a disabled era. The next claim retires
-every pending intent as `exhausted` with reason `reconcile`, so outstanding intents from before a disable are
-reconciled, never published on restart. A restart inside that window still sends.
+every pending intent minted before the gap ended as `exhausted` with reason `reconcile`, so outstanding intents
+from before a disable are reconciled, never published on restart. A restart inside that window still sends.
+
+Before the first send the claim also rechecks the sole creator: another user's claim of the session, another
+user's batch on the minting origin, or an alias binding suppresses the intent (`contested`). This closes most of
+a race with another user's commit that was still in flight when the intent was minted. What remains (an erase or
+a second creator landing between the claim and the POST) is Control's to fence, as the RFC says.
 
 ## Admission paths
 
@@ -135,6 +140,16 @@ first. The migration adopts it (`IF NOT EXISTS`) instead of building it under a 
 - The tombstone digests are unkeyed sha256: anyone who knows a session id can confirm its tombstone. The RFC
   asks for a privacy-reviewed keyed tombstone. A key would be a new secret, which this change does not
   provision.
-- The cutover backfill is one statement. On a large history, run it in a quiet window.
+- The cutover backfill is one statement and one jsonb array of every historical key. On a large history (millions
+  of keys) it can fail, closed, and needs paging first. It also does not read staged (buffered) acceptance: a
+  self-host on the canonical SQL ledger has none, and buffered acceptance never mints.
+- Erase flows do not touch the intents table. The sender's claim scrubs erased retained intents, so with the
+  producer disabled they keep their raw ids until it runs again or the rows are reconciled.
+- A fence is claimed for every key a batch names, even one the commit stores nothing for (for example an
+  invalidated commit). That session then stays private for ever: it fails closed.
+- The seen fence is a global row per id. Plain writers for two users touching the same two never-seen ids in
+  opposite orders, before the cutover or in multi-statement writers, can still deadlock (40P01, retried by the
+  client). With the cutover done, ids are rarely unseen.
+- Enabling the flag before the migration is applied makes every commit answer 503. Apply first.
 - With the producer off, every revision statement still pays for the seen triggers: two or three sha256
   digests per distinct key, and one insert attempt.

@@ -66,6 +66,7 @@ export const sessionCreatedV1: LaneManifest = {
     "sessions.session_created_v1_record_deleted()": { secdef: true, grants: [] },
     "sessions.session_created_v1_record_claim()": { secdef: true, grants: [] },
     "sessions.ingest_commit_batch_session_created_v1(jsonb)": GRANTED,
+    "sessions.session_created_v1_contested(text,text,text,text,text,text)": { secdef: false, grants: [] },
     "sessions.session_created_v1_witness(xid8)": { secdef: false, grants: [] },
     "sessions.session_created_v1_claim(jsonb)": GRANTED,
     "sessions.session_created_v1_settle(jsonb)": GRANTED,

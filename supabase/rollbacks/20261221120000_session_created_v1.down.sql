@@ -11,7 +11,7 @@ DO $guard$ DECLARE v_sha text;BEGIN
  LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261221120000_session_created_v1.sql') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session.created.v1: later migration applied';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261221120000_session_created_v1.sql' FOR UPDATE;
- IF v_sha IS DISTINCT FROM '11a04b417eda515dfdf5a66af9c5ca89a0b2ccd5e6fe343e761adf0551f4c59e' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session.created.v1: own applied checksum required';END IF;
+ IF v_sha IS DISTINCT FROM '97381eaaafa8a4800d4d890b97c2a95f663589e5d449d47b5b86d1b6ad9ab5f4' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session.created.v1: own applied checksum required';END IF;
  LOCK TABLE sessions.session_created_v1_intents IN EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.session_created_v1_intents WHERE state='pending') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session.created.v1: pending intents exist';END IF;
  IF EXISTS(SELECT 1 FROM sessions.session_created_v1_state WHERE history_complete_at IS NOT NULL)
@@ -26,6 +26,7 @@ DROP FUNCTION sessions.session_created_v1_cutover(),
  sessions.session_created_v1_settle(jsonb),
  sessions.session_created_v1_claim(jsonb),
  sessions.session_created_v1_witness(xid8),
+ sessions.session_created_v1_contested(text,text,text,text,text,text),
  sessions.ingest_commit_batch_session_created_v1(jsonb),
  sessions.session_created_v1_record_claim(),
  sessions.session_created_v1_record_deleted(),
