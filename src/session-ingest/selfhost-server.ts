@@ -91,7 +91,6 @@ import { promoteUpload } from "./upload-admission.ts";
 import { assertWithinBudget, type DeliverDeps } from "./deliver.ts";
 import { selfhostAdmissionConsumer, type SelfhostAdmissionConsumer, type SelfhostAdmissionOptions, type SelfhostAdmissionStatus } from "./selfhost-admission.ts";
 import { sqlLedger } from "./ledger-sql.ts";
-import { selfhostSessionCreatedV1, type SessionCreatedV1Seams } from "./session-created-v1.ts";
 import { s3Ledger, serverLedgerParallel, withSqlControlMirror } from "./ledger-s3.ts";
 import { tenantLimiter, type TenantLimiter } from "./tenant-limiter.ts";
 import type { Ledger, LedgerTenant } from "./ledger.ts";
@@ -101,6 +100,7 @@ import { SELFHOST_INGEST_ROLE, defaultAsyncMaxPerOrg, selfhostIngestConfig, self
 import { LogStreams } from "./ledger-log-admit.ts";
 import { LogMaterializer } from "./ledger-log-materialize.ts";
 import { eraseSupersededLogPayloads } from "./ledger-log-erase.ts";
+import { selfhostSessionCreatedV1, type SessionCreatedV1Seams } from "./session-created-v1.ts";
 
 /** DeliverDeps without tenant slots (the log materializer is off the request path and serial per stream). */
 function withoutSlots(d: DeliverDeps): DeliverDeps {
@@ -214,6 +214,8 @@ export interface RuntimeParts {
 /** Test seams for the async consumer; production passes none. */
 export interface SelfhostRuntimeOptions {
   nowMs?: () => number;
+  /** Tests: the session.created.v1 producer's env, fetch and loop (session-created-v1.ts). */
+  sessionCreatedV1?: SessionCreatedV1Seams;
   /** false: build the consumer but do not start its scan loop (a test drives scan() / settle()). */
   startConsumer?: boolean;
   onConsumer?: (consumer: SelfhostAdmissionConsumer) => void;
@@ -224,8 +226,6 @@ export interface SelfhostRuntimeOptions {
   learnedUserMax?: number;
   /** Tests: SelfhostAdmissionOptions.onePerReceiptMaxWaitMs. */
   onePerReceiptMaxWaitMs?: number;
-  /** Tests: the session.created.v1 producer's env, fetch and loop (session-created-v1.ts). */
-  sessionCreatedV1?: SessionCreatedV1Seams;
 }
 
 /**
