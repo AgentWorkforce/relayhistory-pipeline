@@ -417,6 +417,8 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
       // The #392 erase ledger answers a re-enable with its own 400 before any SQL; let it, rather than the
       // journal's 503 (a disable needs no journal: the consumer's claim filters the session).
       selfhost: { identityOf: (request) => verified.get(request), reEnableRefusedByLedger: sessionSelection },
+      // The S3 erase tombstones, checked before staging (never the SQL guard: no SQL on the accept path).
+      ...(eraseFence ? { acceptGuard: s3EraseFenceGuard(parts.store, settings.keyRoot) } : {}),
     },
     ...(upload ? { uploadDirect: upload.config } : {}),
     ...sessionErase,
