@@ -1496,3 +1496,53 @@ describe("export projection", () => {
     ]);
   });
 });
+
+describe("task titles on delivery records", () => {
+  // A deliberate difference from the vendored Neon projection (which reads a
+  // title only from `trajectory` records): Cloud's server-side History syncs
+  // send the session's title as `task_title` on history and session_event
+  // payloads, and the canonical projection keeps it. Rows without it are
+  // unchanged; a blank one never becomes a title.
+  const titles = (records: Array<{ id: string; kind: string; payload: Record<string, unknown> }>) =>
+    byTable(
+      projectRelayhistorySession(
+        records.map(({ id, kind, payload }) =>
+          parseRelayhistoryRecord(JSON.stringify(line(id, kind, { ts_ms: T, ...payload }))),
+        ),
+        context("claude"),
+      ).rows,
+      "convergence_events",
+    ).map((event) => [event.kind, event.task_title] as [string, unknown])
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+
+  it("keeps a non-blank task_title on history and session_event records", () => {
+    expect(
+      titles([
+        { id: "h", kind: "history", payload: { prompt: "Hello", task_title: "Fix the billing cache" } },
+        { id: "e", kind: "session_event", payload: { role: "assistant", text: "Sure", task_title: "Fix the billing cache" } },
+      ]),
+    ).toEqual([
+      ["history", "Fix the billing cache"],
+      ["session_event", "Fix the billing cache"],
+    ]);
+  });
+
+  it("leaves rows without a title, or with a blank or non-string one, untitled", () => {
+    expect(
+      titles([
+        { id: "a", kind: "history", payload: { prompt: "no title" } },
+        { id: "b", kind: "history", payload: { prompt: "empty", task_title: "" } },
+        { id: "c", kind: "session_event", payload: { role: "user", text: "blank", task_title: "   " } },
+        { id: "d", kind: "session_event", payload: { role: "user", text: "object", task_title: { x: 1 } } },
+        { id: "f", kind: "session_event", payload: { role: "user", text: "number", task_title: 7 } },
+      ]).map(([, title]) => title),
+    ).toEqual([null, null, null, null, null]);
+  });
+
+  it("cuts a title longer than the directory's 200 code points instead of failing the session", () => {
+    const long = "é".repeat(150) + "🙂".repeat(100);
+    const [[, title]] = titles([{ id: "h", kind: "history", payload: { prompt: "x", task_title: long } }]);
+    expect([...(title as string)].length).toBe(200);
+    expect(title).toBe([...long].slice(0, 200).join(""));
+  });
+});
