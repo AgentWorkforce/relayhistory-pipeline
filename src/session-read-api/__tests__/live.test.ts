@@ -257,10 +257,10 @@ describe("LiveTail", () => {
   // (seat 5). The session (/events) shows A's; the stream must never show B's. Seated lines need the buffered
   // publication path, so these sessions are exported (stream-fixture.ts), and which machines are visible is set
   // through their pointers.
-  async function seated(b: Line[], a: "upsert" | "delete" = "upsert", bigs = 24) {
+  async function seated(b: Line[], a: "upsert" | "delete" = "upsert", bigs = 24, aSeated = true) {
     const at = (i: number) => SF_T0 + i * 1000;
-    const say = (machine: string, id: string, i: number, text: string, seq: number) =>
-      activity(machine, `capacity:${machine}`, "session_event", id, at(i), { role: "assistant", text }, "1", seq);
+    const say = (machine: string, id: string, i: number, text: string, seq?: number) =>
+      activity(machine, `capacity:${machine}`, "session_event", id, at(i), { role: "assistant", text }, "1", machine === "a" && !aSeated ? undefined : seq);
     const linesA: Line[] = a === "upsert" ? [say("a", "x", 0, "x from A", 20)]
       : [say("a", "x", 0, "x from A", 18), { machine: "a", record: { ...say("a", "x", 1, "", 20).record, revision: "2", operation: "delete", payload: null } }];
     for (let i = 0; i < bigs; i++) linesA.push(say("a", `big${i}`, 2 + i, `b${i} ${BIG}`, 21 + i));
@@ -336,6 +336,31 @@ describe("LiveTail", () => {
       const cursor = (await opened(f)).tail.cursor();
       await f.put("x", "x from B", {}, {}, "origin-2"); await f.index();
       await expect(opened(f, cursor)).rejects.toThrow("acceptance_without_history");
+    }, 60_000);
+  }
+  for (const winner of ["upsert", "delete"] as const) {
+    test(`without seats: once another machine's same record (${winner}) is trimmed while following, a copy from a second machine is a resync`, async () => {
+      const f = await fixture();
+      await f.put("x", "x from A");
+      if (winner === "delete") await f.put("x", "", { revision: 2, operation: "delete" }, null);
+      await f.put("y", "B is here", {}, {}, "origin-2");
+      await f.index();
+      const { tail, first } = await opened(f);
+      expect((tail as unknown as { sources: Map<string, { from: number }> }).sources.size).toBe(2);
+      expect(first.events.length).toBeGreaterThan(0);
+      for (let i = 0; i < 14; i++) { await f.put(`big${i}`, `b${i} ${BIG}`); await tail.poll(signal); } // x is trimmed
+      await f.put("x", "x from B", {}, {}, "origin-2");
+      await expect(tail.poll(signal)).rejects.toThrow("acceptance_without_history");
+    }, 60_000);
+  }
+  for (const [aSeated, bSeat] of [[true, undefined], [false, 9]] as const) {
+    test(`mixed seats (A ${aSeated ? "seated" : "unseated"}, B ${bSeat ? "seated" : "unseated"}): the same record from B after reconnect is a resync`, async () => {
+      const probe = await seated([]);
+      const g = await seated([probe.say("b", "x", 30, "x from B", bSeat)], "upsert", 24, aSeated);
+      g.state.pointers = g.only("a");
+      const cursor = (await g.open()).tail.cursor();
+      g.state.pointers = g.all;
+      await expect(g.open(cursor)).rejects.toThrow("acceptance_without_history");
     }, 60_000);
   }
   test("a second machine is live while the first is held whole", async () => {
