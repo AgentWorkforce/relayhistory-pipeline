@@ -82,8 +82,6 @@ export interface ListedVersion {
   lastModified?: number;
   /** The provider's ETag without quotes (absent for delete markers / unversioned stores). */
   etag?: string;
-  /** The version's stored byte size, when the listing gives one (absent for delete markers). */
-  size?: number;
 }
 export interface EraseBudget {
   /** Versions listed per invocation (hard ceiling 10,000). */
@@ -496,12 +494,11 @@ function s3Core(cfg: S3EraserConfig, label: string) {
       const modified = Date.parse(xmlText(el, "LastModified") ?? "");
       const latest = xmlText(el, "IsLatest");
       const etag = xmlText(el, "ETag")?.replace(/^"|"$/g, "");
-      const sizeText = xmlText(el, "Size"), size = sizeText !== undefined && /^\d{1,15}$/.test(sizeText) ? Number(sizeText) : undefined;
       if (strict && (!key || !versionId || /[\x00-\x1f\x7f]/u.test(versionId) || (latest !== "true" && latest !== "false")))
         throw coded("erasure_inventory", "incomplete version entry");
       // xmlText already decodes entities; decoding again would mangle a literal `&amp;`.
       if (key !== undefined && versionId !== undefined)
-        entries.push({ key, versionId, latest: latest === "true", deleteMarker: marker, ...(Number.isFinite(modified) ? { lastModified: modified } : {}), ...(etag && !marker ? { etag } : {}), ...(size !== undefined && !marker ? { size } : {}) });
+        entries.push({ key, versionId, latest: latest === "true", deleteMarker: marker, ...(Number.isFinite(modified) ? { lastModified: modified } : {}), ...(etag && !marker ? { etag } : {}) });
     }
     const truncated = xmlText(xml, "IsTruncated");
     if (strict && truncated !== "true" && truncated !== "false") throw coded("erasure_inventory", "version pagination is unproven");

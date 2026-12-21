@@ -2,7 +2,8 @@
  * Operator erase on the direct-to-S3 path, end to end: INGEST_LEDGER=s3, async admission, INGEST_S3_ERASE_FENCE=on and
  * SESSION_ERASE_STAGES=scoped on a worker-transition install (outcome erased_unverified). The real self-host ingest
  * runtime (selfhostIngestRuntime) with its async consumer, the real SQL erase ledger and write guard on PGlite (every
- * real migration), and the disposable loopback versioned MinIO fixture. Synthetic tenant and session ids only.
+ * real migration), the real inbox lifecycle read (inbox-lifecycle.ts) against the disposable loopback versioned MinIO
+ * fixture, whose lifecycle configuration this test sets and removes. Synthetic tenant and session ids only.
  */
 import { initScrubEngine } from "@rhc/lib/scrub-engine/index.ts";
 import { describe, expect, test } from "bun:test";
@@ -24,7 +25,7 @@ import type { SelfhostAdmissionConsumer } from "../../session-ingest/selfhost-ad
 import { selfhostIngestRuntime } from "../../session-ingest/selfhost-server.ts";
 import { SESSION_ERASE_PREFIX } from "../../session-ingest/session-erase.ts";
 import { sessionEraseWorker, sqlEraseLedger, sqlSessionWriteGuard } from "../runtime.ts";
-import { eraseScopedStages } from "../scoped-stages.ts";
+import { fetchBucketLifecycle, inboxLifecycleCovered } from "../inbox-lifecycle.ts";
 import { stagedObjectsAbsent } from "../selfhost-runtime.ts";
 import { eraseDiscoveredSessionBytes } from "../selfhost-eraser.ts";
 
@@ -48,7 +49,7 @@ async function scanUntilWork(w: { scan(): Promise<boolean> }): Promise<boolean> 
 }
 
 describe.skipIf(!enabled)("operator erase on the S3 ledger with async admission (scoped stages)", () => {
-  test("queued payload holds the pass; consumer refuses it; then erased_unverified with inbox copies, target bytes gone, neighbour and ledger kept", async () => {
+  test("no inbox lifecycle rule refuses the pass; with it, erased_unverified: target bytes gone, neighbour and ledger kept; re-upload refused", async () => {
     await initScrubEngine({ env: { SCRUB_ENGINE: "ts" } });
     const root = `stagesflow${crypto.randomUUID().replaceAll("-", "")}`;
     const credentials = { accessKeyId: accessKeyId!, secretAccessKey: secretAccessKey! };
@@ -61,12 +62,19 @@ describe.skipIf(!enabled)("operator erase on the S3 ledger with async admission 
     let runtime: ReturnType<typeof selfhostIngestRuntime> | undefined;
     let worker: ReturnType<typeof sessionEraseWorker> | undefined;
 
-    const s3 = async (method: string, suffix: string) => {
+    const s3 = async (method: string, suffix: string, body = "") => {
       const url = new URL(`${endpoint}/${bucket}/${suffix}`);
-      const headers = new Headers();
-      await signRequest({ method, url, headers, payloadSha256: createHash("sha256").update("").digest("hex"), region: "us-east-1", credentials });
-      return fetch(url, { method, headers, signal: AbortSignal.timeout(10_000) });
+      // PutBucketLifecycleConfiguration requires Content-MD5.
+      const headers = new Headers(body ? { "content-md5": createHash("md5").update(body).digest("base64"), "content-type": "application/xml" } : {});
+      await signRequest({ method, url, headers, payloadSha256: createHash("sha256").update(body).digest("hex"), region: "us-east-1", credentials });
+      return fetch(url, { method, headers, ...(body ? { body } : {}), signal: AbortSignal.timeout(10_000) });
     };
+    /** The operator's inbox lifecycle rule (docs/operator-session-erase-runtime.md), scoped to this run's key root. */
+    const lifecycleRule = (prefix: string, id: string) => `<Rule><ID>${id}</ID><Filter><Prefix>${prefix}</Prefix></Filter><Status>Enabled</Status>`
+      + "<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration></Rule>";
+    const lifecycleXml = `<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${lifecycleRule(`${root}/.admission-inbox/`, "inbox")}`
+      + `${lifecycleRule(`${root}/.upload-inbox/`, "upload-inbox")}</LifecycleConfiguration>`;
+    let lifecycleSet = false;
     /** Every version and delete marker under a prefix (one page is plenty for this fixture). */
     const versions = async (prefix: string): Promise<Version[]> => {
       const xml = await (await s3("GET", `?versions&prefix=${encodeURIComponent(prefix)}&max-keys=1000`)).text();
@@ -141,45 +149,53 @@ describe.skipIf(!enabled)("operator erase on the S3 ledger with async admission 
       // The global proof can never pass here: the admission inbox holds the S3 ledger.
       expect(await stagedObjectsAbsent(eraser, root, key, async () => {})).toBe(false);
 
-      // (2) One more attempt for the target, queued and not consumed; then the operator erase.
+      // (2) One more attempt for the target, queued and not consumed; then the operator erase. The bucket has no inbox
+      // lifecycle rule yet: the pass refuses before any byte work, retryably.
       await post("b-target-2", "r3", "target");
-      const erased = await runtime.app.fetch(new Request(`https://history.selfhost.test${erasePath}`, { method: "POST",
-        headers: { authorization: `Bearer ${SECRET}`, "content-type": "application/json" }, body: JSON.stringify({ requestId: "req-1", actor: { kind: "user", id: "operator-1" } }) }));
-      expect(erased.status).toBe(202);
+      const eraseRequest = (requestId: string) => runtime!.app.fetch(new Request(`https://history.selfhost.test${erasePath}`, { method: "POST",
+        headers: { authorization: `Bearer ${SECRET}`, "content-type": "application/json" }, body: JSON.stringify({ requestId, actor: { kind: "user", id: "operator-1" } }) }));
+      expect((await eraseRequest("req-1")).status).toBe(202);
+      const lifecycle = { bucket: bucket!, region: "us-east-1", endpoint: endpoint!, credentials };
       worker = sessionEraseWorker({ ledger, identity, log: l => lines.push(l), search: { erase: async () => {} }, searchLock: async (_w, action) => action(),
         bytes: {
-          stagesAbsent: (k, authorize) => stagedObjectsAbsent(eraser, root, k, authorize),
-          stages: (k, authorize, o) => eraseScopedStages(eraser, k, { keyRoot: root, authorize, ...o }),
+          stagesAbsent: (k, authorize, o) => stagedObjectsAbsent(eraser, root, k, authorize, o),
+          inboxLifecycle: async () => inboxLifecycleCovered(await fetchBucketLifecycle(lifecycle), root),
           erase: (k, authorize) => eraseDiscoveredSessionBytes(eraser, k, { keyRoot: root, bucket: bucket!, authorize, log: () => {} }),
         } });
       expect(await worker.scan()).toBe(true);
-      expect(lines.findLast(l => l.event === "operator_session_erase_pass")).toMatchObject({ outcome: "stages_pending", count: 1 });
-      expect(await ledger.receipt(key)).toMatchObject({ status: "in_progress", failure: null });
-      expect((await sessionBytes("target")).length).toBeGreaterThan(0);              // nothing deleted yet
+      expect(await ledger.receipt(key)).toMatchObject({ status: "failed", failure: { step: "stagedObjects", code: "staged_lifecycle_missing", retryable: true } });
+      expect((await sessionBytes("target")).length).toBeGreaterThan(0);              // nothing deleted
 
-      // (3) The consumer reaches the queued attempt: refused terminally, never admitted.
+      // (3) The consumer reaches the queued attempt: refused terminally, never admitted (the fence holds without bytes).
       await consume();
       expect(admissions().at(-1)).toEqual(["refused", "operator_session_erased"]);
       expect(consumer!.status()).toMatchObject({ backlog: 0 });
 
-      // (4) The next pass completes: erased_unverified, staged copies erased and counted, target bytes gone. A released
-      // run is due again after 5 s (ingest_operator_runtime_release available_at).
+      // (4) The operator applies the inbox lifecycle rule (MinIO accepts NoncurrentVersionExpiration on a prefix filter),
+      // the eraser reads it back as covering, and a repeat erase completes: erased_unverified, stagedObjects done with
+      // nothing deleted by the pass (the rule expires processed copies), target bytes gone. A released run is due again
+      // after 5 s (ingest_operator_runtime_release available_at).
+      const put = await s3("PUT", "?lifecycle", lifecycleXml);
+      expect(put.status).toBe(200);
+      lifecycleSet = true;
+      expect(inboxLifecycleCovered(await fetchBucketLifecycle(lifecycle), root)).toBe(true);
+      // A rule for another key root does not cover this one.
+      expect(inboxLifecycleCovered(await fetchBucketLifecycle(lifecycle), `${root}x`)).toBe(false);
+      expect((await eraseRequest("req-2")).status).toBe(202);
       expect(await scanUntilWork(worker)).toBe(true);
       const receipt = await ledger.receipt(key);
       expect(receipt).toMatchObject({ status: "erased_unverified", failure: null });
-      expect(receipt!.artifacts.stagedObjects.state).toBe("done");
-      expect(receipt!.artifacts.stagedObjects.count).toBeGreaterThanOrEqual(3);
-      const after = await versions(inbox);
-      expect(after.filter(v => payloadShape.test(v.key) && !v.latest)).toEqual([]);
-      expect(after.filter(v => payloadShape.test(v.key)).every(v => v.latest && v.size < 256)).toBe(true);
+      expect(receipt!.artifacts.stagedObjects).toEqual({ state: "done", count: 0 });
+      // The processed copies are left to the lifecycle rule (no listing or deletion by the pass): still noncurrent here.
+      expect((await versions(inbox)).filter(v => payloadShape.test(v.key) && !v.latest).length).toBeGreaterThanOrEqual(3);
       expect(await sessionBytes("target")).toEqual([]);
       expect((await sessionBytes("neighbour")).length).toBeGreaterThan(0);
-      const ledgerAfter = after.filter(v => /\/ledger\/|\/privacy-journal\.json$/.test(v.key));
+      const ledgerAfter = (await versions(inbox)).filter(v => /\/ledger\/|\/privacy-journal\.json$/.test(v.key));
       for (const v of ledgerBefore) expect(ledgerAfter.some(a => a.key === v.key)).toBe(true);
       expect(ledgerAfter.length).toBeGreaterThanOrEqual(ledgerBefore.length);
 
       // (5) A new upload of the target is refused 409 at async accept, before anything is staged: no new inbox payload,
-      // no canonical bytes. A delete-only sweep pass of the same step then has nothing left to remove.
+      // no canonical bytes.
       const payloadsBefore = (await versions(inbox)).filter(v => payloadShape.test(v.key)).length;
       const refused = await send("b-target-3", "r4", "target");
       expect(refused.status).toBe(409);
@@ -191,13 +207,11 @@ describe.skipIf(!enabled)("operator erase on the S3 ledger with async admission 
       await post("b-neighbour-2", "r5", "neighbour");
       await consume();
       expect(admissions().at(-1)?.[0]).toBe("admitted");
-      const sweep = await eraseScopedStages(eraser, key, { keyRoot: root, authorize: async () => {}, now: () => Date.now() + 1_000 });
-      expect(sweep).toEqual({ state: "erased", verified: true, versionsDeleted: 1 });   // the neighbour's processed copy
-      expect((await versions(inbox)).filter(v => payloadShape.test(v.key) && !v.latest)).toEqual([]);
       expect(JSON.stringify(lines)).not.toContain(SECRET);
     } finally {
       await worker?.stop();
       await runtime?.close();
+      if (lifecycleSet) await s3("DELETE", "?lifecycle").catch(() => undefined);
       await eraser.eraseStep(`${root}/`, { scope: root, authorize: async () => {} });
       await db.close();
     }

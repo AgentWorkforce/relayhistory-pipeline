@@ -6,7 +6,6 @@ import { dbErrorSnapshot } from "../session-ingest/db-error-class.ts";
 import { DeliveryError } from "../session-ingest/vendor/delivery/delivery-contracts.ts";
 import { erasureReceipt, SessionEraseServiceError, type ArtifactKey, type EraseKey, type ErasureReceipt } from "./receipt.ts";
 import type { SessionEraseBytesResult } from "./selfhost-eraser.ts";
-import type { ScopedStagesResult } from "./scoped-stages.ts";
 
 export type SessionWriteGuard = <T>(tenant: { orgId: string; workspaceId: string }, sessions: readonly [string, string][], work: () => Promise<T>) => Promise<T>;
 export interface EraseStoreIdentity { bucket: string; keyRoot: string; storeRef: string; storageNamespaceSha256?: string }
@@ -242,15 +241,17 @@ export interface EraseBytesPort {
    * runs exactly today's byte erase, with no sentinel preflight, Put or extra store permission.
    */
   erase(key: EraseKey, authorize: () => Promise<void>, opts?: { summarySentinels: boolean; requestGate?: () => number }): Promise<SessionEraseBytesResult>;
-  /** Absence of mixed-session staged/buffered/inbox payloads must be proven independently. */
-  stagesAbsent(key: EraseKey, authorize: () => Promise<void>): Promise<boolean>;
   /**
-   * SESSION_ERASE_STAGES=scoped (scoped-stages.ts): replaces `stagesAbsent`. With `fenceAtMs` (the main pass) it waits
-   * for payloads queued before the fence, then deletes processed payload copies in the workspace; without it (a sweep
-   * pass) it only deletes. Present only on a scoped install.
+   * Absence of mixed-session staged/buffered/inbox payloads must be proven independently. `orgOnly`: only the
+   * org-scoped live-batches and buffered-batches prefixes (SESSION_ERASE_STAGES=scoped, where the inbox lifecycle
+   * rule expires processed inbox copies instead).
    */
-  stages?(key: { orgId: string; workspaceId: string }, authorize: () => Promise<void>,
-    opts: { fenceAtMs?: number; requestGate?: () => number }): Promise<ScopedStagesResult>;
+  stagesAbsent(key: EraseKey, authorize: () => Promise<void>, opts?: { orgOnly?: boolean }): Promise<boolean>;
+  /**
+   * SESSION_ERASE_STAGES=scoped only (inbox-lifecycle.ts): true when the bucket's lifecycle rule expires noncurrent
+   * versions under both inbox prefixes. Absent: the global staged-objects proof, unchanged.
+   */
+  inboxLifecycle?(): Promise<boolean>;
 }
 export interface EraseSearchPort {
   /** Return only after a synchronous, tenant-scoped delete and its verification. */
@@ -285,21 +286,13 @@ export interface EraseWorkerOptions {
   searchLock<T>(work: EraseWork, run: () => Promise<T>): Promise<T>;
   log?: (fields: Record<string, unknown>) => void;
   intervalMs?: number;
-  now?: () => number;
 }
-/**
- * Scoped stages: how long a pass waits for payloads queued before the fence to be processed before it fails
- * retryably (`staged_objects_require_drain`; a repeat DELETE retries). A healthy consumer drains in seconds; a
- * dead-lettered payload needs its redrive.
- */
-export const STAGE_DRAIN_MAX_MS = 30 * 60 * 1000;
 class ErasePending extends Error {}
 class DecisionRecordsEraseFailed extends Error {}
 
 export function sessionEraseWorker(options: EraseWorkerOptions) {
   const { ledger, identity } = options;
   const log = options.log ?? (() => {});
-  const now = options.now ?? Date.now;
   let timer: ReturnType<typeof setInterval> | undefined;
   let running: Promise<boolean> | undefined;
   const runOnce = async (): Promise<boolean | "refused"> => {
@@ -317,30 +310,22 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       if (work.bucket !== identity.bucket || work.keyRoot !== identity.keyRoot || work.storeRef !== identity.storeRef
         || work.storageNamespaceSha256 !== identity.storageNamespaceSha256)
         throw new SessionEraseServiceError("unsupported_storage");
-      let stagedDeleted: number | undefined;
-      if (options.bytes.stages) {
-        // Copies that arrive after this pass are removed only by the re-verify sweeps, which exist only on a
-        // worker-transition install (erased_unverified). A preexisting install would report a verified erase.
+      const scoped = options.bytes.inboxLifecycle !== undefined;
+      if (scoped) {
+        // Copies staged after this pass expire by the inbox lifecycle rule, never by a verified pass: only a
+        // worker-transition install (erased_unverified) may run it. A preexisting install would report verified.
         if (mode !== "worker_transition") {
           await ledger.step(work, lease, "stagedObjects", "failed_retryable", 0, "staged_scope_requires_transition");
           return true;
         }
-        // The SQL fence and the receipt are created in one transaction: requestedAt is the fence time.
-        // Exactly the erase key: the receipt parser refuses any other field the work carries (bucket, keyRoot, ...).
-        const receipt = await ledger.receipt({ orgId: work.orgId, workspaceId: work.workspaceId, source: work.source, sessionId: work.sessionId }) as Pick<ErasureReceipt, "requestedAt"> | null;
-        const fenceAtMs = receipt && typeof receipt.requestedAt === "string" ? Date.parse(receipt.requestedAt) : Number.NaN;
-        if (!Number.isFinite(fenceAtMs)) throw new SessionEraseServiceError();
-        const staged = await options.bytes.stages(work, authorize, { fenceAtMs });
-        if (staged.state === "pending") {
-          if (now() - fenceAtMs > STAGE_DRAIN_MAX_MS) {
-            await ledger.step(work, lease, "stagedObjects", "failed_retryable", 0, "staged_objects_require_drain");
-            log({ event: "operator_session_erase_pass", outcome: "failed", step: "stagedObjects", code: "staged_objects_require_drain" });
-          } else log({ event: "operator_session_erase_pass", outcome: "stages_pending", count: staged.pendingPayloads });
+        const covered = await options.bytes.inboxLifecycle!().catch(() => false);
+        if (!covered) {
+          await ledger.step(work, lease, "stagedObjects", "failed_retryable", 0, "staged_lifecycle_missing");
+          log({ event: "operator_session_erase_pass", outcome: "failed", step: "stagedObjects", code: "staged_lifecycle_missing" });
           return true;
         }
-        if (!staged.verified) { log({ event: "operator_session_erase_pass", outcome: "stages_incomplete" }); return true; }
-        stagedDeleted = staged.versionsDeleted;
-      } else if (!await options.bytes.stagesAbsent(work, authorize)) {
+      }
+      if (!await options.bytes.stagesAbsent(work, authorize, scoped ? { orgOnly: true } : undefined)) {
         await ledger.step(work, lease, "stagedObjects", "failed_retryable", 0, "staged_objects_require_drain");
         return true;
       }
@@ -371,9 +356,10 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       });
       // SQL admission proved these independent pipelines absent. Sync self-host creates no stage,
       // buffered rows or history authority; the object-store absence check also passed above.
-      // Scoped: the staged copies were erased above (counted); the other pipelines are absent as before.
-      if (stagedDeleted !== undefined) await ledger.step(work, lease, "stagedObjects", "done", stagedDeleted);
-      for (const name of [...(stagedDeleted === undefined ? ["stagedObjects"] as const : []), "bufferedBatches", "bufferedRows", "historyDerivedObjects"] as const)
+      // Scoped: processed inbox copies are expired by the lifecycle rule (verified above), so stagedObjects is done
+      // with nothing deleted by this pass. The other pipelines are absent as before.
+      if (scoped) await ledger.step(work, lease, "stagedObjects", "done", 0);
+      for (const name of [...(scoped ? [] : ["stagedObjects"] as const), "bufferedBatches", "bufferedRows", "historyDerivedObjects"] as const)
         await ledger.step(work, lease, name, "not_applicable", 0);
       if (mode === "worker_transition") {
         // Legacy residual unverified (owner option 2): never completed; the bounded sweep is scheduled atomically.
@@ -423,13 +409,6 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       if (pass.bucket !== identity.bucket || pass.keyRoot !== identity.keyRoot || pass.storeRef !== identity.storeRef
         || pass.storageNamespaceSha256 !== identity.storageNamespaceSha256) throw new SessionEraseServiceError("unsupported_storage");
       let late = 0;
-      if (options.bytes.stages) {
-        await authorize();
-        // Delete-only: staged copies processed since the last pass (late or refused uploads) are removed here.
-        const staged = await options.bytes.stages(pass, authorize, { requestGate });
-        if (staged.state !== "erased" || !staged.verified) throw new ErasePending();
-        late += staged.versionsDeleted;
-      }
       for (const sessionId of pass.sessionIds) {
         await authorize();
         const result = await options.bytes.erase({ orgId: pass.orgId, workspaceId: pass.workspaceId, source: pass.source, sessionId }, authorize,
