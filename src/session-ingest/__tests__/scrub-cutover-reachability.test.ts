@@ -333,8 +333,15 @@ describe('wiring inventory is complete (source scan)', () => {
     // to read/write the stream log; raw chunks are sealed only when the materializer replays through
     // `deliver.target`, which is site #1 above (wired). withoutSlots() passes those deps through unchanged.
     ['DeliverDeps', 'src/session-ingest/selfhost-server.ts', 1], // withoutSlots(): pass-through, no target built
-    ['write/export target', 'src/session-ingest/selfhost-server.ts', 2], // new LogStreams({ store, keyRoot, writer })
-    ['write/export target', 'src/session-ingest/selfhost-server.ts', 3], // new LogMaterializer({ store, keyRoot, ... })
+    // "New sessions only" (capture-policy-hold.ts): the verdict/hold runtime holds {store, keyRoot} for its own
+    // objects (held records are scrubbed at rest with the routed scrub engine, as an inbox object is); a released
+    // hold is stored through the caller's deliver deps, i.e. the wired target above.
+    ['write/export target', 'src/session-ingest/selfhost-server.ts', 2], // capturePolicyRuntime({ store, keyRoot, ... })
+    ['write/export target', 'src/session-ingest/capture-policy-hold.ts', 1], // the runtime object it returns
+    // The sync route's deps: deps.deliver (the wired deps) spread through with custody/consent/capture policy; no target built.
+    ['DeliverDeps', 'src/session-ingest/app.ts', 1],
+    ['write/export target', 'src/session-ingest/selfhost-server.ts', 3], // new LogStreams({ store, keyRoot, writer })
+    ['write/export target', 'src/session-ingest/selfhost-server.ts', 4], // new LogMaterializer({ store, keyRoot, ... })
   ] as const;
 
   function sources(): string[] {
