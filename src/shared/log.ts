@@ -78,6 +78,8 @@ export const ALLOWED_LOG_FIELDS = new Set([
   // Only the catalog-object refusal produced by the migrator's sequence guard.
   "migration_refusal_detail",
   "route", "correlation_id",
+  // READ_API_LAGGING_AS_COMPLETE: how many sessions a search answered from a certified older pass (a count).
+  "lagging_sessions",
   // Closed values only (src/session-ingest/db-error-class.ts): never a message or stack.
   "db_error_class", "db_error_code", "db_error_basis", "error_name",
   // The pg Client 'error' line's closed message shape, the first frame's function name and the

@@ -22,8 +22,12 @@ export interface SearchProjectionState {
   record(tx: SqlExecutor, scope: SearchProjectionScope, value: { revision: number; rows: number; complete: boolean; at: Date; canonicalSessionId: string }): Promise<void>;
   /** Must include unknown/missing projection state for live pointer scopes,
    * including a first failed pass that wrote no index rows. Tenant is verified.
-   * Return cap+1 rows or overflow; never silently truncate a completeness check. */
-  partials(tenant: SearchTenant, options: { sessionId?: string; limit: number; after?: string }): Promise<{ sessions: readonly string[]; overflow: boolean }>;
+   * Return cap+1 rows or overflow; never silently truncate a completeness check.
+   * `lagging` (READ_API_LAGGING_AS_COMPLETE, the read API only; never the writer, whose freshness re-send needs every
+   * stale session): a session whose newest complete pass is certified lag-safe for its current directory epoch
+   * (lag-certify.ts) and at most `maxAgeMs` old is listed in `lagging` instead of `sessions`. Both count towards the
+   * cap. A state that cannot answer it refuses (throws), never answers without it. */
+  partials(tenant: SearchTenant, options: { sessionId?: string; limit: number; after?: string; lagging?: { maxAgeMs: number } }): Promise<{ sessions: readonly string[]; overflow: boolean; lagging?: readonly string[] }>;
 }
 
 export interface SearchServiceBinding {

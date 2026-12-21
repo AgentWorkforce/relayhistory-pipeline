@@ -130,6 +130,38 @@ export function postgresSearchState(options: { reader?: TenantRunner; backendId:
       if (!reader) throw new Error("search state tenant reader missing");
       if (!tenant.orgId || !tenant.workspaceId || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 1000) throw new Error("search state query invalid");
       if (input.after !== undefined && (typeof input.after !== "string" || input.after.length === 0)) throw new Error("search state query invalid");
+      if (input.lagging !== undefined) {
+        const maxAgeMs = input.lagging.maxAgeMs;
+        if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 1) throw new Error("search state query invalid");
+        // READ_API_LAGGING_AS_COMPLETE. Per live pointer row: `stale` is the partial predicate below, unchanged;
+        // `lag_ok` holds only while the newest complete pass (same coverage floor) is at most maxAgeMs old and is
+        // certified lag-safe for exactly the current directory epoch. Any later revision, move, tombstone or canonical
+        // change moves that epoch past the certificate, so the session is partial again until certified or indexed.
+        // A session is lagging only when every stale row of it is lag_ok.
+        const { rows } = await reader(tenant.orgId, tenant.workspaceId, tx => tx.query<{ session_id: string; lagging: boolean }>(
+          `SELECT session_id, bool_and(lag_ok) AS lagging FROM (
+             SELECT coalesce(p.canonical_session_id,p.session_id) AS session_id,
+                    (s.last_complete_epoch IS NOT NULL AND s.coverage_from_ms = $5::bigint
+                      AND s.lag_safe_epoch IS NOT DISTINCT FROM d.event_projection_epoch AND s.lag_safe_epoch IS NOT NULL
+                      AND s.last_complete_at >= clock_timestamp() - make_interval(secs => $8::double precision / 1000)) AS lag_ok
+             FROM sessions.session_index p
+             LEFT JOIN ${table} s ON s.backend_id=$3 AND s.org_id=p.org_id AND s.workspace_id=p.workspace_id AND s.source=p.harness AND s.session_id=p.session_id
+             LEFT JOIN sessions.session_directory d ON d.org_id=p.org_id AND d.workspace_id=p.workspace_id AND d.harness=p.harness AND d.session_id=coalesce(p.canonical_session_id,p.session_id)
+             WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.deleted_at IS NULL
+               AND ($4::text IS NULL OR p.session_id=$4 OR coalesce(p.canonical_session_id,p.session_id)=$4)
+               AND ($7::text IS NULL OR coalesce(p.canonical_session_id,p.session_id) > $7)
+               AND (s.complete IS DISTINCT FROM true OR d.event_projection_ready IS DISTINCT FROM true
+                 OR s.canonical_session_id IS DISTINCT FROM coalesce(p.canonical_session_id,p.session_id)
+                 OR s.source_epoch IS DISTINCT FROM d.event_projection_epoch OR s.coverage_from_ms IS DISTINCT FROM $5::bigint)
+           ) stale GROUP BY session_id ORDER BY session_id LIMIT $6`,
+          [tenant.orgId, tenant.workspaceId, backendId, input.sessionId ?? null, fromMs, input.limit + 1, input.after ?? null, maxAgeMs]));
+        const page = rows.slice(0, input.limit);
+        return {
+          sessions: page.filter(r => r.lagging !== true).map(r => r.session_id),
+          lagging: page.filter(r => r.lagging === true).map(r => r.session_id),
+          overflow: rows.length > input.limit,
+        };
+      }
       const { rows } = await reader(tenant.orgId, tenant.workspaceId, tx => tx.query<{ session_id: string }>(
         `SELECT DISTINCT coalesce(p.canonical_session_id,p.session_id) AS session_id
          FROM sessions.session_index p
