@@ -75,7 +75,7 @@ idle time above 10 seconds.
 
 ## When access ends
 
-A stream sends content for at most 30 seconds, counted from when its request was authorized (before the stream reads anything), however slowly it opens and however late the client first reads it; a body first read after that gets only the `end` frame. A reconnect runs every check again. A client that stops reading
+A stream sends content for at most 30 seconds, counted from the moment its bearer verified (before the erase-fence lookups and before the stream reads anything), however slowly it opens and however late the client first reads it; a body first read after that gets only the `end` frame. A reconnect runs every check again. A client that stops reading
 without leaving is ended after 60 seconds: its body errors (so node:http and the Worker runtime drop the
 response; the Worker's wrapper sees the failure even if nothing pulls again, and closes the tenant client once),
 any read the stream is waiting on is aborted, and its slot (with its charge) is given back only once the
@@ -103,7 +103,10 @@ Each open stream holds its window and the parsed manifest of every machine it re
 upload (some 6 MiB for a session at the manifest limit), plus about 200 bytes per record that aged out of its
 window, plus the batch it last returned until that has been sent. A stream reserves that before it reads
 anything: each manifest body before it is fetched and parsed (about twice its stored size; at most four are
-fetched and parsed at once per process or isolate, and the body read is held to the size its HEAD gave, so a
+fetched and parsed at once per process or isolate, and nothing waits for one of those four: a fifth is refused
+outright, so a load that never settles cannot hold later streams. An opening refused that way gets `live_busy`, a
+following stream simply looks again on its next tick, and a check before content ends the stream with
+`end` (`renew`) at the last cursor the client was given. The body read is held to the size its HEAD gave, so a
 manifest replaced by a larger one in between is a `resync`), its whole opening at its peak (window and batch, a stretched
 opening included), and each advance with the manifest's growth. One that would take the total past the budget (128 MiB per self-host process, 48 MiB per hosted isolate, where
 each stream reads its manifests for itself) is refused with `live_busy` (503) when it opens, and ends with a `resync` (reason `live_busy`) while it follows.

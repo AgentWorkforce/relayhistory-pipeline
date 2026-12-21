@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { createReadApi, type ReadApiDeps } from "../app.ts";
 import type { CanonicalDeps, CanonicalIdentity, CanonicalPointer } from "../canonical.ts";
 import { LiveSlots, liveBody, liveFrames, livePollMs, type LiveStats } from "../live-stream.ts";
-import { LIVE_CATCHUP_CHUNKS, LIVE_CURSOR_PREFIX, LIVE_FOLLOW_BYTES, LIVE_MANIFEST_ENTRY_BYTES, LIVE_WINDOW_CHUNKS, LiveBusy, LiveResync, LiveTail, SharedManifests, sharedManifests } from "../live-tail.ts";
+import { LIVE_CATCHUP_CHUNKS, LIVE_CURSOR_PREFIX, LIVE_FOLLOW_BYTES, LIVE_MANIFEST_ENTRY_BYTES, LIVE_WINDOW_CHUNKS, LiveBusy, LiveLoadsBusy, LiveResync, LiveTail, SharedManifests, liveManifestLoadsRunning, sharedManifests } from "../live-tail.ts";
 import { objectStoreManifestReader } from "../../../packages/pipeline/src/lib/pipeline/adapter.ts";
 import { readApiHttpServer, writeBody } from "../server.ts";
 import { EventEmitter } from "node:events";
@@ -156,7 +156,7 @@ describe("LiveTail", () => {
     expect(charged.at(-1)!).toBeLessThanOrEqual(held - batch);
   }, 60_000);
 
-  test("manifest bodies are charged before they are read, and at most four are read at once", async () => {
+  test("manifest bodies are charged before they are read, and at most four are read at once (the rest are refused, not queued)", async () => {
     const f = await fixture();
     for (let i = 0; i < 5; i++) await f.put(`r${i}`, `t${i}`);
     await f.index();
@@ -175,10 +175,16 @@ describe("LiveTail", () => {
     }) as typeof store.getObject;
     try {
       const tails = Array.from({ length: 12 }, cold);
-      await Promise.all(tails.map(async (t) => { expect(await t.refresh(signal)).toBe(true); await t.open(signal); }));
+      const results = await Promise.allSettled(tails.map(async (t) => { expect(await t.refresh(signal)).toBe(true); return t.open(signal); }));
+      const refusedNow = results.filter((r) => r.status === "rejected");
+      expect(refusedNow.every((r) => (r as PromiseRejectedResult).reason instanceof LiveLoadsBusy)).toBe(true);
+      expect(results.filter((r) => r.status === "fulfilled").length).toBeGreaterThan(0);
+      // Every refused stream opens once the slots are free again.
+      for (const [i, r] of results.entries()) if (r.status === "rejected") await tails[i]!.open(signal);
     } finally { store.getObject = original; }
     expect(most).toBeGreaterThan(1);
     expect(most).toBeLessThanOrEqual(4);
+    expect(liveManifestLoadsRunning()).toBe(0);
   }, 60_000);
 
   const BIG = "lorem ipsum dolor ".repeat(3000); // about 54 KB: ten of them make the window trim
@@ -446,7 +452,9 @@ describe("LiveTail", () => {
     const one = 20 * LIVE_MANIFEST_ENTRY_BYTES;
     const cache = new SharedManifests(f.canonical.store,
       (max) => objectStoreManifestReader(f.canonical.store, { provider: "s3", bucket: "fixture", maxBytes: max }), 0, 3000, Date.now, one);
-    await Promise.all(f.state.pointers.map((p) => cache.head(p.manifest_key)));
+    const settled = await Promise.allSettled(f.state.pointers.map((p) => cache.head(p.manifest_key)));
+    // At most four load at once: the others are refused outright, never held.
+    expect(settled.filter((r) => r.status === "rejected").every((r) => (r as PromiseRejectedResult).reason instanceof LiveLoadsBusy)).toBe(true);
     await Bun.sleep(0);
     expect(cache.cachedBytes()).toBeLessThanOrEqual(one); // without any further read
   });
@@ -583,6 +591,81 @@ describe("LiveTail", () => {
   });
 });
 
+describe("manifest load slots", () => {
+  test("five distinct streams with four loads pending: the fifth is refused at once, never queued, and all recover", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    // Every manifest body read waits on a gate: four loads stay pending as long as we hold them.
+    const gates: Array<() => void> = [];
+    // A failing assertion must not leave slots held for the tests after this one.
+    cleanup.push(() => { const release = () => { gates.splice(0).forEach((r) => r()); if (liveManifestLoadsRunning() > 0) setTimeout(release, 1); }; release(); });
+    const store = new Proxy(f.canonical.store, {
+      get(target, name) {
+        const value = Reflect.get(target, name) as unknown;
+        if (name !== "getObject" || typeof value !== "function") return value;
+        return async (...args: unknown[]) => {
+          if (String(args[0]).endsWith("manifest.json")) await new Promise<void>((resolve) => gates.push(resolve));
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+    }) as ObjectStore;
+    const canonical = { ...f.canonical, store };
+    // Distinct streams: each its own manifest cache, so none joins another's pending read.
+    const stream = () => new LiveTail({ canonical: () => canonical, manifests: sharedManifests(canonical, 0) }, ID);
+    const tails = Array.from({ length: 5 }, stream);
+    for (const t of tails) expect(await t.refresh(signal)).toBe(true);
+    const pending = tails.slice(0, 4).map((t) => t.open(signal));
+    while (gates.length < 4) await Bun.sleep(1);
+    expect(liveManifestLoadsRunning()).toBe(4);
+    // The fifth does not wait on the others' release: it is refused immediately (an open answers live_busy).
+    const fifth = await tails[4]!.open(signal).then(() => "opened", (e) => e);
+    expect(fifth).toBeInstanceOf(LiveLoadsBusy);
+    expect(fifth).toBeInstanceOf(LiveBusy);
+    // A cancelled owner frees its slot on settling; then every other owner settles too.
+    gates.splice(0).forEach((release) => release());
+    const opened = await Promise.all(pending);
+    expect(opened.every((a) => a.events.length === 1)).toBe(true);
+    expect(liveManifestLoadsRunning()).toBe(0);
+    // Recovery: the refused stream opens once a slot is free.
+    const retry = tails[4]!.open(signal);
+    while (gates.length < 1) await Bun.sleep(1);
+    gates.splice(0).forEach((release) => release());
+    expect(texts((await retry).events)).toEqual(["one"]);
+    expect(liveManifestLoadsRunning()).toBe(0);
+  });
+
+  test("a following stream whose poll finds no free slot just looks again on its next tick", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { tail } = await opened(f);
+    await f.put("r2", "two"); await f.index();
+    expect(await tail.refresh(signal)).toBe(true);
+    // Hold every slot with loads that never read: four tails whose body reads wait on a gate.
+    const gates: Array<() => void> = [];
+    // A failing assertion must not leave slots held for the tests after this one.
+    cleanup.push(() => { const release = () => { gates.splice(0).forEach((r) => r()); if (liveManifestLoadsRunning() > 0) setTimeout(release, 1); }; release(); });
+    const store = new Proxy(f.canonical.store, {
+      get(target, name) {
+        const value = Reflect.get(target, name) as unknown;
+        if (name !== "getObject" || typeof value !== "function") return value;
+        return async (...args: unknown[]) => {
+          if (String(args[0]).endsWith("manifest.json")) await new Promise<void>((resolve) => gates.push(resolve));
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+    }) as ObjectStore;
+    const canonical = { ...f.canonical, store };
+    const holders = Array.from({ length: 4 }, () => new LiveTail({ canonical: () => canonical, manifests: sharedManifests(canonical, 0) }, ID));
+    for (const h of holders) await h.refresh(signal);
+    const held = holders.map((h) => h.open(signal));
+    while (gates.length < 4) await Bun.sleep(1);
+    expect(await tail.poll(signal)).toBeNull();
+    gates.splice(0).forEach((release) => release());
+    await Promise.all(held);
+    expect(texts((await tail.poll(signal))!.events)).toEqual(["two"]);
+  });
+});
+
 describe("liveFrames", () => {
   const collect = async (f: Awaited<ReturnType<typeof fixture>>, step: (n: number) => Promise<void> | void, allowed = async () => true,
     over: { maxMs?: number; refreshMs?: number; cursor?: string; now?: () => number; authorizedAt?: number } = {}) => {
@@ -616,6 +699,19 @@ describe("liveFrames", () => {
     expect(out.join("")).toContain("one");
     expect(out.join("")).not.toContain("too late");
     expect(out.at(-1)!.startsWith("event: end")).toBe(true);
+  });
+  test("no load slot for the check before content: the stream ends resumably with renew, nothing sent", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const { tail, first } = await opened(f);
+    tail.verify = async () => { throw new LiveLoadsBusy(); };
+    const stats: LiveStats = { frames: 0, events: 0, lagMs: [], reason: "closed" };
+    const out: string[] = [];
+    for await (const text of liveFrames({ tail, identity: ID, allowed: async () => true, signal: new AbortController().signal }, first, stats)) out.push(text);
+    expect(out.length).toBe(2);
+    expect(out[0]!.startsWith("event: ready")).toBe(true);
+    expect(out[1]).toBe(`event: end\ndata: {"reason":"renew"}\n\n`);
+    expect(out.some((t) => t.startsWith("event: events"))).toBe(false);
   });
   test("ready, snapshot, live activity, then an end frame whose cursor resumes", async () => {
     const f = await fixture();
@@ -865,6 +961,22 @@ describe("GET /v1/sessions/:id/live", () => {
       const res = await app(f, { live: { tail, slots: new LiveSlots(10, 1) } }).api.request(path, auth);
       expect(res.status).toBe(200);
       expect(await res.text()).toBe(`event: end\ndata: {"reason":"renew"}\n\n`);
+    } finally { clock.mockRestore(); }
+  });
+
+  test("the stream's time starts at bearer verification: a slow erase-fence lookup comes out of it", async () => {
+    const f = await fixture();
+    await f.put("r1", "one"); await f.index();
+    const real = Date.now;
+    let skew = 0, lookups = 0;
+    const clock = spyOn(Date, "now").mockImplementation(() => real() + skew);
+    try {
+      // The first operator-fence lookup (the session middleware, before the route) takes 31 s and says "not fenced".
+      const operatorErased = async () => { if (++lookups === 1) skew = 31_000; return false; };
+      const res = await app(f, { operatorErased }).api.request(path, auth);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe(`event: end\ndata: {"reason":"renew"}\n\n`);
+      expect(lookups).toBeGreaterThan(0);
     } finally { clock.mockRestore(); }
   });
 

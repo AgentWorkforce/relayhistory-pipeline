@@ -687,6 +687,8 @@ export function createReadApi(deps: ReadApiDeps) {
       correlationId: string;
       /** Date.now() when the request entered the log middleware. */
       requestStarted: number;
+      /** Date.now() right after the bearer verified: where a live stream's time starts. */
+      authorizedAt: number;
       /** READ_API_OWNER_BUFFERED_PHASE_LOG=1: the events route's owner-buffered phase times, added to the request line. */
       obPhases?: OwnerBufferedPhaseTimer;
     };
@@ -843,6 +845,7 @@ export function createReadApi(deps: ReadApiDeps) {
     if (!identity.scopes.includes("rth:read"))
       return c.json({ error: { code: "forbidden", message: "missing required scope: rth:read" }, correlationId: c.get("correlationId") }, 403);
     c.set("identity", identity);
+    c.set("authorizedAt", Date.now());
     await next();
     c.header("X-Relayhistory-Workspace-Id", identity.workspaceId);
   });
@@ -1278,8 +1281,9 @@ export function createReadApi(deps: ReadApiDeps) {
   });
 
   app.get("/v1/sessions/:sessionId/live", async (c) => {
-    // The bearer was verified before this handler: the stream's time runs from here, before any I/O.
-    const authorizedAt = Date.now();
+    // The stream's time runs from the bearer's verification (auth middleware), so the erase-fence lookups and
+    // everything else before the first frame come out of it.
+    const authorizedAt = c.get("authorizedAt");
     let release: LiveLease | null = null;
     const closed = new AbortController();
     try {

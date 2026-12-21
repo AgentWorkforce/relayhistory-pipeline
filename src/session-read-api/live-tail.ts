@@ -67,6 +67,15 @@ export const LIVE_EVIDENCE_BYTES = 200;
 export class LiveBusy extends Error {
   constructor() { super("live_busy"); this.name = "LiveBusy"; }
 }
+/**
+ * Every manifest load slot of this process or isolate is taken. Nothing waits for one: a wait would be released by
+ * another request's `finally`, which a Worker isolate cannot be relied on to deliver across requests, and an owner
+ * that never settles would hold every later open with no deadline. An open answers live_busy; a poll tries again on
+ * its next tick; a check before content ends the stream resumably.
+ */
+export class LiveLoadsBusy extends LiveBusy {
+  constructor() { super(); this.name = "LiveLoadsBusy"; }
+}
 const READ_CONCURRENCY = 16;
 /**
  * A manifest body costs about this many times its stored size once parsed with its chain: an entry is about 400
@@ -76,12 +85,13 @@ export const LIVE_MANIFEST_PARSE_FACTOR = 2;
 /** Manifest bodies read and parsed at once, per process or isolate, whatever the number of streams. */
 export const LIVE_MANIFEST_LOADS = 4;
 let loadsRunning = 0;
-const loadsWaiting: Array<() => void> = [];
 async function oneLoad<T>(load: () => Promise<T>): Promise<T> {
-  while (loadsRunning >= LIVE_MANIFEST_LOADS) await new Promise<void>((resolve) => loadsWaiting.push(resolve));
+  if (loadsRunning >= LIVE_MANIFEST_LOADS) throw new LiveLoadsBusy();
   loadsRunning++;
-  try { return await load(); } finally { loadsRunning--; loadsWaiting.shift()?.(); }
+  try { return await load(); } finally { loadsRunning--; }
 }
+/** Test only: the load slots in use. */
+export const liveManifestLoadsRunning = () => loadsRunning;
 const digest = (value: string) => value.replace(/^\\x/u, "").toLowerCase();
 const keyTag = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 16);
 
@@ -323,7 +333,13 @@ export class LiveTail {
 
   /** Whatever was stored since the last call, or null. Reads one HEAD per manifest when nothing changed. */
   async poll(signal: AbortSignal): Promise<LiveAdvance | null> {
-    const heads = await this.heads();
+    let heads;
+    try { heads = await this.heads(); }
+    catch (error) {
+      // No load slot free: nothing changes for this stream; the next tick looks again.
+      if (error instanceof LiveLoadsBusy) return null;
+      throw error;
+    }
     if (heads.every(({ key, head }) => this.sources.get(key)?.position.chunks === head.manifest.raw.chunks.length)
       && heads.length === this.sources.size && heads.every(({ key, head }) => this.same(key, head))) return null;
     return this.advance(signal, heads);

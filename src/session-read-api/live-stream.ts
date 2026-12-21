@@ -19,7 +19,7 @@
  */
 import type { CanonicalIdentity } from "./canonical.ts";
 import { CanonicalReadError } from "./canonical.ts";
-import { LiveBusy, LiveResync, LiveTail, type LiveAdvance } from "./live-tail.ts";
+import { LiveBusy, LiveLoadsBusy, LiveResync, LiveTail, type LiveAdvance } from "./live-tail.ts";
 
 export const LIVE_MAX_MS = 30_000;
 /** A client that stopped reading never reaches the end frame: its slot is taken back this long after opening. */
@@ -140,6 +140,8 @@ export async function* liveFrames(options: LiveStreamOptions, first: LiveAdvance
     stats.reason = "closed";
   } catch (caught) {
     if (signal.aborted) { stats.reason = "closed"; return; }
+    // No manifest load slot for the check before content: nothing was sent past the last cursor, so the client resumes.
+    if (caught instanceof LiveLoadsBusy) { yield renew(); return; }
     // Over budget while following: the client reloads, as with any other change it cannot be shown exactly.
     const error = caught instanceof LiveBusy ? new LiveResync("live_busy") : caught;
     stats.reason = error instanceof LiveResync || error instanceof CanonicalReadError ? error.reason : "unavailable";
