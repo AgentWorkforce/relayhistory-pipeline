@@ -177,35 +177,80 @@ noncurrent versions: async consumption overwrites an attempt with a small tombst
 upload object.
 
 With `SESSION_ERASE_STAGES=scoped`, a bucket lifecycle rule expires those processed copies, not the erase worker
-(`src/session-erase/inbox-lifecycle.ts`):
+(`src/session-erase/inbox-lifecycle.ts`).
 
-- **The rule.** NoncurrentVersionExpiration on exactly the two inbox prefixes, NoncurrentDays 1. It never touches a
-  current version, so the ledger, journal, fences and queued attempts are safe. It covers every path that stages a
-  copy (late, refused, alias or direct uploads), with no listing. Canonical bytes (`<keyRoot>/<org>/...`) are
-  outside both prefixes, so the canonical eraser's "no expiry under the key root" requirement still holds there.
-  The check fails closed (`staged_lifecycle_missing`) unless the configuration has exactly this scope:
-  - each inbox prefix has an Enabled rule whose plain prefix filter is exactly that prefix, with
-    NoncurrentVersionExpiration NoncurrentDays 1, no NewerNoncurrentVersions and no `Expiration` (current versions
-    or delete markers);
-  - no other enabled rule that can touch the key root expires anything, current or noncurrent. A tag or size
-    condition counts as touching it. Rules elsewhere in the bucket, transitions and abort-multipart cleanups do not
-    matter.
-- **When copies are gone.** S3 applies lifecycle asynchronously, so staged copies of an erased session expire
-  within NoncurrentDays plus S3's lifecycle lag: **within about 48 hours of the erase**. The receipt does not
-  carry this yet; the pass log line carries `staged_copies_expire_within_hours: 48`.
-- **The pass.** It requires a worker-transition install; a preexisting install refuses with
-  `staged_scope_requires_transition`. It reads the bucket's lifecycle configuration with the eraser's credentials.
-  If the rule is missing or unreadable, the receipt fails retryably with `staged_lifecycle_missing`; apply the
-  rule, then repeat the DELETE. It still proves the org-scoped `live-batches` and `buffered-batches` prefixes empty
-  (`staged_objects_require_drain`), then erases as before. `stagedObjects` is recorded done with count 0 (copies
-  expire within about 48 hours, above), and the outcome is `erased_unverified`. Sweeps are unchanged.
-- **The fence.** The writer drain is unchanged: the async consumer and upload promotion deliver through the same
-  SQL write obligations and S3 tombstones as synchronous admission. Async accept also refuses an erased session
-  409 before staging it.
-- **Startup.** Scoped is refused unless `INGEST_LEDGER=s3`, `INGEST_S3_ERASE_FENCE=on` and an S3 store.
+**The rule.**
+- NoncurrentVersionExpiration on exactly the two inbox prefixes, NoncurrentDays 1.
+- It covers every path that stages a copy (late, refused, alias or direct uploads), with no listing.
+- It never touches a current version: the ledger, journal, fences, outcomes and queued attempts stay.
+- It does expire their *noncurrent history* after a day: earlier versions of S3-ledger objects, the journal,
+  the fences, outcome and status objects. Nothing reads that history (no code requests a version id), but it
+  removes rollback and forensic history under those prefixes.
+- Any other rule that expires anything under the key root must be **removed, not merged**. For example, the
+  object-storage module's bucket-wide `expire-noncurrent-versions` (set `noncurrent_version_expiration_days = 0`).
 
-The rule an operator applies (`aws s3api put-bucket-lifecycle-configuration --bucket <bucket> --lifecycle-configuration file://rule.json`;
-merge it into any existing rules, since the call replaces the whole configuration):
+**The check.** The eraser reads the configuration through its own lifecycle read (1 MiB cap, strict UTF-8) and the
+same hardened parser the summary-sentinel preflight uses. The check passes only with exactly this scope:
+- each inbox prefix has an Enabled rule whose plain prefix filter is exactly that prefix, with
+  NoncurrentVersionExpiration NoncurrentDays 1, no NewerNoncurrentVersions and no `Expiration` (current versions or
+  delete markers);
+- no other enabled rule that can touch the key root expires anything, current or noncurrent. A tag-only or
+  size-only filter counts as touching it. Rules elsewhere in the bucket, transitions and abort-multipart cleanups
+  do not matter.
+
+The sentinel preflight (`assertNoExpiryUnderRoot`) still refuses every expiring rule under the key root, except
+exactly these two on a scoped install.
+
+**When processed copies are gone.** About two days after each copy is *processed*, that is, after it becomes
+noncurrent at consumption or promotion. This is not two days after the erase, and it is store-dependent:
+- S3 rounds eligibility up to the next midnight UTC, then runs lifecycle asynchronously.
+- S3-compatible stores (MinIO's scanner, Ceph RGW's lifecycle window) can take longer.
+- The receipt does not carry this. The pass log line carries `staged_copies_expire_after_processing_hours: 48`.
+
+**What the rule does not cover (residual).** A copy that stays *current* never expires under a noncurrent rule:
+- an attempt queued at erase time that is dead-lettered (`admission_invalid`, or waiting on its marker);
+- an upload never promoted (`history_upload_direct_excluded`, a missing witness key);
+- uploads left in the prefix after direct upload is switched off.
+
+This release does not erase them. To remove one, either:
+- **redrive it:** the consumer refuses the session 409, and the copy becomes noncurrent and expires; or
+- **delete it manually**, every version.
+
+The receipt stays `erased_unverified` (residual unverified).
+
+**The pass.**
+1. It requires a worker-transition install. A preexisting install refuses with `staged_scope_requires_transition`.
+2. It checks the lifecycle configuration:
+   - **`staged_lifecycle_missing`** (retryable): the configuration is readable but not exactly this scope. Apply
+     the rule and remove other expiring rules under the key root, then repeat the DELETE.
+   - **`staged_lifecycle_unreadable`** (retryable): the read failed (permission, timeout, a store error, a
+     malformed document). Fix the read, not the rule.
+3. It still proves the org-scoped `live-batches` and `buffered-batches` prefixes empty
+   (`staged_objects_require_drain`), then erases as before.
+4. **`stagedObjects` done, count 0** means: this pass deleted no staged copy, and it verified that the exact inbox
+   rule is in force. It does not mean every staged copy is already gone (see above).
+5. The outcome is `erased_unverified`.
+
+**Sweeps.** Sweep passes re-check the rule. When it is not exactly in force or not readable, they log
+`operator_session_erase_sweep` / `lifecycle_check` with the code, and continue the canonical sweep.
+
+**The fence.**
+- The writer drain is unchanged: the async consumer and upload promotion deliver through the same SQL write
+  obligations and S3 tombstones as synchronous admission.
+- Async accept also refuses an erased session 409 before staging it:
+  - it uses the same session identity as delivery, with every record counted;
+  - at most 16 tombstone reads are in flight.
+
+**Startup.** Scoped is refused unless all of these hold:
+- `SESSION_ERASE_BYTES_ENABLED=1`;
+- `SESSION_ERASE_WORKER_TRANSITION=1`;
+- `INGEST_LEDGER=s3`;
+- `INGEST_S3_ERASE_FENCE=on`;
+- an S3 store.
+
+**Applying it.** `aws s3api put-bucket-lifecycle-configuration --bucket <bucket> --lifecycle-configuration
+file://rule.json` replaces the whole configuration. Keep the rules that touch nothing under the key root, and
+remove every other expiring rule under it:
 
 ```json
 {"Rules": [
