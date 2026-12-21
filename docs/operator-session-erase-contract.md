@@ -447,6 +447,13 @@ guessable should treat these log lines as it treats the ids themselves.
 - the 050010 admission checks are installed;
 - **no org** is in a storage mode the operator erase refuses (lazy policy present, any buffered admission, any
   buffered batch), so a `true` is never contradicted by an org that would answer 503.
+- the erase admission of migration 20261208030000 admits (`sessions.operator_erase_admission_v1`, checked first):
+  on a `preexisting` install no summary or status worker has run, or on a `worker_transition` install
+  `SESSION_ERASE_UNVERIFIED_OUTCOME=1`; and the install mode matches the deployment's
+  `SESSION_ERASE_WORKER_TRANSITION`. The owner route begins an operator run that only the shared erase worker
+  completes, and that worker refuses every run admission refuses, so an owner request is refused the same way
+  (503 `unsupported_storage`) before any fence. On a `worker_transition` install an owner erase ends
+  `erased_unverified`, like an operator one.
 
 Otherwise `false`. A database that cannot be asked is 503 `unavailable`, never a guessed `true`. A 403 on an
 owner path proves nothing about readiness, and the capability never authorizes a session.
