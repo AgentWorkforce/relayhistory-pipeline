@@ -20,7 +20,7 @@ import { eraserRoleCredentials, refuseAwsRoleOnAzure, sessionEraseOpenSearchAuth
 import type { AwsCredentials } from "../../packages/object-store/src/sigv4.ts";
 import { sessionEraseWorker, sqlDecisionRecordsErase, sqlEraseLedger, sqlSessionWriteGuard, type EraseDecisionRecordsPort, type EraseSearchPort, type EraseStoreIdentity, type EraseWork } from "./runtime.ts";
 import { SessionEraseServiceError } from "./receipt.ts";
-import { fetchBucketLifecycle, inboxLifecycleCovered } from "./inbox-lifecycle.ts";
+import { inboxLifecycleState, isExactInboxRule, type InboxLifecycleState } from "./inbox-lifecycle.ts";
 
 function writerEndpoint(env: NodeJS.ProcessEnv): string | null {
   if (!env.LOCKER_ENDPOINT) return null;
@@ -264,12 +264,15 @@ export function summaryLockPort(pool: Pick<pg.Pool, "connect">): SummarySentinel
  * sentinel, a noncurrent version or a delete marker under the key root (assertNoExpiryUnderRoot). Read-only; needs
  * s3:GetBucketVersioning and s3:GetLifecycleConfiguration on the eraser identity. Anything unreadable refuses.
  */
-export function s3SentinelPreflight(eraser: ReturnType<typeof createS3Eraser>, keyRoot: string, writerKms: boolean): (gate?: () => number) => Promise<void> {
+export function s3SentinelPreflight(eraser: ReturnType<typeof createS3Eraser>, keyRoot: string, writerKms: boolean,
+  opts: { exemptInboxRules?: boolean } = {}): (gate?: () => number) => Promise<void> {
   // Each read is gated by the caller's protected deadline (review R3), like every data-plane request.
   return async (gate) => {
     const versioning = await eraser.bucketVersioning(gate);
     if (versioning.status !== "Enabled") throw new SessionEraseRefused(versioning.status === "unreadable" ? "versioning_unreadable" : "store_not_versioned");
-    assertNoExpiryUnderRoot(await eraser.bucketLifecycle(gate), keyRoot);
+    // SESSION_ERASE_STAGES=scoped: exactly the inbox lifecycle rules (noncurrent-only, the two dot prefixes) are allowed.
+    assertNoExpiryUnderRoot(await eraser.bucketLifecycle(gate), keyRoot,
+      opts.exemptInboxRules ? { exempt: (rule) => isExactInboxRule(rule, keyRoot) } : {});
     // Also needs s3:GetEncryptionConfiguration on the eraser identity.
     assertSentinelEncryption(await eraser.bucketEncryption(gate), writerKms);
   };
@@ -320,6 +323,7 @@ export async function buildSelfhostEraseRuntime(input: {
   let config: ReturnType<typeof bytesConfig>;
   let eraser: PagedEraser;
   let sentinelPreflight: (() => Promise<void>) | undefined;
+  let inboxLifecycle: ((g?: () => number) => Promise<InboxLifecycleState>) | undefined;
   // Azure: the data-plane preflight gates the worker's byte work, never this startup (azure-target.ts).
   let gate = <T>(work: () => Promise<T>) => work();
   // Azure's data-plane preflight (a probe write and erase) runs at most once per process. A sweep pass never runs it
@@ -363,7 +367,12 @@ export async function buildSelfhostEraseRuntime(input: {
     eraser = s3;
     // The self-host Locker writer sends no request-level SSE (src/shared/locker.ts buildLockerStore: createS3Store
     // without serverSideEncryption / sseKmsKeyId), so the bucket default alone decides the ETag format.
-    sentinelPreflight = s3SentinelPreflight(s3, config.keyRoot, false);
+    sentinelPreflight = s3SentinelPreflight(s3, config.keyRoot, false, input.stagesScoped ? { exemptInboxRules: true } : {});
+    if (input.stagesScoped) {
+      const keyRoot = config.keyRoot;
+      // The same eraser read (1 MiB cap, strict UTF-8) and the same hardened parser as the preflight.
+      inboxLifecycle = async (g) => inboxLifecycleState(await s3.bucketLifecycle(g), keyRoot);
+    }
   }
   // Summary sentinels (design rev 6): every erased session dir keeps a content-free barrier at its summary keys,
   // installed under Bob Costas's own summary locks. The Azure store's own preflight (versioning, soft delete) gates
@@ -392,9 +401,7 @@ export async function buildSelfhostEraseRuntime(input: {
         authorize, log: input.log, ...(opts?.summarySentinels ? { summarySentinels } : {}),
         ...(opts?.requestGate ? { requestGate: opts.requestGate } : {}), ...provider })),
       stagesAbsent: (key, authorize, opts) => gate(() => stagedObjectsAbsent(eraser, config.keyRoot, key, authorize, opts)),
-      ...(input.stagesScoped ? { inboxLifecycle: async () => inboxLifecycleCovered(await fetchBucketLifecycle({ bucket: config.bucket,
-        region: config.region, ...(config.endpoint ? { endpoint: config.endpoint } : {}),
-        credentials: sessionEraseS3Credentials(env, roleCredentials), fetch: timed }), config.keyRoot) } : {}),
+      ...(inboxLifecycle ? { inboxLifecycle: (g?: () => number) => gate(() => inboxLifecycle!(g)) } : {}),
     },
     async searchLock(work, action) {
       const client = await input.pool.connect();

@@ -6,7 +6,7 @@ import { dbErrorSnapshot } from "../session-ingest/db-error-class.ts";
 import { DeliveryError } from "../session-ingest/vendor/delivery/delivery-contracts.ts";
 import { erasureReceipt, SessionEraseServiceError, type ArtifactKey, type EraseKey, type ErasureReceipt } from "./receipt.ts";
 import type { SessionEraseBytesResult } from "./selfhost-eraser.ts";
-import { INBOX_LIFECYCLE_EXPIRY_HOURS } from "./inbox-lifecycle.ts";
+import { INBOX_LIFECYCLE_EXPIRY_AFTER_PROCESSING_HOURS, type InboxLifecycleState } from "./inbox-lifecycle.ts";
 
 export type SessionWriteGuard = <T>(tenant: { orgId: string; workspaceId: string }, sessions: readonly [string, string][], work: () => Promise<T>) => Promise<T>;
 export interface EraseStoreIdentity { bucket: string; keyRoot: string; storeRef: string; storageNamespaceSha256?: string }
@@ -249,10 +249,11 @@ export interface EraseBytesPort {
    */
   stagesAbsent(key: EraseKey, authorize: () => Promise<void>, opts?: { orgOnly?: boolean }): Promise<boolean>;
   /**
-   * SESSION_ERASE_STAGES=scoped only (inbox-lifecycle.ts): true when the bucket's lifecycle rule expires noncurrent
-   * versions under both inbox prefixes. Absent: the global staged-objects proof, unchanged.
+   * SESSION_ERASE_STAGES=scoped only (inbox-lifecycle.ts inboxLifecycleState): "covered" when the bucket's lifecycle
+   * configuration has exactly the inbox scope, "missing" when it is readable but not, "unreadable" on a failed read
+   * or a malformed document. `gate`: sweep passes' request gate. Absent: the global staged-objects proof, unchanged.
    */
-  inboxLifecycle?(): Promise<boolean>;
+  inboxLifecycle?(gate?: () => number): Promise<InboxLifecycleState>;
 }
 export interface EraseSearchPort {
   /** Return only after a synchronous, tenant-scoped delete and its verification. */
@@ -319,10 +320,12 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
           await ledger.step(work, lease, "stagedObjects", "failed_retryable", 0, "staged_scope_requires_transition");
           return true;
         }
-        const covered = await options.bytes.inboxLifecycle!().catch(() => false);
-        if (!covered) {
-          await ledger.step(work, lease, "stagedObjects", "failed_retryable", 0, "staged_lifecycle_missing");
-          log({ event: "operator_session_erase_pass", outcome: "failed", step: "stagedObjects", code: "staged_lifecycle_missing" });
+        const state = await options.bytes.inboxLifecycle!().catch((): InboxLifecycleState => "unreadable");
+        if (state !== "covered") {
+          // missing: apply exactly the rule; unreadable: fix the read (permission, store), not the rule.
+          const code = state === "missing" ? "staged_lifecycle_missing" : "staged_lifecycle_unreadable";
+          await ledger.step(work, lease, "stagedObjects", "failed_retryable", 0, code);
+          log({ event: "operator_session_erase_pass", outcome: "failed", step: "stagedObjects", code });
           return true;
         }
       }
@@ -357,8 +360,10 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       });
       // SQL admission proved these independent pipelines absent. Sync self-host creates no stage,
       // buffered rows or history authority; the object-store absence check also passed above.
-      // Scoped: processed inbox copies are expired by the lifecycle rule (verified above), so stagedObjects is done
-      // with nothing deleted by this pass. The other pipelines are absent as before.
+      // Scoped: "done, 0" means this pass deleted no staged copy and verified that the inbox lifecycle rule (exact
+      // scope) is in force: a PROCESSED copy expires about two days after processing (store-dependent). A CURRENT copy
+      // (dead-lettered, unpromoted) is not covered; see docs/operator-session-erase-runtime.md. The other pipelines
+      // are absent as before.
       if (scoped) await ledger.step(work, lease, "stagedObjects", "done", 0);
       for (const name of [...(scoped ? [] : ["stagedObjects"] as const), "bufferedBatches", "bufferedRows", "historyDerivedObjects"] as const)
         await ledger.step(work, lease, name, "not_applicable", 0);
@@ -366,7 +371,7 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
         // Legacy residual unverified (owner option 2): never completed; the bounded sweep is scheduled atomically.
         await ledger.recordUnverified(work, lease);
         log({ event: "operator_session_erase_pass", outcome: "erased_unverified",
-          ...(scoped ? { staged_copies_expire_within_hours: INBOX_LIFECYCLE_EXPIRY_HOURS } : {}) });
+          ...(scoped ? { staged_copies_expire_after_processing_hours: INBOX_LIFECYCLE_EXPIRY_AFTER_PROCESSING_HOURS } : {}) });
         return true;
       }
       log({ event: "operator_session_erase_pass", outcome: "verified" });
@@ -411,6 +416,13 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       if (pass.bucket !== identity.bucket || pass.keyRoot !== identity.keyRoot || pass.storeRef !== identity.storeRef
         || pass.storageNamespaceSha256 !== identity.storageNamespaceSha256) throw new SessionEraseServiceError("unsupported_storage");
       let late = 0;
+      if (options.bytes.inboxLifecycle) {
+        // Scoped: copies processed after the erase rely on the rule still being in force. Re-check it, report a code
+        // only, and never fail the canonical sweep for it.
+        await authorize();
+        const state = await options.bytes.inboxLifecycle(requestGate).catch((): InboxLifecycleState => "unreadable");
+        if (state !== "covered") log({ event: "operator_session_erase_sweep", outcome: "lifecycle_check", code: `staged_lifecycle_${state}` });
+      }
       for (const sessionId of pass.sessionIds) {
         await authorize();
         const result = await options.bytes.erase({ orgId: pass.orgId, workspaceId: pass.workspaceId, source: pass.source, sessionId }, authorize,
