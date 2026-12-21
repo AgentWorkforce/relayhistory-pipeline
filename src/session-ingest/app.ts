@@ -50,7 +50,7 @@ import { prepareForAdmission } from "./admission-core.ts";
 import { clientFields } from "./client-agent.ts";
 import { UPLOAD_DIRECT_OFF, uploadAdmissionStatus, type UploadDirectConfig } from "./upload-admission.ts";
 import { ADMISSION_ACCEPT_VALUE, ADMISSION_HEADER, ADMISSION_LEGACY_REPLAY, ADMISSION_QUEUED, abortPrivacyControl, admissionStatus, beginPrivacyControl, enqueueAdmission, settlePrivacyControl, witnessPrivacyJournal, type AdmissionMessage, type AsyncAdmissionMode, type SyncAdmissionFrozenReceiptMode } from "./async-admission.ts";
-import { groupRecords } from "./writer.ts";
+import { sessionPairs } from "./writer.ts";
 import { LedgerUnavailableError, ORG_ADMISSION_HELD_CODE } from "./ledger.ts";
 import type { DbErrorDiagnosis } from "./db-error-class.ts";
 import { advertisedDeliveryLimits } from "./advertised-limits.ts";
@@ -921,8 +921,10 @@ export function createIngestApp(deps: IngestAppDeps) {
         try {
           const stage = () => enqueueAdmission({ store: deps.deliver.target.store, keyRoot: deps.deliver.target.keyRoot, enqueue: deps.asyncAdmission!.enqueue }, tenant, prepared, receivedAtMs, witness.seq, operator);
           const guard = deps.asyncAdmission!.acceptGuard;
-          // The same session pairs deliver's guard sees at consumption (deliver.ts withSessionWrites).
-          const sessions = guard ? groupRecords(prepared.records, new Date(receivedAtMs)).groups.map((g) => [g.source, g.sessionId] as [string, string]) : [];
+          // The same session identity deliver's guard sees at consumption (writer.ts groupRecords), computed without
+          // building any group. Every record counts here, while deliver guards only the kept ones: a batch that also
+          // carries an erased session is refused whole, as the sync path refuses it when that record would be kept.
+          const sessions = guard ? sessionPairs(prepared.records) : [];
           await (guard && sessions.length ? guard(tenant, sessions, stage) : stage());
         } catch (error) {
           if (error instanceof DeliveryError) throw error;
