@@ -1,7 +1,7 @@
 /** The inbox lifecycle rule (inbox-lifecycle.ts) over the ONE hardened parser (selfhost-eraser.ts lifecycleRules). */
 import { describe, expect, test } from "bun:test";
 import type { LifecycleRead } from "../../migration/neon-s3-erasure/eraser.ts";
-import { inboxLifecycleState, inboxPrefixes, isExactInboxRule } from "../inbox-lifecycle.ts";
+import { countDeadLetterMarkers, inboxLifecycleState, inboxPrefixes, isExactInboxRule } from "../inbox-lifecycle.ts";
 import { assertNoExpiryUnderRoot, SessionEraseRefused } from "../selfhost-eraser.ts";
 
 const ROOT = "96bulls";
@@ -85,5 +85,22 @@ describe("inboxLifecycleState: exact scope, NoncurrentDays 1", () => {
     expect(state(config(rule(`<Prefix>${ROOT}/.admission-inbox/</Prefix><Filter><Prefix>other/</Prefix></Filter>`), rule(upload)))).toBe("unreadable");
     // A numeric entity is decoded before comparison: an expiring key-root rule written that way is still caught.
     expect(state(extra(`<Rule><ID>x</ID><Filter><Prefix>96bulls&#47;</Prefix></Filter><Status>Enabled</Status>${ncv("30")}</Rule>`))).toBe("missing");
+  });
+});
+
+describe("countDeadLetterMarkers", () => {
+  test("counts current dead-letter markers of exactly the workspace's DLQ prefix; noncurrent, markers and other keys never count", async () => {
+    const prefixes: string[] = [];
+    const v = (key: string, latest = true, deleteMarker = false) => ({ key, versionId: "v", latest, deleteMarker });
+    const dir = "96bulls/.admission-dlq/org-a/v1/ws=ws-a/";
+    const lister = { listVersions: async (prefix: string) => { prefixes.push(prefix); return [
+      v(`${dir}m=srv_${"1".repeat(32)}/r=${"2".repeat(64)}/a=000000000001000-${"ab".repeat(8)}.json`),
+      v(`${dir}m=srv_${"1".repeat(32)}/r=${"2".repeat(64)}/a=000000000001001-${"ab".repeat(8)}.json`),
+      v(`${dir}m=srv_${"1".repeat(32)}/r=${"2".repeat(64)}/a=000000000001002-${"ab".repeat(8)}.json`, false),
+      v(`${dir}m=srv_${"1".repeat(32)}/r=${"2".repeat(64)}/a=000000000001003-${"ab".repeat(8)}.json`, true, true),
+      v(`${dir}stray.txt`),
+    ]; } };
+    expect(await countDeadLetterMarkers(lister, "96bulls", { orgId: "org-a", workspaceId: "ws-a" })).toBe(2);
+    expect(prefixes).toEqual([dir]);
   });
 });

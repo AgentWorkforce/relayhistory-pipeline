@@ -183,9 +183,22 @@ With `SESSION_ERASE_STAGES=scoped`, a bucket lifecycle rule expires those proces
 - NoncurrentVersionExpiration on exactly the two inbox prefixes, NoncurrentDays 1.
 - It covers every path that stages a copy (late, refused, alias or direct uploads), with no listing.
 - It never touches a current version: the ledger, journal, fences, outcomes and queued attempts stay.
-- It does expire their *noncurrent history* after a day: earlier versions of S3-ledger objects, the journal,
-  the fences, outcome and status objects. Nothing reads that history (no code requests a version id), but it
-  removes rollback and forensic history under those prefixes.
+- It does expire the *noncurrent history* of the content-free objects that share the admission-inbox prefix after
+  a day. With the S3 ledger in the Locker bucket (no `INGEST_LEDGER_BUCKET`), these are all in each per-user
+  admission directory `<keyRoot>/.admission-inbox/<org>/v1/ws=<ws>/m=srv_<32 hex>/` (async-admission.ts
+  `admissionUserDir`):
+  - the S3 ledger's `ledger/{batches,revisions,owners,rearm}/…` (ledger-store.ts `ledgerKeyMatcher`);
+  - `privacy-journal.json` (`journalKey`) and `upload-fences.json`;
+  - the attempts' `outcome-*.json`;
+  - in the upload inbox, the uploads' status objects.
+
+  Nothing reads that history:
+  - the object-store client never sends a version id (packages/object-store/src/s3.ts only reads
+    `x-amz-version-id` from responses);
+  - ledger compare-and-swap and every reader use the current object by key.
+
+  It does remove rollback and forensic history under those prefixes. With `INGEST_LEDGER_BUCKET` the ledger lives
+  in its own bucket, which the rule does not touch.
 - Any other rule that expires anything under the key root must be **removed, not merged**. For example, the
   object-storage module's bucket-wide `expire-noncurrent-versions` (set `noncurrent_version_expiration_days = 0`).
 
@@ -211,6 +224,15 @@ noncurrent at consumption or promotion. This is not two days after the erase, an
 - an attempt queued at erase time that is dead-lettered (`admission_invalid`, or waiting on its marker);
 - an upload never promoted (`history_upload_direct_excluded`, a missing witness key);
 - uploads left in the prefix after direct upload is switched off.
+
+The `erased_unverified` pass log line reports `dead_lettered_attempts_in_workspace`: the current dead-letter
+markers (`<keyRoot>/.admission-dlq/<org>/v1/ws=<ws>/`) in the erased session's workspace (`unavailable` if the
+listing failed). It is not attributed to the session, since that would mean reading payloads. Upload objects that
+were never promoted are not counted (follow-up).
+
+**Runbook, after an erase whose log line shows `dead_lettered_attempts_in_workspace` > 0:** list those markers,
+redrive each attempt (the consumer refuses an erased session 409, and its copy becomes noncurrent and expires),
+and delete manually any that fail again (`admission_invalid`).
 
 This release does not erase them. To remove one, either:
 - **redrive it:** the consumer refuses the session 409, and the copy becomes noncurrent and expires (not for a

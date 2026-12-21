@@ -20,7 +20,7 @@ import { eraserRoleCredentials, refuseAwsRoleOnAzure, sessionEraseOpenSearchAuth
 import type { AwsCredentials } from "../../packages/object-store/src/sigv4.ts";
 import { sessionEraseWorker, sqlDecisionRecordsErase, sqlEraseLedger, sqlSessionWriteGuard, type EraseDecisionRecordsPort, type EraseSearchPort, type EraseStoreIdentity, type EraseWork } from "./runtime.ts";
 import { SessionEraseServiceError } from "./receipt.ts";
-import { inboxLifecycleState, isExactInboxRule, type InboxLifecycleState } from "./inbox-lifecycle.ts";
+import { countDeadLetterMarkers, inboxLifecycleState, isExactInboxRule, type InboxLifecycleState } from "./inbox-lifecycle.ts";
 
 function writerEndpoint(env: NodeJS.ProcessEnv): string | null {
   if (!env.LOCKER_ENDPOINT) return null;
@@ -328,6 +328,7 @@ export async function buildSelfhostEraseRuntime(input: {
   let eraser: PagedEraser;
   let sentinelPreflight: (() => Promise<void>) | undefined;
   let inboxLifecycle: ((g?: () => number) => Promise<InboxLifecycleState>) | undefined;
+  let deadLetters: ((k: { orgId: string; workspaceId: string }) => Promise<number>) | undefined;
   // Azure: the data-plane preflight gates the worker's byte work, never this startup (azure-target.ts).
   let gate = <T>(work: () => Promise<T>) => work();
   // Azure's data-plane preflight (a probe write and erase) runs at most once per process. A sweep pass never runs it
@@ -376,6 +377,7 @@ export async function buildSelfhostEraseRuntime(input: {
       const keyRoot = config.keyRoot;
       // The same eraser read (1 MiB cap, strict UTF-8) and the same hardened parser as the preflight.
       inboxLifecycle = async (g) => inboxLifecycleState(await s3.bucketLifecycle(g), keyRoot);
+      deadLetters = (k) => countDeadLetterMarkers(s3, keyRoot, k);
     }
   }
   // Summary sentinels (design rev 6): every erased session dir keeps a content-free barrier at its summary keys,
@@ -406,6 +408,7 @@ export async function buildSelfhostEraseRuntime(input: {
         ...(opts?.requestGate ? { requestGate: opts.requestGate } : {}), ...provider })),
       stagesAbsent: (key, authorize, opts) => gate(() => stagedObjectsAbsent(eraser, config.keyRoot, key, authorize, opts)),
       ...(inboxLifecycle ? { inboxLifecycle: (g?: () => number) => gate(() => inboxLifecycle!(g)) } : {}),
+      ...(deadLetters ? { deadLetters: (k: { orgId: string; workspaceId: string }) => gate(() => deadLetters!(k)) } : {}),
     },
     async searchLock(work, action) {
       const client = await input.pool.connect();
