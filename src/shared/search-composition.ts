@@ -30,7 +30,7 @@ export function createPostgresSearchComposition(options: { backendId: string; fr
   const { backendId, fromMs } = options;
   return {
     registry: createSearchIndexRegistry(),
-    state(input) { return postgresSearchState({ schema: input.env.SEARCH_INDEX_POSTGRES_SCHEMA, backendId, fromMs, reader: input.tenantRunner }); },
+    state(input) { return postgresSearchState({ schema: input.env.SEARCH_INDEX_POSTGRES_SCHEMA, backendId, fromMs, reader: input.tenantRunner, ...(input.env.SEARCH_INDEX_LAG_CERTIFY === "true" ? { lagCertify: true } : {}) }); },
   };
 }
 

@@ -6,7 +6,7 @@
  * the tick completing (the high-water mark moving) with stale sessions left. Synthetic keys only.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { CONSUMER_SEARCH_LANES_VAR, consumerSearchLanesFromEnv } from "../consumer-config.ts";
+import { CONSUMER_LAG_CERTIFY_VAR, CONSUMER_SEARCH_LANES_VAR, consumerLagCertifyFromEnv, consumerSearchLanesFromEnv } from "../consumer-config.ts";
 import { composeSearchLanes, runConsumerTick, type ConsumerTickIo, type SearchLanes } from "../consumer-service.ts";
 import type { ConsumerDeps, QueueRecord } from "../consumer.ts";
 import type { SearchIndexDeps } from "../search-index.ts";
@@ -22,7 +22,7 @@ const until = async (check: () => boolean, ms = 10_000) => {
 
 const open: SearchLanes[] = [];
 afterEach(async () => {
-  for (const l of open.splice(0)) await Promise.all([l.pointerLane.close(), l.searchLane.close(), l.largeLane?.close()]);
+  for (const l of open.splice(0)) await Promise.all([l.pointerLane.close(), l.searchLane.close(), l.largeLane?.close(), l.certifyLane?.close()]);
 });
 
 /**
@@ -109,6 +109,34 @@ describe("composeSearchLanes", () => {
   });
 });
 
+describe("composeSearchLanes with lag certification", () => {
+  test("a scope handed to the large lane is certified in its own lane, without waiting for the large pass", async () => {
+    const certified: string[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const composed = composeSearchLanes({
+      pointer: {} as never, search: { stream: { maxReadBytes: 1, maxReadEvents: 1 } } as SearchIndexDeps, lanes: true,
+      certify: async (key) => { certified.push(key); },
+    }, (async (records: readonly QueueRecord[], deps: ConsumerDeps) => {
+      if (!deps.search) return { batchItemFailures: [] };
+      if (deps.search.streamSlot?.used) { deps.largeHandoff!(keyOf(records)); return { batchItemFailures: [] }; }
+      await held; // the large pass runs long
+      return { batchItemFailures: [] };
+    }) as never);
+    open.push(composed);
+    expect(composed.certifyLane).toBeDefined();
+    composed.searchLane.hint("big");
+    await until(() => certified.includes("big"));
+    release();
+  }, 20_000);
+
+  test("lanes off: no certify lane even with a certifier", () => {
+    const composed = composeSearchLanes({ pointer: {} as never, search: {} as SearchIndexDeps, lanes: false, certify: async () => {} }, (async () => ({ batchItemFailures: [] })) as never);
+    open.push(composed);
+    expect(composed.certifyLane).toBeUndefined();
+  });
+});
+
 describe("runConsumerTick staleDoesNotBlock", () => {
   const io = (stale: number, extra: Partial<ConsumerTickIo> = {}): ConsumerTickIo => ({
     pending: [],
@@ -153,5 +181,17 @@ describe("consumerSearchLanesFromEnv", () => {
       try { consumerSearchLanesFromEnv(env(v)); } catch (e) { message = (e as Error).message; }
       expect(message).toBe(`pipeline consumer: ${CONSUMER_SEARCH_LANES_VAR} must be true or false`);
     }
+  });
+});
+
+describe("consumerLagCertifyFromEnv", () => {
+  test("off by default; exactly true needs CONSUMER_SEARCH_LANES=true; anything else refuses without echoing", () => {
+    expect(consumerLagCertifyFromEnv({} as NodeJS.ProcessEnv)).toBe(false);
+    expect(consumerLagCertifyFromEnv({ [CONSUMER_LAG_CERTIFY_VAR]: "false" } as NodeJS.ProcessEnv)).toBe(false);
+    expect(consumerLagCertifyFromEnv({ [CONSUMER_LAG_CERTIFY_VAR]: "true", [CONSUMER_SEARCH_LANES_VAR]: "true" } as NodeJS.ProcessEnv)).toBe(true);
+    expect(() => consumerLagCertifyFromEnv({ [CONSUMER_LAG_CERTIFY_VAR]: "true" } as NodeJS.ProcessEnv)).toThrow(`${CONSUMER_LAG_CERTIFY_VAR}=true needs ${CONSUMER_SEARCH_LANES_VAR}=true`);
+    let message = "";
+    try { consumerLagCertifyFromEnv({ [CONSUMER_LAG_CERTIFY_VAR]: "s3cret" } as NodeJS.ProcessEnv); } catch (e) { message = (e as Error).message; }
+    expect(message).toBe(`pipeline consumer: ${CONSUMER_LAG_CERTIFY_VAR} must be true or false`);
   });
 });

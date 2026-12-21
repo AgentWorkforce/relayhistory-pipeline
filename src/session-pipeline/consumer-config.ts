@@ -146,6 +146,13 @@ export const CONSUMER_SKIP_ORIGIN_BUCKET_VAR = "SESSION_POINTER_SKIP_ORIGIN_BUCK
  * high-water mark) then no longer waits for stale sessions, whose search pass the freshness re-send owes anyway.
  */
 export const CONSUMER_SEARCH_LANES_VAR = "CONSUMER_SEARCH_LANES";
+/**
+ * SEARCH_INDEX_LAG_CERTIFY: exactly "true" (default off; needs CONSUMER_SEARCH_LANES) keeps each scope's newest
+ * complete pass in the search state and certifies, for a scope handed to the large-scope lane, that its newer
+ * pointer revisions only appended plain inserts (lag-certify.ts), so the read API may serve it as lagging. Needs the
+ * consumer bootstrap's lag-safe columns (postgres-search-state.ts LAG_CERTIFY_COLUMNS); refuses to start without them.
+ */
+export const CONSUMER_LAG_CERTIFY_VAR = "SEARCH_INDEX_LAG_CERTIFY";
 
 export interface ConsumerSecret {
   hoopdb_url: string;
@@ -178,6 +185,8 @@ export type ConsumerServiceConfig =
       pointerSkipOriginBucket: boolean;
       /** CONSUMER_SEARCH_LANES is exactly "true" (default off). */
       searchLanes: boolean;
+      /** SEARCH_INDEX_LAG_CERTIFY is exactly "true" (default off; only with searchLanes). */
+      lagCertify: boolean;
       /** ANALYTICS_* (src/shared/analytics-config.ts, self-host profile: noop or collector). Absent = noop. */
       analytics?: AnalyticsConfig;
     };
@@ -221,6 +230,15 @@ export function consumerSearchLanesFromEnv(env: NodeJS.ProcessEnv): boolean {
   if (raw === undefined || raw === "" || raw === "false") return false;
   if (raw === "true") return true;
   throw new Error(`pipeline consumer: ${CONSUMER_SEARCH_LANES_VAR} must be true or false`);
+}
+
+/** SEARCH_INDEX_LAG_CERTIFY, the same strict default-off grammar; on needs CONSUMER_SEARCH_LANES on. */
+export function consumerLagCertifyFromEnv(env: NodeJS.ProcessEnv): boolean {
+  const raw = env[CONSUMER_LAG_CERTIFY_VAR];
+  if (raw === undefined || raw === "" || raw === "false") return false;
+  if (raw !== "true") throw new Error(`pipeline consumer: ${CONSUMER_LAG_CERTIFY_VAR} must be true or false`);
+  if (!consumerSearchLanesFromEnv(env)) throw new Error(`pipeline consumer: ${CONSUMER_LAG_CERTIFY_VAR}=true needs ${CONSUMER_SEARCH_LANES_VAR}=true`);
+  return true;
 }
 
 /** Parse and check the secret's shape. Never echoes a value. */
@@ -279,6 +297,7 @@ export function consumerServiceConfig(env: NodeJS.ProcessEnv = process.env): Con
     searchPreRead: consumerSearchPreReadFromEnv(env),
     pointerSkipOriginBucket: consumerSkipOriginBucketFromEnv(env),
     searchLanes: consumerSearchLanesFromEnv(env),
+    lagCertify: consumerLagCertifyFromEnv(env),
     ...(analytics.sink !== "noop" ? { analytics } : {}),
   };
 }

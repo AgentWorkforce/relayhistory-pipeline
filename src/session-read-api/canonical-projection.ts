@@ -444,6 +444,8 @@ export interface ScopeRead {
    * exactly what this read would have.
    */
   admitted?: Array<{ manifest: ManifestV1; key: string }>;
+  /** A complete-or-not whole read: the manifests it read (key and body), for the indexer's append proof (lag-certify.ts). */
+  readManifests?: Array<{ manifest: ManifestV1; key: string }>;
 }
 
 export async function readCanonicalScope(
@@ -767,5 +769,6 @@ export async function readCanonicalScope(
       manifestKey: manifestKeysByBody.get(manifest)!,
       revision: String(manifest.revision),
     })),
+    readManifests: parts.map(({ manifest }) => ({ manifest, key: manifestKeysByBody.get(manifest)! })),
   };
 }
