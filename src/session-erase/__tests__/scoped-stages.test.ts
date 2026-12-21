@@ -154,6 +154,16 @@ describe("eraseScopedStages", () => {
     expect(await eraseScopedStages(s.eraser, KEY, opts(FENCE + 60_000))).toEqual({ state: "pending", pendingPayloads: 1 });
   });
 
+  test("delete-only (a sweep pass, no fence time): a queued payload does not block, and only noncurrent copies go", async () => {
+    const s = versionedStore();
+    s.put(inboxPayload(), BIG, 1_000);                                     // still queued: current, kept
+    const consumed = inboxPayload("ws-a", "org-a", 2); s.put(consumed, BIG, 1_000); s.put(consumed, SMALL, 2_000);
+    const { fenceAtMs: _f, ...sweep } = opts(FENCE + 60_000);
+    expect(await eraseScopedStages(s.eraser, KEY, sweep)).toEqual({ state: "erased", verified: true, versionsDeleted: 1 });
+    expect(s.keys.get(inboxPayload())).toHaveLength(1);
+    expect(s.keys.get(consumed)).toEqual([expect.objectContaining({ size: SMALL })]);
+  });
+
   test("lost authority stops before any delete", async () => {
     const s = versionedStore();
     s.put(inboxPayload(), BIG, 1_000); s.put(inboxPayload(), SMALL, 2_000);

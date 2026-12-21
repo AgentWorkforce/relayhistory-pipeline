@@ -677,7 +677,8 @@ export const productionRuntime: RuntimeBuilder = async (settings, env) => {
     });
     startupAnalytics = analytics;
     operator = await buildSelfhostEraseRuntime({ env, keyRoot: settings.keyRoot, api: settings.sessionErase,
-      enforced: settings.eraseFenceEnforced, bytesEnabled: settings.eraseBytesEnabled, run, pool, metadata: settings.pool,
+      enforced: settings.eraseFenceEnforced, bytesEnabled: settings.eraseBytesEnabled,
+      ...(settings.eraseStagesScoped ? { stagesScoped: true as const } : {}), run, pool, metadata: settings.pool,
       log: fields => log.info("session erase", fields) });
     const hintSeal = new HintSeal(main, settings.keyRoot);
     const runtime = selfhostIngestRuntime(settings, {

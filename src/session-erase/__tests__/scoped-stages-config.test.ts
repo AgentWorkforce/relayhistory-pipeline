@@ -23,9 +23,12 @@ describe("SESSION_ERASE_STAGES (flags.ts)", () => {
   });
 
   test("scoped: lifts only the async-admission and direct-upload refusals", () => {
-    const scoped = { ...fence, SESSION_ERASE_STAGES: "scoped", SESSION_ERASE_BYTES_ENABLED: "1" };
+    const scoped = { ...fence, SESSION_ERASE_STAGES: "scoped", SESSION_ERASE_BYTES_ENABLED: "1", SESSION_ERASE_WORKER_TRANSITION: "1" };
     expect(eraseRuntimeSettings(scoped, { enabled: true }, {})).toEqual({ eraseFenceEnforced: true, eraseBytesEnabled: true, eraseStagesScoped: true });
     expect(eraseRuntimeSettings({ ...scoped, HISTORY_UPLOAD_DIRECT: "on" }, { enabled: true }, {})).toMatchObject({ eraseStagesScoped: true });
+    // Bytes need the worker transition: only its re-verify sweeps remove copies processed after a pass.
+    const { SESSION_ERASE_WORKER_TRANSITION: _t, ...noTransition } = scoped;
+    expect(() => eraseRuntimeSettings(noTransition, { enabled: true }, {})).toThrow(/needs SESSION_ERASE_WORKER_TRANSITION=1/);
     // Still needs the fence, whatever else is set.
     expect(() => eraseRuntimeSettings({ SESSION_ERASE_STAGES: "scoped" }, { enabled: false })).toThrow(/SESSION_ERASE_STAGES=scoped needs SESSION_ERASE_FENCE_ENFORCED=1/);
     expect(() => eraseRuntimeSettings({ SESSION_ERASE_STAGES: "scoped", SESSION_ERASE_BYTES_ENABLED: "1" }, { enabled: false })).toThrow(/SESSION_ERASE_FENCE_ENFORCED=1/);
@@ -39,7 +42,7 @@ describe("SESSION_ERASE_STAGES on the S3 ledger (selfhost-config.ts)", () => {
     RELAYHISTORY_INGEST_DATABASE_URL: "postgresql://bulls96_session_ingest:pw@db.internal:5432/postgres",
     SESSION_POSTGRES_TLS_PROFILE: "supabase", LOCKER_BUCKET: "transcripts", INGEST_LEDGER: "s3",
   };
-  const erase = { SESSION_ERASE_API_ENABLED: "1", SESSION_ERASE_API_SECRET: SECRET, ...fence, SESSION_ERASE_BYTES_ENABLED: "1" };
+  const erase = { SESSION_ERASE_API_ENABLED: "1", SESSION_ERASE_API_SECRET: SECRET, ...fence, SESSION_ERASE_BYTES_ENABLED: "1", SESSION_ERASE_WORKER_TRANSITION: "1" };
 
   test("bytes erase runs on s3 + async only with the S3 fence AND scoped stages", async () => {
     const { selfhostIngestConfig } = await import("../../session-ingest/selfhost-config.ts");
