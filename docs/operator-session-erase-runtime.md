@@ -59,10 +59,11 @@ separate approval; these are configuration requirements, not instructions to exe
 
 | Setting | Requirement |
 | --- | --- |
-| SESSION_ERASE_FENCE_ENFORCED=1 | Consistent on every ingest, pipeline consumer and service read API replica before enabling the operator API. Ingest refuses async or drain admission. |
+| SESSION_ERASE_FENCE_ENFORCED=1 | Consistent on every ingest, pipeline consumer and service read API replica before enabling the operator API. Ingest refuses async or drain admission and direct upload unless SESSION_ERASE_STAGES=scoped. |
 | SESSION_ERASE_API_ENABLED=1 | Requires enforcement and a dedicated SESSION_ERASE_API_SECRET (32+ non-whitespace characters). Control uses its existing sessionErasureApi URL/secret settings; internal ingress stays private. |
 | SESSION_ERASE_OWNER_API_ENABLED=1 | Optional, default off, read only while SESSION_ERASE_API_ENABLED=1. Adds the owner route (`<erase path>/owners/{callerUserId}`) and makes `GET /internal/v1/session-erase/capabilities` able to answer `session_delete_own: true`. Needs migration 20261211001000 applied; without it the capability is false and an owner request is 503. Same secret and ingress as the operator route. See [operator-session-erase-contract.md](operator-session-erase-contract.md) section 11. |
 | SESSION_ERASE_BYTES_ENABLED=1 | Automatic versioned byte and search deletion. API can remain off while enforcing existing fences. |
+| SESSION_ERASE_STAGES=scoped | Default `global`. See "Direct-to-S3 path" below. Needs SESSION_ERASE_FENCE_ENFORCED=1; with bytes, SESSION_ERASE_WORKER_TRANSITION=1. On INGEST_LEDGER=s3 it also needs INGEST_S3_ERASE_FENCE=on. Not on Azure. |
 | SESSION_ERASE_S3_BUCKET / REGION / ENDPOINT / KEY_ROOT | Must exactly match LOCKER_BUCKET / REGION / ENDPOINT and INGEST_KEY_ROOT. Root defaults to 96bulls. Only S3-compatible versioned storage is supported. |
 | SESSION_ERASE_S3_ACCESS_KEY_ID / SECRET_ACCESS_KEY | Dedicated eraser credentials injected from the secret system. Existing ListBucketVersions + DeleteObjectVersion permissions; no transcript GET/PUT. Writer credentials are never a fallback. With SESSION_ERASE_S3_AUTH=role (below) none is set, and setting one refuses startup (`s3_auth_ambiguous`). |
 | SESSION_ERASE_S3_AUTH=role / SESSION_ERASE_AWS_ROLE_ARN | Optional (default `static`, the row above). On EKS Pod Identity, the dedicated eraser IAM role assumed through STS; its session signs every eraser S3 request (and OpenSearch with SESSION_ERASE_OPENSEARCH_AUTH=sigv4). The pod's own role (the writer) only calls STS. See "Eraser role on EKS Pod Identity". |
@@ -166,6 +167,33 @@ worker delete the new session. This reservation persists with the erase fence.
 Direct desktop upload must remain off on all writers; existing desktop upload grants
 and outstanding witnesses require a separately approved revoke/drain protocol before
 switching a previously direct-upload deployment to this initial erase runtime.
+
+## Direct-to-S3 path (SESSION_ERASE_STAGES=scoped)
+
+With async or drain admission, direct desktop upload or the S3 upload ledger, the global staged-objects proof can
+never pass. It needs `.admission-inbox/` and `.upload-inbox/` to be empty, but the S3 ledger, the privacy journal
+and the upload fences live there, and queued payloads are normal. Processed payloads also leave their bytes as
+noncurrent versions there.
+
+`SESSION_ERASE_STAGES=scoped` replaces that proof with a per-workspace step (`src/session-erase/scoped-stages.ts`):
+
+- **Drain.** The main pass reads the fence time from the receipt (`requestedAt`, written in the fence's transaction).
+  It then waits while a current payload of the workspace from before that time (plus 5 minutes of skew) is still
+  unprocessed. A processed inbox attempt is told apart by size (its tombstone frame is under `INBOX_MIN_BYTES`),
+  never by reading content.
+- **Bound.** Past 30 minutes the receipt fails retryably with `staged_objects_require_drain`. Redrive a
+  dead-lettered attempt, then repeat the DELETE.
+- **Erase.** It deletes every noncurrent payload version in the workspace, whichever session it carried. Those
+  copies were already admitted or refused, and nothing reads them. It never deletes a current version, the ledger,
+  the journal, the fences or the outcomes. It records `stagedObjects` done with the count.
+- **Sweeps.** The re-verify sweeps re-run the erase (delete-only), which removes copies processed after a pass. That
+  is why scoped stages need a worker-transition install (`erased_unverified`); a preexisting install refuses with
+  `staged_scope_requires_transition`.
+
+The writer drain is unchanged: the async consumer and upload promotion deliver through the same SQL write
+obligations and S3 tombstones as synchronous admission. With `INGEST_S3_ERASE_FENCE=on`, async accept also refuses
+an erased session 409 before staging it. The eraser credential needs ListBucketVersions and DeleteObjectVersion
+under `<keyRoot>/.admission-inbox/` and `<keyRoot>/.upload-inbox/`.
 
 ## Failed writes and operator recovery
 
