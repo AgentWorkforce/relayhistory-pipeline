@@ -57,7 +57,9 @@ CREATE TABLE sessions.session_created_v1_seen (
   key_digest text NOT NULL CHECK (key_digest ~ '^[0-9a-f]{64}$'),
   creator_digest text CHECK (creator_digest IS NULL OR creator_digest ~ '^[0-9a-f]{64}$'),
   ambiguous boolean NOT NULL DEFAULT false,
-  provenance text NOT NULL CHECK (provenance IN ('backfill','recorded','live')),
+  -- How the fence was first claimed: backfill (the cutover), recorded (a revision written by any other writer), or
+  -- the minting commit's own wire source. Only a commit whose source is live is labelled live.
+  provenance text NOT NULL CHECK (provenance IN ('backfill','recorded','live','replay','reconstruction','legacy_replay','unknown')),
   seen_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
@@ -220,7 +222,7 @@ CREATE FUNCTION sessions.session_created_v1_observe(p_keys jsonb, p_provenance t
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $observe$
 DECLARE v_d jsonb; v_fresh text[];
 BEGIN
- IF p_provenance IS NULL OR p_provenance NOT IN ('backfill','recorded','live') THEN
+ IF p_provenance IS NULL OR p_provenance NOT IN ('backfill','recorded','live','replay','reconstruction','legacy_replay','unknown') THEN
   RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'session.created.v1: provenance is malformed';
  END IF;
  v_d := sessions.session_created_v1_digests(p_keys);
@@ -349,7 +351,9 @@ BEGIN
            CASE WHEN jsonb_typeof(v_inner->'records') = 'array' THEN v_inner->'records' ELSE '[]'::jsonb END) AS r
           WHERE jsonb_typeof(r) = 'object') AS x
   WHERE x.source IS NOT NULL AND coalesce(x.session_id, '') <> '';
- v_fresh := sessions.session_created_v1_observe(v_keys, 'live');
+ -- The fence is claimed whatever the source (a non-live commit still keeps the session private for ever), and it is
+ -- labelled with that source, never upgraded to live.
+ v_fresh := sessions.session_created_v1_observe(v_keys, v_q->>'source');
  v_result := sessions.ingest_commit_batch(v_inner);
  v_origin_digest := encode(sha256(convert_to(jsonb_build_array('session.created.v1:origin', k.org_id, k.workspace_id, k.origin_id)::text, 'UTF8')), 'hex');
  PERFORM sessions.session_created_v1_suppress(i.event_id, 'shared_origin')

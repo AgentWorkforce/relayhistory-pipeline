@@ -86,7 +86,7 @@ describe("provenance", () => {
   });
 
   test("no admission path can prove live today: whatever the commit carries, its provenance is unrecorded", () => {
-    expect(admissionProvenance(COMMIT)).toEqual({ route: "unrecorded", authenticated: true });
+    expect(admissionProvenance(COMMIT)).toEqual({ route: "unrecorded", authenticated: false });
     expect(sessionCreatedSource(admissionProvenance(COMMIT))).toBe("unknown");
   });
 

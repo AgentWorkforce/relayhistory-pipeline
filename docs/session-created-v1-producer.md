@@ -11,7 +11,8 @@ activates delivery, applies a migration, or provisions a credential.
   - `session_created_v1_seen`: the prior-seen fence and erasure tombstone. One row per canonical session id,
     globally, holding only sha256 digests of the id, of (org, workspace, harness, id) and of the first user. A
     second key or a second user for one id marks it ambiguous for ever, and suppresses any pending intent for
-    it. Rows are never deleted.
+    it. Rows are never deleted. `provenance` says how the fence was first claimed: `backfill` (the cutover),
+    `recorded` (any other writer), or the minting commit's own source. Only a `live` commit is labelled `live`.
   - Statement triggers on `ingest_record_revisions` (insert, update, delete) record every stored or deleted
     session as seen, whichever writer did it and whether the producer is on or off. This is the prior-seen
     record kept during disabled periods, and across the gap between the migration and the cutover. A trigger
@@ -106,7 +107,7 @@ fence and mints nothing, so the session stays private, and Control treats `unkno
 source callback that throws or returns anything else is sent as `unknown` (`ledger-sql.ts`, fail closed).
 
 **No admission path can prove live today, so every admission is `unknown`.** Enabled, the producer records
-fences and mints nothing, and it logs `provenance_unproven` once at start. The reason: both self-host paths
+fences (labelled `unknown`) and mints nothing, and it logs `provenance_unproven` once at start. The reason: both self-host paths
 accept `/v1/delivery/batches` and `/v1/turns/batches`. That is a history export, which carries live sync, a new
 origin's backlog, a reinstall's re-export and legacy replays in identical bytes. Every field in it (`job_id`,
 `instance_id`, payloads, record `source`) is the client's word. And the `CommitInput` both paths hand the ledger
@@ -117,17 +118,35 @@ What would let a path prove live:
 1. A dedicated live-sync admission route, or a server-minted capability on the existing route. It accepts only
    sessions as they start, never history. The client side must make that true: a backlog, a re-export or a
    recovery must never use it.
-2. The server records that route at acceptance and carries it to the commit. On the sync path that is the request
-   context. On the async path it goes inside the server-written inbox object, not the client's body, so the consumer
-   reads the server's record. `admissionProvenance(input)` then returns `{ route: "live_sync", authenticated: true }`
-   for exactly those commits.
+2. The server records that route, and how the request was authenticated, at acceptance and carries both to the
+   commit beside the `CommitInput`, never inside it: `sqlLedger` spreads the input into the SQL call, and the
+   minting entry refuses unknown keys (22023). Per path:
+   - sync request path: the request context;
+   - async HTTP path: the server-written inbox object, not the client's body, so the consumer reads the server's
+     record;
+   - upload-inbox promotion (`HISTORY_UPLOAD_DIRECT`): the desktop writes that object, so the only server-minted
+     evidence is the upload witness. The route has to be bound into the witness MAC.
+   `admissionProvenance` then returns `{ route: "live_sync", authenticated: true }` for exactly those commits, and
+   each path needs its own test that the record survives to the commit.
 3. The prior-seen fence (already in place) keeps anything seen before off, on any path or while disabled.
 
+The fence protects only sessions already seen. Every session admitted while provenance is unknown is fenced, and
+its fence is labelled with that commit's source (never `live`), so it stays private once a live route exists. A
+session first seen on a live route is new by definition. So if a client ever sent a new origin's backlog over that
+route, it would mint; point 1 is what has to prevent it.
+
 Until then, the tests drive minting through a test-only stand-in for that route (`SessionCreatedV1Seams.provenance`),
-which production never passes. The negative tests run with production provenance on every path, and none mints
-a live intent: a fresh first upload (even one whose client fields claim live), replays, backfill,
-reconstruction and legacy replay, a new origin's backlog, and re-upload after an erase or a deselection. Each of
-those fences then holds once a live route exists.
+which production never passes (the test helpers default to production provenance; a test opts in to the
+stand-in). The negative tests run with production provenance on every path, and each asserts which source reached
+the minting entry. None mints a live intent:
+- a fresh first upload, even one whose client fields claim live;
+- replays;
+- backfill, reconstruction and legacy replay;
+- a new origin's backlog;
+- re-upload after a deselection.
+
+An erased session's re-upload is dropped before the commit and never reaches the minting entry. The sessions
+first seen in those tests stay private when they later arrive through the stand-in.
 
 ## Admission paths
 
@@ -168,7 +187,8 @@ first. The migration adopts it (`IF NOT EXISTS`) instead of building it under a 
 - `session_index` alias checks only see aliases that exist at commit time, and the canonical-side check only
   sees live rows.
 - A live-sync admission route, so that some path can prove live (see Provenance). Until one exists the
-  producer mints nothing.
+  producer mints nothing. Once one exists, only the client can keep a new origin's backlog off it: the server
+  can't tell a backlog session first seen on that route from a new one.
 - The tombstone digests are unkeyed sha256: anyone who knows a session id can confirm its tombstone. The RFC
   asks for a privacy-reviewed keyed tombstone. A key would be a new secret, which this change does not
   provision.

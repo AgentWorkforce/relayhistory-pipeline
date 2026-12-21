@@ -386,11 +386,13 @@ export function sessionCreatedSource(p: AdmissionProvenance | undefined): Sessio
 
 /**
  * The provenance both self-host SQL admission paths can prove for a commit today. The synchronous request path
- * and the async consumer both reach the ledger with a CommitInput, which records no admission route, so this is
- * `unrecorded` and every commit is `unknown`. When a live-sync route exists, the route it recorded is read here.
+ * and the async consumer both reach the ledger with a CommitInput, which records neither the admission route nor
+ * how the request was authenticated, so this is `unrecorded`, unauthenticated as far as this evidence goes, and
+ * every commit is `unknown`. When a live-sync route exists, the route and authentication it recorded travel beside
+ * the CommitInput (never inside it: the SQL entry refuses unknown keys) and are read here.
  */
 export function admissionProvenance(_input: CommitInput): AdmissionProvenance {
-  return { route: "unrecorded", authenticated: true };
+  return { route: "unrecorded", authenticated: false };
 }
 
 /** Test seams for selfhostIngestRuntime (SelfhostRuntimeOptions.sessionCreatedV1); production passes none. */

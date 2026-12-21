@@ -78,13 +78,12 @@ async function database(opts: { witness?: boolean; cutover?: boolean; beforeOurs
   let source: string | undefined;
   const run: SqlRun = (text, given) => {
     texts.push(text);
-    if (text.includes("ingest_commit_batch_session_created_v1")) {
-      const sent = (JSON.parse(String(given[0])) as { sessionCreated?: { source?: unknown } }).sessionCreated?.source;
-      sources.push(String(sent));
-    }
     // A provenance other than live, as a replay / reconstruction / legacy writer would pass it to the minting entry.
     const params = source && text.includes("ingest_commit_batch_session_created_v1")
-      ? [String(given[0]).replace('"sessionCreated":{"source":"live"}', `"sessionCreated":{"source":"${source}"}`)] : given;
+      ? [String(given[0]).replace(/"sessionCreated":\{"source":"[a-z_]+"\}/, `"sessionCreated":{"source":"${source}"}`)] : given;
+    // What reaches the minting entry, after any forced source.
+    if (text.includes("ingest_commit_batch_session_created_v1"))
+      sources.push(String((JSON.parse(String(params[0])) as { sessionCreated?: { source?: unknown } }).sessionCreated?.source));
     const next = chain.then(async () => {
       // A crash before commit: the statement runs, then its transaction rolls back and the caller sees an error.
       if (fail && text.includes(fail)) {
@@ -134,7 +133,7 @@ type Provenance = "live-stand-in" | "production";
 const LIVE_STAND_IN = (): AdmissionProvenance => ({ route: "live_sync", authenticated: true });
 
 /** The self-host runtime over `d` and `store`, on `path`, with the producer configured by `env` (undefined: off). */
-function edge(d: Db, store: ObjectStore, path: Path, env: NodeJS.ProcessEnv | undefined, ctl: ReturnType<typeof control>, provenance: Provenance = "live-stand-in"): Edge {
+function edge(d: Db, store: ObjectStore, path: Path, env: NodeJS.ProcessEnv | undefined, ctl: ReturnType<typeof control>, provenance: Provenance = "production"): Edge {
   let consumer: SelfhostAdmissionConsumer | undefined;
   let sender: SessionCreatedV1Sender | undefined;
   const quiet = { info: () => {}, warn: () => {}, error: () => {} };
@@ -182,11 +181,14 @@ async function fixture(path: Path, opts: Parameters<typeof database>[0] & { env?
   return { ...d, store: fs.store, ctl, e, rows, seen, idDigest, upload, pass, edgeOn: (p: Path, env: NodeJS.ProcessEnv | undefined, prov?: Provenance) => edge(d, fs.store, p, env, ctl, prov ?? opts.provenance) };
 }
 
+/** The minting and outbox machinery, driven through the live-sync stand-in: a test opts in to live, never by default. */
+const liveFixture = (path: Path, opts: Parameters<typeof fixture>[1] = {}) => fixture(path, { provenance: "live-stand-in", ...opts });
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 describe.each(PATHS)("%s admission path", (path) => {
   test("a live first upload mints one intent in the commit's transaction; the sender POSTs exactly the persisted envelope", async () => {
-    const f = await fixture(path);
+    const f = await liveFixture(path);
     await f.upload([{ record_id: "r1", session_id: "sess-live" }]);
     const minted = await f.rows();
     expect(minted).toHaveLength(1);
@@ -234,7 +236,7 @@ describe.each(PATHS)("%s admission path", (path) => {
   });
 
   test("matrix 1: concurrent origins converge on one key and one event; two harnesses for one id stay private", async () => {
-    const f = await fixture(path);
+    const f = await liveFixture(path);
     // Two origins of the same person upload the same session; on the async path both are queued before either commits.
     const b1 = await batch([record({ record_id: "o1", session_id: "sess-shared", origin_id: "origin-1" })], { batch_id: "b-o1", origin_id: "origin-1" });
     const b2 = await batch([record({ record_id: "o2", session_id: "sess-shared", origin_id: "origin-2" })], { batch_id: "b-o2", origin_id: "origin-2" });
@@ -253,7 +255,7 @@ describe.each(PATHS)("%s admission path", (path) => {
   });
 
   test("matrix 2 and 3: a staged ACK alone, or a commit that rolls back, leaves no intent; the retry mints exactly one", async () => {
-    const f = await fixture(path);
+    const f = await liveFixture(path);
     const b = await batch([record({ record_id: "c1", session_id: "sess-crash" })], { batch_id: "b-crash" });
     f.failNext("ingest_commit_batch_session_created_v1");
     const status = await f.e.post(b);
@@ -279,7 +281,7 @@ describe.each(PATHS)("%s admission path", (path) => {
   });
 
   test("matrix 3: a lost HTTP ACK, and a crash after commit, redeliver the identical bytes under one event id", async () => {
-    const f = await fixture(path);
+    const f = await liveFixture(path);
     await f.upload([{ record_id: "l1", session_id: "sess-lost" }]);
     // The first POST reached Control but its answer was lost (a timeout); the second is answered.
     f.ctl.answer((n) => { if (n === 1) throw Object.assign(new Error("timed out"), { name: "TimeoutError" }); return new Response("{}", { status: 200 }); });
@@ -298,7 +300,7 @@ describe.each(PATHS)("%s admission path", (path) => {
   });
 
   test("matrix 4: replay, reconstruction, legacy replay and pre-cutover history never mint a live event", async () => {
-    const f = await fixture(path, {
+    const f = await liveFixture(path, {
       // Pre-cutover history: a session stored before this migration (its seen trigger did not exist yet).
       beforeOurs: async (db) => {
         await db.query(`INSERT INTO sessions.ingest_record_revisions (org_id, workspace_id, origin_id, record_id, revision, revision_id, digest, user_id, source, session_id)
@@ -331,7 +333,7 @@ describe.each(PATHS)("%s admission path", (path) => {
 
   test("matrix 5: disable, cutover and re-enable keep prior-seen suppression; incomplete history keeps sessions private", async () => {
     // No cutover yet: history is incomplete, so nothing is minted, but every session is still fenced.
-    const f = await fixture(path, { cutover: false, env: null });
+    const f = await liveFixture(path, { cutover: false, env: null });
     // Disabled: the producer is not constructed and the plain commit runs.
     await f.upload([{ record_id: "d1", session_id: "sess-disabled" }]);
     expect(f.texts.some((t) => t.includes("ingest_commit_batch_session_created_v1"))).toBe(false);
@@ -387,7 +389,7 @@ describe.each(PATHS)("%s admission path", (path) => {
   });
 
   test("matrix 5: a reset before the cutover keeps its user private; a restart within the window still sends", async () => {
-    const f = await fixture(path, { cutover: false });
+    const f = await liveFixture(path, { cutover: false });
     await f.db.query("INSERT INTO sessions.upload_resets (org_id, workspace_id, user_id, request_id, reset_at, deleted) VALUES ($1, $2, $3, 'reset-1', clock_timestamp(), 0)", [TENANT.orgId, TENANT.workspaceId, TENANT.userId]);
     await f.db.query("SELECT sessions.session_created_v1_cutover()");
     await f.upload([{ record_id: "z1", session_id: "sess-after-reset" }], { batch_id: "b-z1", origin_id: "origin-7" });
@@ -405,7 +407,7 @@ describe.each(PATHS)("%s admission path", (path) => {
   });
 
   test("matrix 5: missing commit evidence (no witness) keeps the intent unsent and its envelope unwritten", async () => {
-    const f = await fixture(path, { witness: false });
+    const f = await liveFixture(path, { witness: false });
     await f.upload([{ record_id: "w1", session_id: "sess-no-witness" }]);
     expect(await f.rows()).toHaveLength(1);
     expect(await f.pass()).toMatchObject({ witness: "unavailable", claimed: 0 });
@@ -414,7 +416,7 @@ describe.each(PATHS)("%s admission path", (path) => {
   });
 
   test("matrix 6: erasure racing delivery wins; reuse never shares; an ambiguous creator or a conflicting tenant stays private", async () => {
-    const f = await fixture(path);
+    const f = await liveFixture(path);
     // Erased after minting, before the send: suppressed, every raw id cleared, nothing sent.
     await f.upload([{ record_id: "x1", session_id: "sess-erased" }]);
     await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'sess-erased')", [TENANT.orgId, TENANT.workspaceId]);
@@ -503,7 +505,7 @@ describe("Control's answers", () => {
   ];
   for (const [name, answer, expected] of cases)
     test(`${name}`, async () => {
-      const f = await fixture("direct");
+      const f = await liveFixture("direct");
       await f.upload([{ record_id: "a1", session_id: "sess-answer" }]);
       f.ctl.answer(answer);
       await f.pass();
@@ -524,7 +526,7 @@ describe("Control's answers", () => {
     });
 
   test(`retries are bounded: after ${MAX_ATTEMPTS} attempts the intent is exhausted and retained`, async () => {
-    const f = await fixture("direct");
+    const f = await liveFixture("direct");
     await f.upload([{ record_id: "b1", session_id: "sess-bounded" }]);
     f.ctl.answer(() => new Response("", { status: 500 }));
     await f.pass();
@@ -540,7 +542,7 @@ describe("Control's answers", () => {
   });
 
   test("a refused credential pauses the pass: the rest are put back unsent, every attempt refunded", async () => {
-    const f = await fixture("direct");
+    const f = await liveFixture("direct");
     for (const n of [1, 2, 3]) await f.upload([{ record_id: `p${n}`, session_id: `sess-paused-${n}` }], { batch_id: `b-p${n}`, origin_id: `origin-p${n}` });
     f.ctl.answer(() => new Response("", { status: 403 }));
     expect(await f.pass()).toMatchObject({ claimed: 3, retried: 3 });
@@ -553,7 +555,7 @@ describe("Control's answers", () => {
   });
 
   test("the envelope and identity are immutable once written; a settled intent stays settled", async () => {
-    const f = await fixture("direct");
+    const f = await liveFixture("direct");
     await f.upload([{ record_id: "i1", session_id: "sess-immutable" }]);
     f.ctl.answer(() => new Response("{}", { status: 422 }));
     await f.pass();
@@ -566,90 +568,114 @@ describe("Control's answers", () => {
 /**
  * Provenance as deployed: no seam, so the producer derives `source` from what the server recorded, which today is
  * nothing (session-created-v1.ts admissionProvenance). Every admission is `unknown` and none mints live, on every
- * path, whatever the client claims. The fences are still kept, so a later live route cannot upgrade them either.
+ * path, whatever the client claims. Each case proves it reached the minting entry (and with which source), so an
+ * empty intents table means "not live", not "never committed". The fences an unknown commit claims are labelled
+ * with that source and keep those sessions private when a live route exists; a session first seen on such a route
+ * is a different matter (docs/session-created-v1-producer.md, Not done).
  */
 describe.each(PATHS)("%s admission path, production provenance: no live intent", (path) => {
-  /** Nothing minted, nothing sent, and every minting call carried `unknown`. */
-  async function noLive(f: Awaited<ReturnType<typeof fixture>>) {
+  type F = Awaited<ReturnType<typeof fixture>>;
+  /** Runs `step`, asserting it reached the minting entry at least once and only with `source`. */
+  async function commits(f: F, source: string, step: () => Promise<unknown>) {
+    const before = f.sources.length;
+    await step();
+    const sent = f.sources.slice(before);
+    expect(sent.length).toBeGreaterThan(0);
+    expect(new Set(sent)).toEqual(new Set([source]));
+  }
+  /** Nothing minted, nothing sent, nothing ever sent as live, and no fence labelled live. */
+  async function noLive(f: F) {
     expect(await f.rows()).toHaveLength(0);
-    expect(f.sources.length).toBeGreaterThan(0);
-    expect(new Set(f.sources)).toEqual(new Set(["unknown"]));
+    expect(f.sources).not.toContain("live");
+    expect((await f.seen()).filter((s) => s.provenance === "live")).toHaveLength(0);
     expect(await f.pass()).toMatchObject({ claimed: 0, delivered: 0 });
     expect(f.ctl.sent).toHaveLength(0);
   }
 
   test("a fresh first upload, even one whose client-controlled fields say live, is source unknown: fenced, never minted", async () => {
     const f = await fixture(path, { provenance: "production" });
-    await f.upload([{ record_id: "f1", session_id: "sess-fresh" }]);
+    await commits(f, "unknown", () => f.upload([{ record_id: "f1", session_id: "sess-fresh" }]));
     // Nothing the client sends is provenance: job, instance, destination and payload all claiming live change nothing.
-    await f.upload([{ record_id: "f2", session_id: "sess-claims-live", payload: { text: "hi", ts_ms: Date.now(), source: "live", live: true } }],
-      { batch_id: "b-claims", job_id: "live-sync", instance_id: "live", destination_id: "live" });
+    await commits(f, "unknown", () => f.upload([{ record_id: "f2", session_id: "sess-claims-live", payload: { text: "hi", ts_ms: Date.now(), source: "live", live: true } }],
+      { batch_id: "b-claims", job_id: "live-sync", instance_id: "live", destination_id: "live" }));
     await noLive(f);
-    expect(await f.seen()).toHaveLength(2);
+    expect((await f.seen()).map((s) => s.provenance)).toEqual(["unknown", "unknown"]);
   });
 
   test("replay: the same batch again, a re-sent history at old revisions and a later revision never mint", async () => {
     const f = await fixture(path, { provenance: "production" });
+    await commits(f, "unknown", () => f.upload([{ record_id: "r1", session_id: "sess-replay" }, { record_id: "r2", session_id: "sess-replay" }]));
+    // The identical batch, and an old Desktop re-sending history: answered from the ledger (replay), never committed again.
+    const before = f.sources.length;
     await f.upload([{ record_id: "r1", session_id: "sess-replay" }, { record_id: "r2", session_id: "sess-replay" }]);
-    await f.upload([{ record_id: "r1", session_id: "sess-replay" }, { record_id: "r2", session_id: "sess-replay" }]); // the identical batch
-    await f.upload([{ record_id: "r1", session_id: "sess-replay" }], { batch_id: "b-resend" }); // an old Desktop re-sending history
-    await f.upload([{ record_id: "r1", session_id: "sess-replay", revision: 2 }], { batch_id: "b-rev2" });
+    await f.upload([{ record_id: "r1", session_id: "sess-replay" }], { batch_id: "b-resend" });
+    expect(f.sources.slice(before)).not.toContain("live");
+    // A later revision of the same session is committed, as unknown.
+    await commits(f, "unknown", () => f.upload([{ record_id: "r1", session_id: "sess-replay", revision: 2 }], { batch_id: "b-rev2" }));
     await noLive(f);
   });
 
   test("backfill, reconstruction and legacy replay never mint, whatever writer or source they come through", async () => {
     const f = await fixture(path, { provenance: "production" });
     // A bulk backfill of never-seen sessions with old timestamps, as one history export.
-    await f.upload(Array.from({ length: 5 }, (_, i) => ({ record_id: `bf-${i}`, session_id: `sess-backfill-${i}`, payload: { text: "old", ts_ms: 1_600_000_000_000 + i } })),
-      { batch_id: "b-backfill", job_id: "backfill" });
-    // Reconstruction / legacy writers outside the request path: the seen trigger fences them.
+    await commits(f, "unknown", () => f.upload(Array.from({ length: 5 }, (_, i) => ({ record_id: `bf-${i}`, session_id: `sess-backfill-${i}`, payload: { text: "old", ts_ms: 1_600_000_000_000 + i } })),
+      { batch_id: "b-backfill", job_id: "backfill" }));
+    // Reconstruction / legacy writers outside the request path: the seen trigger fences them (recorded).
     await f.db.query(`INSERT INTO sessions.ingest_record_revisions (org_id, workspace_id, origin_id, record_id, revision, revision_id, digest, user_id, source, session_id)
       VALUES ($1, $2, 'origin-legacy', 'leg-1', 1, 'leg-1:r1', repeat('b', 64), $3, 'claude', 'sess-legacy')`, [TENANT.orgId, TENANT.workspaceId, TENANT.userId]);
-    await f.upload([{ record_id: "leg-2", session_id: "sess-legacy" }], { batch_id: "b-legacy" });
-    // The database half: an explicit non-live source never mints a fresh session either.
+    await commits(f, "unknown", () => f.upload([{ record_id: "leg-2", session_id: "sess-legacy" }], { batch_id: "b-legacy" }));
+    // The database half: the minting entry given an explicit non-live source never mints a fresh session, and
+    // labels its fence with that source.
     for (const source of ["replay", "reconstruction", "legacy_replay"]) {
       f.forceSource(source);
-      await f.upload([{ record_id: `${source}-1`, session_id: `sess-forced-${source}` }], { batch_id: `b-forced-${source}` });
+      await commits(f, source, () => f.upload([{ record_id: `${source}-1`, session_id: `sess-forced-${source}` }], { batch_id: `b-forced-${source}` }));
       f.forceSource(undefined);
     }
-    expect(await f.rows()).toHaveLength(0);
-    expect(await f.pass()).toMatchObject({ claimed: 0 });
-    expect(f.ctl.sent).toHaveLength(0);
+    await noLive(f);
+    expect((await f.seen()).map((s) => s.provenance).sort()).toEqual(
+      ["legacy_replay", "reconstruction", "recorded", "replay", "unknown", "unknown", "unknown", "unknown", "unknown"]);
   });
 
-  test("a new origin's backlog: a second machine's never-seen history mints nothing, now or once a live route exists", async () => {
+  test("a new origin's backlog: a second machine's never-seen history mints nothing, and stays private once a live route exists", async () => {
     const f = await fixture(path, { provenance: "production" });
-    await f.upload([{ record_id: "a1", session_id: "sess-machine-a" }]);
+    await commits(f, "unknown", () => f.upload([{ record_id: "a1", session_id: "sess-machine-a" }]));
     // A new machine joins and exports its whole history: sessions the server has never seen, all at once.
-    await f.upload(Array.from({ length: 4 }, (_, i) => ({ record_id: `nb-${i}`, session_id: `sess-new-origin-${i}`, payload: { text: "backlog", ts_ms: 1_700_000_000_000 + i } })),
-      { batch_id: "b-new-origin", origin_id: "origin-new" });
+    await commits(f, "unknown", () => f.upload(Array.from({ length: 4 }, (_, i) => ({ record_id: `nb-${i}`, session_id: `sess-new-origin-${i}`, payload: { text: "backlog", ts_ms: 1_700_000_000_000 + i } })),
+      { batch_id: "b-new-origin", origin_id: "origin-new" }));
     await noLive(f);
-    // Those fences hold: the same sessions later reaching a live route are prior-seen, so they still never mint.
+    // Their fences hold: the same sessions later reaching a live route are prior-seen, so they still never mint.
     const live = f.edgeOn(path, ENABLED, "live-stand-in");
-    for (let i = 0; i < 4; i++) await f.upload([{ record_id: `nb-${i}-live`, session_id: `sess-new-origin-${i}` }], { batch_id: `b-nb-live-${i}`, origin_id: "origin-new" }, {}, live);
+    for (let i = 0; i < 4; i++)
+      await commits(f, "live", () => f.upload([{ record_id: `nb-${i}-live`, session_id: `sess-new-origin-${i}` }], { batch_id: `b-nb-live-${i}`, origin_id: "origin-new" }, {}, live));
     expect(await f.rows()).toHaveLength(0);
     await live.close();
   });
 
-  test("re-upload after erase: a deselected-then-re-enabled session and an erased one never mint", async () => {
+  test("re-upload after erase: a deselected-then-re-enabled session is committed unknown; an erased one never reaches the commit", async () => {
     const f = await fixture(path, { provenance: "production" });
-    await f.upload([{ record_id: "d1", session_id: "sess-deselected" }]);
+    await commits(f, "unknown", () => f.upload([{ record_id: "d1", session_id: "sess-deselected" }]));
     await f.db.query("INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1, $2, $3, 'origin-1', 'claude', 'sess-deselected')", [TENANT.orgId, TENANT.workspaceId, TENANT.userId]);
     await f.db.query("DELETE FROM sessions.upload_deletions");
-    await f.upload([{ record_id: "d2", session_id: "sess-deselected" }], { batch_id: "b-d2", origin_id: "origin-2" });
-    // An erasure fence: whatever the ingest answers the re-upload, nothing is minted for it.
-    await f.upload([{ record_id: "e1", session_id: "sess-erased" }], { batch_id: "b-e1" });
+    await commits(f, "unknown", () => f.upload([{ record_id: "d2", session_id: "sess-deselected" }], { batch_id: "b-d2", origin_id: "origin-2" }));
+    // Erased: the first upload committed (unknown) and claimed the fence; the re-upload is dropped before the commit
+    // (the erasure fence filters it), so it never reaches the minting entry at all.
+    await commits(f, "unknown", () => f.upload([{ record_id: "e1", session_id: "sess-erased" }], { batch_id: "b-e1" }));
     await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'sess-erased')", [TENANT.orgId, TENANT.workspaceId]);
-    const again = await batch([record({ record_id: "e2", session_id: "sess-erased", origin_id: "origin-3" })], { batch_id: "b-e2", origin_id: "origin-3", account_id: await deliveryAccount(TENANT) });
-    await f.e.post(again);
+    const erasedId = await f.idDigest("sess-erased");
+    expect((await f.seen()).filter((s) => s.id_digest === erasedId)).toHaveLength(1);
+    const before = f.sources.length;
+    await f.e.post(await batch([record({ record_id: "e2", session_id: "sess-erased", origin_id: "origin-3" })], { batch_id: "b-e2", origin_id: "origin-3", account_id: await deliveryAccount(TENANT) }));
     await f.e.drain();
+    expect(f.sources.length).toBe(before);
     await noLive(f);
-    // Not even once a live route exists: the erased and the re-enabled ids stay prior-seen.
+    // Once a live route exists: the re-enabled id reaches the commit as live and is stopped by its prior-seen
+    // fence; the erased one is still dropped before the commit.
     const live = f.edgeOn(path, ENABLED, "live-stand-in");
-    await f.upload([{ record_id: "d3", session_id: "sess-deselected" }], { batch_id: "b-d3", origin_id: "origin-4" }, {}, live);
-    const late = await batch([record({ record_id: "e3", session_id: "sess-erased", origin_id: "origin-4" })], { batch_id: "b-e3", origin_id: "origin-4", account_id: await deliveryAccount(TENANT) });
-    await live.post(late);
+    await commits(f, "live", () => f.upload([{ record_id: "d3", session_id: "sess-deselected" }], { batch_id: "b-d3", origin_id: "origin-4" }, {}, live));
+    const mid = f.sources.length;
+    await live.post(await batch([record({ record_id: "e3", session_id: "sess-erased", origin_id: "origin-4" })], { batch_id: "b-e3", origin_id: "origin-4", account_id: await deliveryAccount(TENANT) }));
     await live.drain();
+    expect(f.sources.length).toBe(mid);
     expect(await f.rows()).toHaveLength(0);
     await live.close();
   });
