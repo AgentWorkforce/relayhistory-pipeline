@@ -881,6 +881,20 @@ export function inflightLeaseDeletionAllowed(
     (live === "observe" || live === "on");
 }
 /**
+ * The only plan that may unbind INGEST_HTTP_ADMISSION_UNKNOWN_ORGS (rollback to off: unknown orgs admitted to SQL again):
+ * the candidate profile omits httpAdmissionUnknownOrgs, no value is proposed, and the live value is exactly "refuse".
+ */
+export function unknownOrgsDeletionAllowed(
+  sessionIngest: CloudflareStageInputs["sessionIngest"],
+  currentEnv: Record<string, unknown> | undefined,
+  proposedEnv: Record<string, unknown> | undefined,
+): boolean {
+  const live = currentEnv?.INGEST_HTTP_ADMISSION_UNKNOWN_ORGS;
+  return sessionIngest.httpAdmissionUnknownOrgs === undefined &&
+    proposedEnv?.INGEST_HTTP_ADMISSION_UNKNOWN_ORGS === undefined &&
+    live === "refuse";
+}
+/**
  * The only plan that may unbind INGEST_BUFFER_LOCK_BUSY (rollback to off): the candidate profile omits
  * bufferLockBusy, no value is proposed, and the live value is exactly "on" (strict, no trim or case
  * folding, as the private-ingest release guard reads it in private-ingest-release.ts). No other buffer or
@@ -1056,6 +1070,11 @@ export function assertOperatorSnapshot(
             if (!inflightLeaseDeletionAllowed(input.sessionIngest, currentEnv, proposedEnv))
               refuse("native_binding_target");
             deletedValue = currentEnv.INGEST_INFLIGHT_LEASE;
+          } else if (b.sid === "INGEST_HTTP_ADMISSION_UNKNOWN_ORGS") {
+            // Rolling the unknown-org refusal back to off: only a strict live "refuse".
+            if (!unknownOrgsDeletionAllowed(input.sessionIngest, currentEnv, proposedEnv))
+              refuse("native_binding_target");
+            deletedValue = currentEnv.INGEST_HTTP_ADMISSION_UNKNOWN_ORGS;
           } else if (b.sid === "INGEST_BUFFER_LOCK_BUSY") {
             // Rolling the buffer-stage lock-wait 429 back to off: only a strict live "on".
             if (!bufferLockBusyDeletionAllowed(input.sessionIngest, currentEnv, proposedEnv))

@@ -876,6 +876,14 @@ describe("session ingest: INGEST_HTTP_ADMISSION_STOPPED_ORGS (default none)", ()
     expect(Object.hasOwn(sessionIngestVars(p), "INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER")).toBe(false);
     expect(() => assertSessionIngestInputs({ ...p, httpAdmissionStoppedByMarker: "true" }, refuse)).toThrow(/httpAdmissionStoppedByMarker must be true/);
   });
+  it("renders the unknown-org refusal only when requested, exactly \"refuse\"", () => {
+    const on = { ...inputs, httpAdmissionUnknownOrgs: "refuse" as const };
+    expect(() => assertSessionIngestInputs(on, refuse)).not.toThrow();
+    expect(sessionIngestVars(on)).toEqual({ ...sessionIngestVars(inputs), INGEST_HTTP_ADMISSION_UNKNOWN_ORGS: "refuse" });
+    expect(Object.hasOwn(sessionIngestVars(inputs), "INGEST_HTTP_ADMISSION_UNKNOWN_ORGS")).toBe(false);
+    for (const bad of ["on", "true", true, "Refuse"])
+      expect(() => assertSessionIngestInputs({ ...inputs, httpAdmissionUnknownOrgs: bad as never }, refuse)).toThrow(/httpAdmissionUnknownOrgs must be "refuse"/);
+  });
   it("anything but a non-empty list of distinct org ids refuses", () => {
     for (const bad of [[], "org-a", ["org-a", "org-a"], [""], [".x"], ["a,b"], ["org a"], [1], ["x".repeat(129)], null])
       expect(() => assertSessionIngestInputs({ ...inputs, httpAdmissionStoppedOrgs: bad as never }, refuse)).toThrow(/httpAdmissionStoppedOrgs must be a non-empty list of distinct org ids/);

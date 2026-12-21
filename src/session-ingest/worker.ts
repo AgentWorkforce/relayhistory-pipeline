@@ -128,6 +128,7 @@ import { dbClientErrorFields } from "./db-error-class.ts";
 import { assertNoNeonEdge, neonExitProfile, NeonExitRefusal } from "../shared/neon-exit.ts";
 import { createIngestApp } from "./app.ts";
 import { HTTP_ADMISSION_STOPPED_BY_MARKER_VAR, httpAdmissionStoppedByMarker, httpAdmissionStoppedOrgs } from "./http-admission-stop.ts";
+import { HTTP_ADMISSION_UNKNOWN_ORGS_VAR, httpAdmissionRefusesUnknownOrgs, sqlOrgHasLedgerState, unknownOrgRefusal } from "./http-admission-unknown-org.ts";
 import { CLAIM_LOCK_WAIT_MS_MAX, CLAIM_LOCK_WAIT_MS_MIN, sqlLedger } from "./ledger-sql.ts";
 import type { ReplicaMode, ReplicaSink, NeonReplicaMessage } from "./replica.ts";
 import { fanout, type FanoutMessage } from "./staging.ts";
@@ -183,6 +184,8 @@ export interface IngestWorkerEnv {
   HYPERDRIVE_CONTROL_MIRROR?: { connectionString: string };
   /** Comma-separated org ids whose HTTP upload admission is stopped (http-admission-stop.ts). Unset: none. */
   INGEST_HTTP_ADMISSION_STOPPED_ORGS?: string;
+  /** "refuse": refuse HTTP upload admission for an org with no SQL ledger state (http-admission-unknown-org.ts). Unset: off. */
+  INGEST_HTTP_ADMISSION_UNKNOWN_ORGS?: string;
   /** Exact "true": a valid own marker also stops HTTP admission (http-admission-stop.ts). */
   [HTTP_ADMISSION_STOPPED_BY_MARKER_VAR]?: string;
   /** off (default) | allowlist | on (upload-admission.ts): the ?uploadKey= admission status only. */
@@ -368,6 +371,8 @@ export interface IngestSettings {
   httpAdmissionStoppedOrgs?: ReadonlySet<string>;
   /** Exact-true marker-based HTTP admission stops. Defaults to off. */
   httpAdmissionStoppedByMarker?: true;
+  /** INGEST_HTTP_ADMISSION_UNKNOWN_ORGS=refuse: refuse HTTP admission for orgs with no SQL ledger state. */
+  httpAdmissionUnknownOrgs?: true;
   /** INGEST_CONTROL_MIRROR_ROLE=on, with s3FenceMirror and HYPERDRIVE_CONTROL_MIRROR. Absent (the default): off. */
   controlMirrorRole?: true;
 }
@@ -507,6 +512,7 @@ export async function ingestSettings(env: IngestWorkerEnv): Promise<IngestSettin
     ...(fenceMirror ? { s3FenceMirror: true as const } : {}),
     ...(stoppedOrgs ? { httpAdmissionStoppedOrgs: stoppedOrgs } : {}),
     ...(env[HTTP_ADMISSION_STOPPED_BY_MARKER_VAR] === "true" ? { httpAdmissionStoppedByMarker: true as const } : {}),
+    ...(httpAdmissionRefusesUnknownOrgs(env[HTTP_ADMISSION_UNKNOWN_ORGS_VAR]) ? { httpAdmissionUnknownOrgs: true as const } : {}),
     ...(controlMirrorRole ? { controlMirrorRole: true as const } : {}),
   };
 }
@@ -694,6 +700,7 @@ export function ingestApp(env: IngestWorkerEnv, settings: IngestSettings, run: R
         return httpAdmissionStoppedByMarker(target.store, target.keyRoot, orgId);
       } }
       : {}),
+    ...(settings.httpAdmissionUnknownOrgs ? { httpAdmissionUnknownOrg: unknownOrgRefusal(sqlOrgHasLedgerState(run)) } : {}),
     ...(settings.uploadConsent ? { uploadConsent: { enforcement: settings.uploadConsent, store: sqlUploadConsentStore(run) } } : {}),
     ...(settings.turnFenceRegister ? { turnFenceRegister: true as const } : {}),
     ...(settings.inflightLease ? { inflightLease: { mode: settings.inflightLease, lease: inflightLeaseForIsolate() } } : {}),

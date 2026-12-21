@@ -9,6 +9,7 @@ import {
   assertOperatorSnapshot,
   advertisedMaxRecordsDeletionAllowed,
   inflightLeaseDeletionAllowed,
+  unknownOrgsDeletionAllowed,
   bufferLockBusyDeletionAllowed,
   retainedOperatorPlan,
   requireStateAuthority,
@@ -1518,4 +1519,16 @@ test("the retained plan unbinds INGEST_BUFFER_LOCK_BUSY only for an omitted cand
   // Only its own variable counts: a live INGEST_BUFFER_LOCK_RETRY or INGEST_CLAIM_LOCK_BUSY "on" is not it.
   expect(bufferLockBusyDeletionAllowed(profile(), { INGEST_BUFFER_LOCK_RETRY: "on" }, {})).toBe(false);
   expect(bufferLockBusyDeletionAllowed(profile(), { INGEST_CLAIM_LOCK_BUSY: "on" }, {})).toBe(false);
+});
+test("the retained plan unbinds INGEST_HTTP_ADMISSION_UNKNOWN_ORGS only for an omitted candidate value and a strict live refuse", () => {
+  const profile = (extra: Record<string, unknown> = {}) =>
+    ({ ...baseInput.sessionIngest, ...extra }) as any;
+  const live = (value: unknown) => ({ INGEST_HTTP_ADMISSION_UNKNOWN_ORGS: value });
+  expect(unknownOrgsDeletionAllowed(profile(), live("refuse"), {})).toBe(true);
+  expect(unknownOrgsDeletionAllowed(profile(), live("refuse"), undefined)).toBe(true);
+  expect(unknownOrgsDeletionAllowed(profile({ httpAdmissionUnknownOrgs: "refuse" }), live("refuse"), {})).toBe(false);
+  for (const proposed of ["refuse", ""]) expect(unknownOrgsDeletionAllowed(profile(), live("refuse"), live(proposed))).toBe(false);
+  for (const value of ["Refuse", " refuse", "on", "true", "", 1, null, undefined])
+    expect(unknownOrgsDeletionAllowed(profile(), live(value), {})).toBe(false);
+  expect(unknownOrgsDeletionAllowed(profile(), undefined, {})).toBe(false);
 });

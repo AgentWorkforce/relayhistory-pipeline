@@ -60,6 +60,12 @@ BEGIN
  IF to_regclass('sessions.session_erasure_owner_bindings') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_owner\_erase\_%');
  END IF;
+ -- The org ledger state check (20261221010000) creates no table: required exactly while its own migration is ledgered,
+ -- never before it is applied or after its guarded rollback.
+ IF to_regclass('sessions.__96bulls_migrations') IS NULL OR NOT EXISTS(SELECT 1 FROM sessions.__96bulls_migrations
+   WHERE name='upstream:20261221010000_ingest_org_ledger_state.sql') THEN
+  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn<>'sessions.ingest_org_has_ledger_state(jsonb)');
+ END IF;
  -- Allowed, not required before 20261105062030 installs the durable legacy-owner mapping.
  -- Once the table exists both RPCs remain mandatory, so a partial or edited migration fails closed.
  IF to_regclass('sessions.legacy_export_scope_authority') IS NULL THEN

@@ -441,3 +441,12 @@ test("the guarded release accepts and reads back the marker stop at the current 
   expect(code(() => privateIngestTransitionReadback(on, invalid.active, invalid.version))).toBe("private_ingest_live_cutover");
   expect(readFileSync(".github/workflows/deploy-private-ingest-worker.yml", "utf8")).toContain(`${env}: \${{ vars.${env} }}`);
 });
+
+test("the guarded release accepts the unknown-org refusal only as \"refuse\", from env and from a live version", () => {
+  const env = "PRIVATE_INGEST_HTTP_ADMISSION_UNKNOWN_ORGS";
+  expect(PRIVATE_INGEST_CUTOVER_KEYS).toContain("httpAdmissionUnknownOrgs");
+  expect(privateIngestCutoverFromEnv({ [env]: "" })).toEqual({});
+  expect(privateIngestCutoverFromEnv({ [env]: "refuse" })).toEqual({ httpAdmissionUnknownOrgs: "refuse" });
+  for (const bad of ["on", "true", "Refuse", " refuse"])
+    expect(code(() => privateIngestCutoverFromEnv({ [env]: bad }))).toBe("private_ingest_profile_unknown_orgs");
+});

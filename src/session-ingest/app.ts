@@ -233,6 +233,11 @@ export interface IngestAppDeps {
   /** When enabled, a valid own fence-authority marker also stops the org's HTTP admission. */
   httpAdmissionStoppedByMarker?: (orgId: string) => Promise<boolean>;
   /**
+   * INGEST_HTTP_ADMISSION_UNKNOWN_ORGS=refuse (http-admission-unknown-org.ts): true when the org has no SQL ledger state,
+   * which refuses its HTTP admission with the same retryable stop. A read failure is a 503, never an admission.
+   */
+  httpAdmissionUnknownOrg?: (orgId: string) => Promise<boolean>;
+  /**
    * INGEST_S3_FENCE_MIRROR=on (decision 0005 "Controls"): the S3 upload fence (ledger-s3.ts) mirrors the SQL
    * ledger's selection and reset fences, so the S3-native consumers and the backlog drain see every deletion.
    *   disable / reset  S3 FIRST, then SQL. A failed S3 write fails the control (503): a deletion never lands
@@ -603,6 +608,11 @@ export function createIngestApp(deps: IngestAppDeps) {
   /** INGEST_HTTP_ADMISSION_STOPPED_ORGS: throws the retryable refusal for a stopped org, before the body is parsed and before any ledger call (the /v1 middleware's bounded body read, identity check and, with async admission on, privacy-journal read still run first). */
   const assertHttpAdmissionOpen = async (orgId: string) => {
     if (stoppedOrgs?.has(orgId) || await deps.httpAdmissionStoppedByMarker?.(orgId)) throw new HttpAdmissionStopped();
+    if (deps.httpAdmissionUnknownOrg) {
+      let unknown: boolean;
+      try { unknown = await deps.httpAdmissionUnknownOrg(orgId); } catch { throw new IngestUnavailable("http_admission", "http_admission_org_state_unavailable"); }
+      if (unknown) throw new HttpAdmissionStopped();
+    }
   };
   /**
    * A reset or re-enable, bracketed by the privacy journal (async-admission.ts) while async admission

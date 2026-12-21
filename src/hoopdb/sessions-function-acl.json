@@ -1013,6 +1013,10 @@
     "sessions.ingest_org_erasure_history_refuse_truncate()": [
       "<owner>:EXECUTE"
     ],
+    "sessions.ingest_org_has_ledger_state(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_origin_claim_buffered_batch(jsonb)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
