@@ -602,7 +602,8 @@ function selfhostLedger(env: NodeJS.ProcessEnv, s: { sessionSelection: boolean; 
   if (s.sessionSelection) refuse("RELAYHISTORY_SELFHOST_SESSION_SELECTION");
   // INGEST_S3_ERASE_FENCE=on lifts the per-session erase route and its fence (s3-erase-fence.ts). The bytes worker
   // also needs SESSION_ERASE_STAGES=scoped: the global staged-objects proof lists the admission inbox, which holds
-  // the S3 ledger and is never empty; the scoped step (scoped-stages.ts) selects payload objects only.
+  // the S3 ledger and is never empty; scoped proves only the org-scoped prefixes and relies on the inbox lifecycle
+  // rule (session-erase/inbox-lifecycle.ts) for processed inbox copies.
   if (!s.eraseFence && (s.sessionErase.enabled || s.eraseRuntime.eraseFenceEnforced || s.eraseRuntime.eraseBytesEnabled)
     || s.eraseRuntime.eraseBytesEnabled && !s.eraseRuntime.eraseStagesScoped) refuse("the operator session erase");
   if (s.uploadConsent !== "off") refuse(UPLOAD_CONSENT_VAR);
@@ -643,6 +644,13 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
   const uploadDirect = selfhostUploadDirectSettings(env, keyRoot, admission);
   let eraseFence: boolean;
   try { eraseFence = s3EraseFenceMode(env[S3_ERASE_FENCE_VAR]) === "on"; } catch { throw new Error(`96bulls: ${S3_ERASE_FENCE_VAR} must be off or on`); }
+  // SESSION_ERASE_STAGES=scoped (session-erase/flags.ts) is supported only on the direct-to-S3 path it was built for:
+  // the S3 ledger with its erase tombstones (every admission path, async accept included, checks them), and an
+  // S3-compatible store (the inbox lifecycle rule is read through S3; the eraser's own Azure test, eraseOnAzure).
+  if (eraseRuntime.eraseStagesScoped && (env[INGEST_LEDGER_VAR]?.trim() !== "s3" || !eraseFence))
+    throw new Error(`96bulls: SESSION_ERASE_STAGES=scoped needs ${INGEST_LEDGER_VAR}=s3 and ${S3_ERASE_FENCE_VAR}=on`);
+  if (eraseRuntime.eraseStagesScoped && env.LOCKER_PROVIDER?.trim() === "azure")
+    throw new Error("96bulls: SESSION_ERASE_STAGES=scoped is not supported with LOCKER_PROVIDER=azure");
   const ledger = selfhostLedger(env, { sessionSelection, sessionErase, uploadConsent, eraseRuntime, eraseFence });
   const ledgerLogCommit = selfhostLedgerLogCommit(env);
   // Log admission acknowledges append before a materializer can still refuse the delivery.

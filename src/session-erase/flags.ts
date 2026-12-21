@@ -9,9 +9,10 @@ export function eraseRuntimeFlag(env: Record<string, string | undefined>, name: 
 /**
  * SESSION_ERASE_STAGES: how the erase worker treats staged payloads. "global" (unset, "" or "global", the default)
  * keeps the original proof that no staged payload exists anywhere, which holds only with synchronous admission, no
- * direct upload and the SQL ledger, so those stay refused. "scoped" uses the per-workspace staged-payload step
- * (scoped-stages.ts), which lifts the async-admission and direct-upload refusals and, with INGEST_S3_ERASE_FENCE=on,
- * the S3 ledger's (selfhost-config.ts). Anything else refuses startup.
+ * direct upload and the SQL ledger, so those stay refused. "scoped" proves only the org-scoped staged prefixes and
+ * requires the inbox lifecycle rule that expires processed inbox copies (inbox-lifecycle.ts). It lifts the
+ * async-admission and direct-upload refusals; selfhost-config.ts allows it only with INGEST_LEDGER=s3,
+ * INGEST_S3_ERASE_FENCE=on and an S3 store. Anything else refuses startup.
  */
 export const ERASE_STAGES_FLAG = "SESSION_ERASE_STAGES";
 export function eraseStagesMode(raw: string | undefined): "global" | "scoped" {
