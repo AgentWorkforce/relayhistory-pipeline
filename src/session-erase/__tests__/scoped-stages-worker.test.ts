@@ -104,8 +104,8 @@ test("scoped: the erased_unverified log line reports the workspace's dead-letter
   await f.w.scan();
   expect(f.calls).toContain("deadLetters:o/w");
   expect(f.logs.find(l => l.outcome === "erased_unverified")).toMatchObject({ dead_lettered_attempts_in_workspace: 3 });
-  // Counted after purge: it never gates the erase.
-  expect(f.calls.indexOf("deadLetters:o/w")).toBeGreaterThan(f.calls.indexOf("purge"));
+  // Counted only after the receipt is recorded: a slow listing can never lapse the erase lease or gate the erase.
+  expect(f.calls.indexOf("deadLetters:o/w")).toBeGreaterThan(f.calls.indexOf("recordUnverified"));
   const g = worker("worker_transition", { deadLetters: "throws" });
   await g.w.scan();
   expect(g.calls).toContain("recordUnverified");

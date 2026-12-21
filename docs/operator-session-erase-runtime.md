@@ -189,8 +189,10 @@ With `SESSION_ERASE_STAGES=scoped`, a bucket lifecycle rule expires those proces
   `admissionUserDir`):
   - the S3 ledger's `ledger/{batches,revisions,owners,rearm}/…` (ledger-store.ts `ledgerKeyMatcher`);
   - `privacy-journal.json` (`journalKey`) and `upload-fences.json`;
-  - the attempts' `outcome-*.json`;
-  - in the upload inbox, the uploads' status objects.
+  - the uploads' status objects (`u=<sha256>.json`, upload-admission.ts).
+
+  Also under the admission-inbox prefix, but in each origin's machine directory
+  `…/ws=<ws>/m=<live machine id>/r=<64 hex>/`: the attempts' `outcome-*.json` (async-admission.ts `outcomeKey`).
 
   Nothing reads that history:
   - the object-store client never sends a version id (packages/object-store/src/s3.ts only reads
@@ -225,8 +227,8 @@ noncurrent at consumption or promotion. This is not two days after the erase, an
 - an upload never promoted (`history_upload_direct_excluded`, a missing witness key);
 - uploads left in the prefix after direct upload is switched off.
 
-The `erased_unverified` pass log line reports `dead_lettered_attempts_in_workspace`: the current dead-letter
-markers (`<keyRoot>/.admission-dlq/<org>/v1/ws=<ws>/`) in the erased session's workspace (`unavailable` if the
+The `erased_unverified` pass log line reports `dead_lettered_attempts_in_workspace`, an upper bound: the current
+dead-letter markers (`<keyRoot>/.admission-dlq/<org>/v1/ws=<ws>/`) in the erased session's workspace (`unavailable` if the
 listing failed). It is not attributed to the session, since that would mean reading payloads. Upload objects that
 were never promoted are not counted (follow-up).
 
