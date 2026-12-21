@@ -37,6 +37,12 @@ import {
 
 export type SqlRun = (text: string, params: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>;
 
+/** sqlLedger's session.created.v1 minting option (session-created-v1.ts). Only `live` is ever passed today. */
+export interface SqlSessionCreated {
+  source: "live";
+  minted?: (count: number) => void;
+}
+
 const SQLSTATE = /^[0-9A-Z]{5}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -69,6 +75,7 @@ type LedgerFunction =
   | "ingest_commit_buffered_batch"
   | "ingest_claim_batch"
   | "ingest_commit_batch"
+  | "ingest_commit_batch_session_created_v1"
   | "ingest_acquire_slot"
   | "ingest_release_slot"
   | "ingest_set_session_uploads"
@@ -299,11 +306,20 @@ export function sqlLedger(run: SqlRun, options: { acceptanceMode?: IngestAccepta
   /** INGEST_CLAIM_LOCK_WAIT_MS: each claim attempt waits at most this long for a lock (25..2000 ms). Absent: the role's lock_timeout, unchanged. */
   claimLockWaitMs?: number;
   /** INGEST_ORIGIN_CLAIM_FENCE=on: buffered claim/stage/commit through the 062010 origin-scoped entry points. Absent: per-user, unchanged. */
-  originClaimFence?: boolean } = {}): Ledger {
+  originClaimFence?: boolean;
+  /**
+   * SESSION_CREATED_V1_ENABLED=true (session-created-v1.ts; self-host, canonical acceptance only): every commit goes
+   * through the 20261221120000 minting entry, which runs the unchanged ingest_commit_batch and, in the same
+   * transaction, mints the session.created.v1 delivery intents. `minted` hears how many (never awaited, must not
+   * throw). Absent: ingest_commit_batch exactly as before.
+   */
+  sessionCreated?: SqlSessionCreated } = {}): Ledger {
   if(options.claimLockWaitMs!==undefined&&(!Number.isSafeInteger(options.claimLockWaitMs)||options.claimLockWaitMs<CLAIM_LOCK_WAIT_MS_MIN||options.claimLockWaitMs>CLAIM_LOCK_WAIT_MS_MAX))throw new LedgerUnavailableError("ledger_claim_lock_wait_invalid");
   const claimLockWaitMs=options.claimLockWaitMs;
   if(options.originClaimFence&&options.acceptanceMode!=="buffered")throw new LedgerUnavailableError("ledger_origin_fence_refused");
   const originFence=options.originClaimFence===true;
+  if(options.sessionCreated&&options.acceptanceMode!=="canonical")throw new LedgerUnavailableError("ledger_session_created_refused");
+  const sessionCreated=options.sessionCreated;
   const claimCall=(fn:LedgerFunction|OriginScopedFunction,input:unknown):Promise<unknown>=>claimLockWaitMs===undefined?call(run,fn,input):inClaimLockWait(run,claimLockWaitMs,()=>call(run,fn,input));
   if(options.acceptanceMode==="buffered"&&(typeof options.expectedGeneration!=="string"||!/^[a-f0-9]{64}$/.test(options.expectedGeneration)))throw new LedgerUnavailableError("ledger_generation_required");
   if(options.acceptGenerations!==undefined&&options.acceptanceMode!=="buffered")throw new LedgerUnavailableError("ledger_generation_set_refused");
@@ -422,7 +438,15 @@ export function sqlLedger(run: SqlRun, options: { acceptanceMode?: IngestAccepta
       if(r.custodyAck!==undefined){try{return validatedCustodyAck(r.custodyAck)}catch{throw new LedgerUnavailableError("ledger_custody_ack_refused")}}
     },
     async commit(input: CommitInput): Promise<CommitResult> {
-      const r = (await call(run, "ingest_commit_batch", input)) as Record<string, unknown>;
+      const r = (sessionCreated
+        ? await call(run, "ingest_commit_batch_session_created_v1", { ...input, sessionCreated: { source: sessionCreated.source } })
+        : await call(run, "ingest_commit_batch", input)) as Record<string, unknown>;
+      if (sessionCreated) {
+        const minted = (r.sessionCreated as { minted?: unknown } | undefined)?.minted;
+        if (typeof minted === "number" && Number.isSafeInteger(minted) && minted > 0) {
+          try { sessionCreated.minted?.(minted); } catch { /* a wake-up hint only */ }
+        }
+      }
       if (typeof r.rearmed !== "number" || !Number.isSafeInteger(r.rearmed) || r.rearmed < 0 || typeof r.invalidated !== "boolean")
         throw new LedgerUnavailableError("ledger_bad_result");
       if (r.invalidated === true) throw new LedgerUnavailableError("ledger_attempt_superseded");

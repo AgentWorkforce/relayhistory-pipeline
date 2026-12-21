@@ -1,0 +1,484 @@
+/**
+ * session.created.v1 producer (migration 20261221120000, ledger-sql.ts `sessionCreated`, session-created-v1.ts),
+ * end to end through the self-host ingest runtime on BOTH admission paths:
+ *   direct  SELFHOST_INGEST_ADMISSION=sync: POST /v1/delivery/batches commits on the request path;
+ *   async   SELFHOST_INGEST_ADMISSION=async: the request writes the inbox (a staged ACK) and the consumer commits.
+ * PGlite with every migration and the ingest role, a scratch fs store, an in-process fake Control (no network).
+ * It runs the RFC's synthetic acceptance matrix (docs/design/session-created-v1.md) and asserts persisted rows,
+ * wire bodies and the effective audience (whether an event ever reaches Control).
+ */
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
+import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
+import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
+import { objectKey, type ObjectStore } from "../../shared/vendor.ts";
+import { SYNC_SCOPE, type IngestIdentity } from "../app.ts";
+import { fenceAuthorityKey } from "../ledger-s3.ts";
+import { sqlLedger, type SqlRun } from "../ledger-sql.ts";
+import { LedgerUnavailableError } from "../ledger.ts";
+import { selfhostAdmissionSettings } from "../selfhost-config.ts";
+import type { SelfhostAdmissionConsumer } from "../selfhost-admission.ts";
+import { selfhostIngestRuntime } from "../selfhost-server.ts";
+import { MAX_ATTEMPTS, SESSION_CREATED_V1_PATH, type SessionCreatedV1Sender } from "../session-created-v1.ts";
+import { deliveryAccount } from "../vendor/delivery/prepare.ts";
+import { TENANT, batch, record, scratchStore } from "./support.ts";
+import { migrationFiles } from "./pglite-schema.ts";
+
+setDefaultTimeout(180_000);
+
+const root = join(import.meta.dir, "../../..");
+const read = (path: string) => readFileSync(join(root, path), "utf8");
+function sql(path: string): string {
+  return read(path).split("\n").map((line) => (line.startsWith("\\ir ") ? sql(join(dirname(path), line.slice(4).trim())) : line.startsWith("\\") ? "" : line)).join("\n");
+}
+const ORIGIN = "https://history.selfhost.test";
+const CONTROL = "https://control.staging.test";
+const SECRET = "staging-session-created-secret-0001";
+const ENABLED = { SESSION_CREATED_V1_ENABLED: "true", SESSION_CREATED_V1_CONTROL_URL: CONTROL, SESSION_CREATED_V1_CONTROL_SECRET: SECRET };
+const MIGRATION = "20261221120000_session_created_v1.sql";
+/** PGlite's default single-user parameters, plus the commit witness. */
+const PGLITE_PARAMS = ["--single", "-F", "-O", "-j", "-c", "search_path=public", "-c", "exit_on_error=false", "-c", "log_checkpoints=false",
+  "-c", "max_worker_processes=0", "-c", "max_parallel_workers=0", "-c", "max_parallel_workers_per_gather=0", "-c", "io_method=sync",
+  "-c", "max_parallel_maintenance_workers=0"];
+
+const cleanups: (() => unknown)[] = [];
+afterEach(async () => { for (const f of cleanups.splice(0).reverse()) await f(); });
+
+type Path = "direct" | "async";
+const PATHS: readonly Path[] = ["direct", "async"];
+
+interface Db { db: PGlite; run: SqlRun; texts: string[]; failNext: (match: string) => void; forceSource: (source: string | undefined) => void }
+
+/** Every migration (or up to and excluding ours with `beforeOurs`) and the ingest role; `run` is SET ROLE, serialized. */
+async function database(opts: { witness?: boolean; cutover?: boolean; beforeOurs?: (db: PGlite) => Promise<void> } = {}): Promise<Db> {
+  const db = new PGlite({ extensions: { btree_gin, pg_trgm }, ...(opts.witness !== false ? { startParams: [...PGLITE_PARAMS, "-c", "track_commit_timestamp=on"] } : {}) } as never);
+  cleanups.push(() => db.close());
+  await db.exec(read("supabase/tests/supabase_shim.sql"));
+  for (const f of SESSION_BOOTSTRAP_FILES) await db.exec(read(f));
+  const files = migrationFiles(root, null);
+  const at = files.indexOf(MIGRATION);
+  expect(at).toBeGreaterThan(0);
+  for (const f of files.slice(0, at)) await db.exec(read(`supabase/migrations/${f}`));
+  await db.exec(sql("supabase/bootstrap/session_ingest_role.sql"));
+  if (opts.beforeOurs) await opts.beforeOurs(db);
+  for (const f of files.slice(at)) await db.exec(read(`supabase/migrations/${f}`));
+  if (opts.cutover !== false) await db.query("SELECT sessions.session_created_v1_cutover()");
+  let chain: Promise<unknown> = Promise.resolve();
+  const texts: string[] = [];
+  let fail: string | undefined;
+  let source: string | undefined;
+  const run: SqlRun = (text, given) => {
+    texts.push(text);
+    // A provenance other than live, as a replay / reconstruction / legacy writer would pass it to the minting entry.
+    const params = source && text.includes("ingest_commit_batch_session_created_v1")
+      ? [String(given[0]).replace('"sessionCreated":{"source":"live"}', `"sessionCreated":{"source":"${source}"}`)] : given;
+    const next = chain.then(async () => {
+      // A crash before commit: the statement runs, then its transaction rolls back and the caller sees an error.
+      if (fail && text.includes(fail)) {
+        fail = undefined;
+        await db.exec("BEGIN; SET LOCAL ROLE bulls96_session_ingest");
+        try { await db.query(text, params as never); } finally { await db.exec("ROLLBACK"); }
+        throw Object.assign(new Error("connection lost"), { code: "08006" });
+      }
+      await db.exec("SET ROLE bulls96_session_ingest");
+      try { return (await db.query(text, params as never)) as { rows: Record<string, unknown>[] }; }
+      finally { await db.exec("RESET ROLE"); }
+    });
+    chain = next.catch(() => {});
+    return next;
+  };
+  return { db, run, texts, failNext: (m) => { fail = m; }, forceSource: (v) => { source = v; } };
+}
+
+interface Sent { url: string; headers: Record<string, string>; body: string; redirect: RequestRedirect | undefined }
+/** A fake Control: records every request; `answer` decides each response (default 200). */
+function control() {
+  const sent: Sent[] = [];
+  let answer: (n: number) => Response | Promise<Response> = () => new Response("{}", { status: 200 });
+  const fetch = async (url: string, init: RequestInit) => {
+    const headers: Record<string, string> = {};
+    new Headers(init.headers).forEach((v, k) => { headers[k] = v; });
+    sent.push({ url, headers, body: String(init.body), redirect: init.redirect });
+    return answer(sent.length);
+  };
+  return { sent, fetch, answer: (f: typeof answer) => { answer = f; } };
+}
+
+interface Edge {
+  path: Path;
+  post: (b: unknown, who?: Partial<typeof TENANT>) => Promise<number>;
+  /** Run the async consumer to completion (no-op on the direct path). */
+  drain: () => Promise<void>;
+  sender: () => SessionCreatedV1Sender | undefined;
+  close: () => Promise<void>;
+}
+
+/** The self-host runtime over `d` and `store`, on `path`, with the producer configured by `env` (undefined: off). */
+function edge(d: Db, store: ObjectStore, path: Path, env: NodeJS.ProcessEnv | undefined, ctl: ReturnType<typeof control>): Edge {
+  let consumer: SelfhostAdmissionConsumer | undefined;
+  let sender: SessionCreatedV1Sender | undefined;
+  const quiet = { info: () => {}, warn: () => {}, error: () => {} };
+  const admission = path === "async" ? selfhostAdmissionSettings({ SELFHOST_INGEST_ADMISSION: "async", SELFHOST_ADMISSION_MAX_ATTEMPTS: "5" })! : undefined;
+  const runtime = selfhostIngestRuntime(
+    { keyRoot: "96bulls", maxPerUser: 8, maxPerOrg: 32, ...(admission ? { admission } : {}) },
+    { run: d.run, store, verify: async () => { throw new Error("unused"); }, ready: async () => true, close: async () => {} },
+    { startConsumer: false, onConsumer: (c) => { consumer = c; }, log: quiet,
+      sessionCreatedV1: { env: env ?? {}, fetch: ctl.fetch, start: false, onSender: (s) => { sender = s; }, random: () => 0.5 } },
+  );
+  let closed = false;
+  const close = async () => { if (!closed) { closed = true; await runtime.close(); } };
+  cleanups.push(close);
+  const post = async (b: unknown, who: Partial<typeof TENANT> = {}) => {
+    const identity: IngestIdentity = { ...TENANT, ...who, scopes: [SYNC_SCOPE] };
+    const request = new Request(`${ORIGIN}/v1/delivery/batches`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocolVersion: 1, batch: b }) });
+    runtime.bind(request, identity);
+    const res = await runtime.app.fetch(request);
+    await res.arrayBuffer();
+    return res.status;
+  };
+  const drain = async () => { if (consumer) { await consumer.scan(); await consumer.settle(); } };
+  return { path, post, drain, sender: () => sender, close };
+}
+
+async function fixture(path: Path, opts: Parameters<typeof database>[0] & { env?: NodeJS.ProcessEnv | null } = {}) {
+  const d = await database(opts);
+  const fs = scratchStore();
+  cleanups.push(fs.done);
+  const ctl = control();
+  const e = edge(d, fs.store, path, opts.env === null ? undefined : opts.env ?? ENABLED, ctl);
+  const rows = async () => (await d.db.query<Record<string, unknown>>("SELECT * FROM sessions.session_created_v1_intents ORDER BY created_at, event_id")).rows;
+  const seen = async () => (await d.db.query<{ id_digest: string; key_digest: string; ambiguous: boolean; provenance: string }>("SELECT * FROM sessions.session_created_v1_seen ORDER BY id_digest")).rows;
+  const idDigest = async (session: string) => ((await d.db.query<{ d: string }>("SELECT sessions.session_created_v1_id_digest($1) AS d", [session])).rows[0]!.d);
+  /** Upload one batch and admit it (on the async path, through the consumer). */
+  const upload = async (records: Parameters<typeof record>[0][], over: Parameters<typeof batch>[1] = {}, who: Partial<typeof TENANT> = {}, via: Edge = e) => {
+    const b = await batch(records.map((r) => record({ ...r, origin_id: over.origin_id ?? "origin-1" })), { ...over, account_id: await deliveryAccount({ ...TENANT, ...who }) });
+    const status = await via.post(b, who);
+    expect(status).toBe(200);
+    await via.drain();
+  };
+  const pass = async (via: Edge = e) => via.sender()!.pass();
+  return { ...d, store: fs.store, ctl, e, rows, seen, idDigest, upload, pass, edgeOn: (p: Path, env: NodeJS.ProcessEnv | undefined) => edge(d, fs.store, p, env, ctl) };
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+describe.each(PATHS)("%s admission path", (path) => {
+  test("a live first upload mints one intent in the commit's transaction; the sender POSTs exactly the persisted envelope", async () => {
+    const f = await fixture(path);
+    await f.upload([{ record_id: "r1", session_id: "sess-live" }]);
+    const minted = await f.rows();
+    expect(minted).toHaveLength(1);
+    expect(minted[0]).toMatchObject({ state: "pending", org_id: TENANT.orgId, workspace_id: TENANT.workspaceId, harness: "claude",
+      canonical_session_id: "sess-live", creator_user_id: TENANT.userId, attribution: "verified", source: "live", body: null, accepted_at: null, attempts: 0 });
+    // The minting transaction is the commit's: the intent and the stored revision share one xid.
+    const same = await f.db.query<{ same: boolean }>(`SELECT (SELECT commit_xid FROM sessions.session_created_v1_intents)::text
+      = (SELECT xmin::text FROM sessions.ingest_record_revisions WHERE session_id='sess-live')::text::numeric::text AS same`);
+    expect(same.rows[0]!.same).toBe(true);
+    // Nothing is sent before the sender runs.
+    expect(f.ctl.sent).toHaveLength(0);
+    expect(await f.pass()).toMatchObject({ claimed: 1, delivered: 1, witness: "on" });
+    expect(f.ctl.sent).toHaveLength(1);
+    const sent = f.ctl.sent[0]!;
+    const [row] = await f.rows();
+    expect(sent.url).toBe(CONTROL + SESSION_CREATED_V1_PATH);
+    expect(sent.redirect).toBe("error");
+    expect(sent.headers.authorization).toBe(`Bearer ${SECRET}`);
+    expect(sent.headers["idempotency-key"]).toBe(String(row!.event_id));
+    expect(sent.headers["content-type"]).toBe("application/json");
+    expect(sent.body).toBe(String(row!.body));
+    const body = JSON.parse(sent.body) as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(["accepted_at", "attribution", "canonical_session_id", "creator_user_id", "event_id", "harness", "org_id", "source", "type", "workspace_id"]);
+    expect(body).toMatchObject({ type: "session.created.v1", org_id: TENANT.orgId, workspace_id: TENANT.workspaceId, harness: "claude",
+      canonical_session_id: "sess-live", creator_user_id: TENANT.userId, attribution: "verified", source: "live" });
+    expect(body.event_id).toMatch(UUID);
+    expect(body.event_id).toBe(row!.event_id);
+    // accepted_at is the commit witness: the minting transaction's commit timestamp, RFC 3339 UTC.
+    expect(body.accepted_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+    const witness = await f.db.query<{ t: string }>(`SELECT to_char(pg_xact_commit_timestamp((commit_xid::text::numeric % 4294967296)::text::xid) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS t FROM sessions.session_created_v1_intents`);
+    expect(body.accepted_at).toBe(witness.rows[0]!.t);
+    expect(row).toMatchObject({ state: "delivered", attempts: 1, last_status: 200 });
+    // More of the same session, and a replay of the first batch: no second event.
+    await f.upload([{ record_id: "r2", session_id: "sess-live" }], { batch_id: "batch-2" });
+    await f.upload([{ record_id: "r1", session_id: "sess-live" }]);
+    expect(await f.rows()).toHaveLength(1);
+    expect(await f.pass()).toMatchObject({ claimed: 0 });
+    expect(f.ctl.sent).toHaveLength(1);
+  });
+
+  test("matrix 1: concurrent origins converge on one key and one event; two harnesses for one id stay private", async () => {
+    const f = await fixture(path);
+    // Two origins of the same person upload the same session; on the async path both are queued before either commits.
+    const b1 = await batch([record({ record_id: "o1", session_id: "sess-shared", origin_id: "origin-1" })], { batch_id: "b-o1", origin_id: "origin-1" });
+    const b2 = await batch([record({ record_id: "o2", session_id: "sess-shared", origin_id: "origin-2" })], { batch_id: "b-o2", origin_id: "origin-2" });
+    expect(await f.e.post(b1)).toBe(200);
+    expect(await f.e.post(b2)).toBe(200);
+    await f.e.drain();
+    expect((await f.rows()).map((r) => r.canonical_session_id)).toEqual(["sess-shared"]);
+    // One batch carrying one id under two harnesses: a conflicting binding, so neither key mints.
+    await f.upload([{ record_id: "h1", session_id: "sess-two", source: "claude" }, { record_id: "h2", session_id: "sess-two", source: "codex" }], { batch_id: "b-h" });
+    expect((await f.rows()).map((r) => r.canonical_session_id)).toEqual(["sess-shared"]);
+    const two = (await f.seen()).filter((s) => s.ambiguous);
+    expect(two).toHaveLength(1);
+    expect(two[0]!.id_digest).toBe(await f.idDigest("sess-two"));
+    await f.pass();
+    expect(f.ctl.sent.map((s) => JSON.parse(s.body).canonical_session_id)).toEqual(["sess-shared"]);
+  });
+
+  test("matrix 2 and 3: a staged ACK alone, or a commit that rolls back, leaves no intent; the retry mints exactly one", async () => {
+    const f = await fixture(path);
+    const b = await batch([record({ record_id: "c1", session_id: "sess-crash" })], { batch_id: "b-crash" });
+    f.failNext("ingest_commit_batch_session_created_v1");
+    const status = await f.e.post(b);
+    if (path === "async") {
+      // The queued receipt is a staged ACK: nothing is minted for it, and nothing is sent.
+      expect(status).toBe(200);
+      expect(await f.rows()).toHaveLength(0);
+      expect(await f.pass()).toMatchObject({ claimed: 0 });
+      await f.e.drain();
+    } else {
+      expect(status).toBe(503);
+    }
+    // The crash rolled the commit back whole: no intent, no prior-seen fence, no stored revision.
+    expect(await f.rows()).toHaveLength(0);
+    expect(await f.seen()).toHaveLength(0);
+    expect(f.ctl.sent).toHaveLength(0);
+    // The desktop's retry of the same batch resumes the pending claim, commits once and mints once.
+    expect(await f.e.post(b)).toBe(200);
+    await f.e.drain();
+    expect((await f.rows()).map((r) => r.canonical_session_id)).toEqual(["sess-crash"]);
+    await f.pass();
+    expect(f.ctl.sent).toHaveLength(1);
+  });
+
+  test("matrix 3: a lost HTTP ACK, and a crash after commit, redeliver the identical bytes under one event id", async () => {
+    const f = await fixture(path);
+    await f.upload([{ record_id: "l1", session_id: "sess-lost" }]);
+    // The first POST reached Control but its answer was lost (a timeout); the second is answered.
+    f.ctl.answer((n) => { if (n === 1) throw Object.assign(new Error("timed out"), { name: "TimeoutError" }); return new Response("{}", { status: 200 }); });
+    expect(await f.pass()).toMatchObject({ claimed: 1, retried: 1 });
+    // Due again only after the backoff: make it due now.
+    await f.db.query("UPDATE sessions.session_created_v1_intents SET next_attempt_at = clock_timestamp()");
+    // A restart (a new process over the same database) picks the intent up; the first process's sender is gone.
+    await f.e.close();
+    const again = f.edgeOn(path, ENABLED);
+    expect(await again.sender()!.pass()).toMatchObject({ claimed: 1, delivered: 1 });
+    expect(f.ctl.sent).toHaveLength(2);
+    expect(f.ctl.sent[1]!.body).toBe(f.ctl.sent[0]!.body);
+    expect(f.ctl.sent[1]!.headers["idempotency-key"]).toBe(f.ctl.sent[0]!.headers["idempotency-key"]);
+    expect(await f.rows()).toHaveLength(1);
+    expect((await f.rows())[0]).toMatchObject({ state: "delivered", attempts: 2 });
+  });
+
+  test("matrix 4: replay, reconstruction, legacy replay and pre-cutover history never mint a live event", async () => {
+    const f = await fixture(path, {
+      // Pre-cutover history: a session stored before this migration (its seen trigger did not exist yet).
+      beforeOurs: async (db) => {
+        await db.query(`INSERT INTO sessions.ingest_record_revisions (org_id, workspace_id, origin_id, record_id, revision, revision_id, digest, user_id, source, session_id)
+          VALUES ($1, $2, 'origin-old', 'old-1', 1, 'old-1:r1', repeat('a', 64), $3, 'claude', 'sess-pre-cutover')`, [TENANT.orgId, TENANT.workspaceId, TENANT.userId]);
+      },
+    });
+    // A reconstruction / legacy import writes revisions through some other writer: the seen trigger records it.
+    await f.db.query(`INSERT INTO sessions.ingest_record_revisions (org_id, workspace_id, origin_id, record_id, revision, revision_id, digest, user_id, source, session_id)
+      VALUES ($1, $2, 'origin-legacy', 'leg-1', 1, 'leg-1:r1', repeat('b', 64), $3, 'claude', 'sess-reconstructed')`, [TENANT.orgId, TENANT.workspaceId, TENANT.userId]);
+    expect((await f.seen()).map((s) => s.provenance).sort()).toEqual(["backfill", "recorded"]);
+    // The live uploads of those sessions are not new: no event.
+    await f.upload([{ record_id: "p1", session_id: "sess-pre-cutover" }], { batch_id: "b-pre" });
+    await f.upload([{ record_id: "q1", session_id: "sess-reconstructed" }], { batch_id: "b-rec" });
+    expect(await f.rows()).toHaveLength(0);
+    // A non-live source never mints, even for a fresh session; its fence is still kept, so a later live upload stays private.
+    for (const source of ["replay", "reconstruction", "legacy_replay", "unknown"]) {
+      f.forceSource(source);
+      await f.upload([{ record_id: `${source}-1`, session_id: `sess-${source}` }], { batch_id: `b-${source}` });
+      f.forceSource(undefined);
+      expect(await f.rows()).toHaveLength(0);
+      // The fence it kept: the same session's later live upload is not new.
+      await f.upload([{ record_id: `${source}-2`, session_id: `sess-${source}` }], { batch_id: `b-${source}-live` });
+    }
+    expect(await f.rows()).toHaveLength(0);
+    // A malformed source is refused, and the refusal rolls back everything.
+    await expect(f.run("SELECT sessions.ingest_commit_batch_session_created_v1($1::jsonb)", [JSON.stringify({ tenant: TENANT, sessionCreated: { source: "Live" } })])).rejects.toMatchObject({ code: "22023" });
+    await f.pass();
+    expect(f.ctl.sent).toHaveLength(0);
+  });
+
+  test("matrix 5: disable, cutover and re-enable keep prior-seen suppression; incomplete history keeps sessions private", async () => {
+    // No cutover yet: history is incomplete, so nothing is minted, but every session is still fenced.
+    const f = await fixture(path, { cutover: false, env: null });
+    // Disabled: the producer is not constructed and the plain commit runs.
+    await f.upload([{ record_id: "d1", session_id: "sess-disabled" }]);
+    expect(f.texts.some((t) => t.includes("ingest_commit_batch_session_created_v1"))).toBe(false);
+    expect(f.e.sender()).toBeUndefined();
+    expect((await f.seen()).map((s) => s.provenance)).toEqual(["recorded"]);
+    await f.e.close();
+    // Enabled before the cutover: the minting entry runs but refuses (history incomplete); the fence is kept.
+    const early = f.edgeOn(path, ENABLED);
+    await f.upload([{ record_id: "e1", session_id: "sess-early" }], { batch_id: "b-early" }, {}, early);
+    expect(await f.rows()).toHaveLength(0);
+    expect(await f.seen()).toHaveLength(2);
+    // The cutover completes history; the sessions seen while disabled or before it never mint, a new one does.
+    const cut = await f.db.query<{ r: { backfilled: number; alreadyComplete: boolean } }>("SELECT sessions.session_created_v1_cutover() AS r");
+    expect(cut.rows[0]!.r).toMatchObject({ backfilled: 0, alreadyComplete: false });
+    expect((await f.db.query<{ r: { alreadyComplete: boolean } }>("SELECT sessions.session_created_v1_cutover() AS r")).rows[0]!.r.alreadyComplete).toBe(true);
+    await f.upload([{ record_id: "d2", session_id: "sess-disabled" }], { batch_id: "b-d2" }, {}, early);
+    await f.upload([{ record_id: "e2", session_id: "sess-early" }], { batch_id: "b-e2" }, {}, early);
+    expect(await f.rows()).toHaveLength(0);
+    await f.upload([{ record_id: "n1", session_id: "sess-new" }], { batch_id: "b-new" }, {}, early);
+    expect((await f.rows()).map((r) => r.canonical_session_id)).toEqual(["sess-new"]);
+    // Disabled again with an intent outstanding: nothing sends it, and a disabled-era session never mints later.
+    await early.close();
+    const off = f.edgeOn(path, undefined);
+    expect(off.sender()).toBeUndefined();
+    await f.upload([{ record_id: "o1", session_id: "sess-off-era" }], { batch_id: "b-off" }, {}, off);
+    await off.close();
+    const back = f.edgeOn(path, ENABLED);
+    await f.upload([{ record_id: "o2", session_id: "sess-off-era" }], { batch_id: "b-off-2" }, {}, back);
+    expect((await f.rows()).map((r) => r.canonical_session_id)).toEqual(["sess-new"]);
+    expect(f.ctl.sent).toHaveLength(0);
+    await back.sender()!.pass();
+    expect(f.ctl.sent.map((s) => JSON.parse(s.body).canonical_session_id)).toEqual(["sess-new"]);
+  });
+
+  test("matrix 5: missing commit evidence (no witness) keeps the intent unsent and its envelope unwritten", async () => {
+    const f = await fixture(path, { witness: false });
+    await f.upload([{ record_id: "w1", session_id: "sess-no-witness" }]);
+    expect(await f.rows()).toHaveLength(1);
+    expect(await f.pass()).toMatchObject({ witness: "unavailable", claimed: 0 });
+    expect(f.ctl.sent).toHaveLength(0);
+    expect((await f.rows())[0]).toMatchObject({ state: "pending", body: null, accepted_at: null, attempts: 0 });
+  });
+
+  test("matrix 6: erasure racing delivery wins; reuse never shares; an ambiguous creator or a conflicting tenant stays private", async () => {
+    const f = await fixture(path);
+    // Erased after minting, before the send: suppressed, every raw id cleared, nothing sent.
+    await f.upload([{ record_id: "x1", session_id: "sess-erased" }]);
+    await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'sess-erased')", [TENANT.orgId, TENANT.workspaceId]);
+    // Deselected by its creator after minting.
+    await f.upload([{ record_id: "y1", session_id: "sess-deselected" }], { batch_id: "b-y" });
+    await f.db.query("INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1, $2, $3, 'origin-9', 'claude', 'sess-deselected')", [TENANT.orgId, TENANT.workspaceId, TENANT.userId]);
+    expect(await f.rows()).toHaveLength(2);
+    await f.pass();
+    expect(f.ctl.sent).toHaveLength(0);
+    for (const row of await f.rows()) {
+      expect(row).toMatchObject({ state: "suppressed", body: null, org_id: null, workspace_id: null, harness: null, canonical_session_id: null, creator_user_id: null });
+      expect(row.reason).toBe("erased");
+    }
+    // Reuse of a deselected id once it is re-enabled: its fence outlives the deselection, so it never mints again.
+    await f.db.query("DELETE FROM sessions.upload_deletions");
+    await f.upload([{ record_id: "y2", session_id: "sess-deselected" }], { batch_id: "b-y2", origin_id: "origin-3" });
+    expect((await f.rows()).filter((r) => r.state === "pending")).toHaveLength(0);
+    // Ambiguous creator: another person has uploaded from this origin, so this person is not the sole creator.
+    await f.upload([{ record_id: "u2", session_id: "sess-other-user" }], { batch_id: "b-u2", origin_id: "origin-shared" }, { userId: "user-2" });
+    const before = (await f.rows()).length;
+    expect(before).toBe(3);
+    await f.upload([{ record_id: "u1", session_id: "sess-sole" }], { batch_id: "b-u1", origin_id: "origin-shared" });
+    expect(await f.rows()).toHaveLength(before);
+    // A conflicting tenant: another workspace uploads an id already minted here (and not yet sent). Both stay private.
+    await f.upload([{ record_id: "t1", session_id: "sess-tenant" }], { batch_id: "b-t1", origin_id: "origin-4" });
+    const tenantRow = (await f.rows()).find((r) => r.canonical_session_id === "sess-tenant");
+    expect(tenantRow?.state).toBe("pending");
+    await f.upload([{ record_id: "t2", session_id: "sess-tenant" }], { batch_id: "b-t2", origin_id: "origin-5" }, { workspaceId: "ws-b" });
+    const after = await f.rows();
+    expect(after.find((r) => r.event_id === tenantRow!.event_id)).toMatchObject({ state: "suppressed", reason: "ambiguous_id", canonical_session_id: null });
+    expect(after.filter((r) => r.state === "pending")).toHaveLength(1); // only sess-other-user (user-2's own, sole creator)
+    await f.pass();
+    expect(f.ctl.sent.map((s) => JSON.parse(s.body).canonical_session_id)).toEqual(["sess-other-user"]);
+    expect(f.ctl.sent.map((s) => JSON.parse(s.body).creator_user_id)).toEqual(["user-2"]);
+  });
+});
+
+describe("Control's answers", () => {
+  const cases: [string, () => Response, Record<string, unknown>][] = [
+    ["409 key_claimed", () => Response.json({ error: "key_claimed" }, { status: 409 }), { state: "quarantined", reason: "key_claimed", last_status: 409 }],
+    ["409 event_mismatch", () => Response.json({ error: { code: "event_mismatch" } }, { status: 409 }), { state: "quarantined", reason: "event_mismatch" }],
+    ["409 tombstoned", () => Response.json({ code: "tombstoned" }, { status: 409 }), { state: "tombstoned", reason: "tombstoned" }],
+    ["409 other", () => new Response("nope", { status: 409 }), { state: "quarantined", reason: "conflict" }],
+    ["422 malformed", () => new Response("{}", { status: 422 }), { state: "quarantined", reason: "malformed", last_status: 422 }],
+    ["202 duplicate", () => new Response(null, { status: 202 }), { state: "delivered", last_status: 202 }],
+    ["503", () => new Response("", { status: 503 }), { state: "pending", last_code: "unavailable", last_status: 503 }],
+    ["429 Retry-After", () => new Response("", { status: 429, headers: { "retry-after": "120" } }), { state: "pending", last_code: "throttled" }],
+    ["401", () => new Response("", { status: 401 }), { state: "pending", last_code: "http_401" }],
+  ];
+  for (const [name, answer, expected] of cases)
+    test(`${name}`, async () => {
+      const f = await fixture("direct");
+      await f.upload([{ record_id: "a1", session_id: "sess-answer" }]);
+      f.ctl.answer(answer);
+      await f.pass();
+      const [row] = await f.rows();
+      expect(row).toMatchObject(expected);
+      if (row!.state === "quarantined" || row!.state === "tombstoned") {
+        // Never retried: nothing is due again.
+        expect(await f.pass()).toMatchObject({ claimed: 0 });
+        expect(String(row!.body)).toBe(f.ctl.sent[0]!.body);
+      }
+      if (name === "429 Retry-After") {
+        const due = await f.db.query<{ s: number }>("SELECT extract(epoch FROM next_attempt_at - updated_at)::int AS s FROM sessions.session_created_v1_intents");
+        expect(due.rows[0]!.s).toBeGreaterThanOrEqual(119);
+      }
+      expect(f.ctl.sent).toHaveLength(1);
+    });
+
+  test(`retries are bounded: after ${MAX_ATTEMPTS} attempts the intent is exhausted and retained`, async () => {
+    const f = await fixture("direct");
+    await f.upload([{ record_id: "b1", session_id: "sess-bounded" }]);
+    f.ctl.answer(() => new Response("", { status: 500 }));
+    for (let i = 0; i < MAX_ATTEMPTS; i++) {
+      await f.pass();
+      await f.db.query("UPDATE sessions.session_created_v1_intents SET next_attempt_at = clock_timestamp() WHERE state = 'pending'");
+    }
+    expect(f.ctl.sent).toHaveLength(MAX_ATTEMPTS);
+    expect(new Set(f.ctl.sent.map((s) => s.body)).size).toBe(1);
+    const [row] = await f.rows();
+    expect(row).toMatchObject({ state: "exhausted", attempts: MAX_ATTEMPTS, reason: "unavailable" });
+    expect(row!.body).toBe(f.ctl.sent[0]!.body);
+    expect(await f.pass()).toMatchObject({ claimed: 0 });
+  });
+
+  test("the envelope and identity are immutable once written", async () => {
+    const f = await fixture("direct");
+    await f.upload([{ record_id: "i1", session_id: "sess-immutable" }]);
+    await f.pass();
+    for (const set of ["body = body || ' '", "event_id = gen_random_uuid()", "accepted_at = accepted_at + interval '1 second'", "canonical_session_id = 'other'", "state = 'pending'"])
+      await expect(f.db.query(`UPDATE sessions.session_created_v1_intents SET ${set}`)).rejects.toMatchObject({ code: "55000" });
+  });
+});
+
+describe("fenced off", () => {
+  test("off by default: the plain commit runs, no producer is built, and nothing is minted", async () => {
+    const f = await fixture("direct", { env: null });
+    await f.upload([{ record_id: "f1", session_id: "sess-default-off" }]);
+    expect(f.texts.some((t) => t.includes("ingest_commit_batch_session_created_v1") || t.includes("session_created_v1_claim"))).toBe(false);
+    expect(f.texts.some((t) => t.includes("sessions.ingest_commit_batch($1"))).toBe(true);
+    expect(f.e.sender()).toBeUndefined();
+    expect(await f.rows()).toHaveLength(0);
+  });
+
+  test("only canonical acceptance mints: a buffered (staged ACK) ledger refuses the option", () => {
+    expect(() => sqlLedger(async () => ({ rows: [] }), { acceptanceMode: "buffered", expectedGeneration: "a".repeat(64), sessionCreated: { source: "live" } }))
+      .toThrow(LedgerUnavailableError);
+  });
+
+  test("the S3 ledger has no transaction boundary: enabled, it mints and sends nothing, and never touches SQL", async () => {
+    const fs = scratchStore();
+    cleanups.push(fs.done);
+    await fs.store.put(objectKey(fenceAuthorityKey("96bulls")), new TextEncoder().encode(JSON.stringify({ v: 1, fenceBackfill: "complete", revisionBackfill: "complete", ownershipBackfill: "complete", controlMirror: "on", rearmSweeper: "live", revisionLayout: "4096", workerHttpAdmission: "off", writtenAtMs: Date.now() })), { contentType: "application/json" });
+    const warned: Record<string, unknown>[] = [];
+    let built = false;
+    const ctl = control();
+    const runtime = selfhostIngestRuntime({ keyRoot: "96bulls", maxPerUser: 8, maxPerOrg: 32, ledger: "s3" },
+      { run: (async () => { throw new Error("SQL called on the S3 ledger path"); }) as never, store: fs.store, verify: async () => { throw new Error("unused"); }, ready: async () => true, close: async () => {} },
+      { log: { info: () => {}, warn: (_m: string, f?: Record<string, unknown>) => void warned.push(f ?? {}), error: () => {} } as never,
+        sessionCreatedV1: { env: ENABLED, fetch: ctl.fetch, start: false, onSender: () => { built = true; } } });
+    cleanups.push(() => runtime.close());
+    const request = new Request(`${ORIGIN}/v1/delivery/batches`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ protocolVersion: 1, batch: await batch([record({ record_id: "s3-1", session_id: "sess-s3" })]) }) });
+    runtime.bind(request, { ...TENANT, scopes: [SYNC_SCOPE] });
+    expect((await runtime.app.fetch(request)).status).toBe(200);
+    expect(built).toBe(false);
+    expect(ctl.sent).toHaveLength(0);
+    expect(warned).toContainEqual(expect.objectContaining({ route: "ingest.session_created_v1", reason: "s3_ledger" }));
+  });
+});

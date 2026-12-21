@@ -91,6 +91,7 @@ import { promoteUpload } from "./upload-admission.ts";
 import { assertWithinBudget, type DeliverDeps } from "./deliver.ts";
 import { selfhostAdmissionConsumer, type SelfhostAdmissionConsumer, type SelfhostAdmissionOptions, type SelfhostAdmissionStatus } from "./selfhost-admission.ts";
 import { sqlLedger } from "./ledger-sql.ts";
+import { selfhostSessionCreatedV1, type SessionCreatedV1Seams } from "./session-created-v1.ts";
 import { s3Ledger, serverLedgerParallel, withSqlControlMirror } from "./ledger-s3.ts";
 import { tenantLimiter, type TenantLimiter } from "./tenant-limiter.ts";
 import type { Ledger, LedgerTenant } from "./ledger.ts";
@@ -223,6 +224,8 @@ export interface SelfhostRuntimeOptions {
   learnedUserMax?: number;
   /** Tests: SelfhostAdmissionOptions.onePerReceiptMaxWaitMs. */
   onePerReceiptMaxWaitMs?: number;
+  /** Tests: the session.created.v1 producer's env, fetch and loop (session-created-v1.ts). */
+  sessionCreatedV1?: SessionCreatedV1Seams;
 }
 
 /**
@@ -288,7 +291,13 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
   if (eraseFence && logCommit) throw new Error("96bulls: INGEST_S3_ERASE_FENCE=on refuses INGEST_LEDGER_LOG_COMMIT=on");
   // INGEST_LEDGER_LOG_ERASE=on (parsed at config, refused there without s3 + log commit): refused again here.
   if (settings.ledgerLogErase && !logCommit) throw new Error("96bulls: INGEST_LEDGER_LOG_ERASE=on needs INGEST_LEDGER=s3 and INGEST_LEDGER_LOG_COMMIT=on");
-  const ledger: Ledger = s3 ? selfhostS3Ledger(settings.keyRoot, parts, tenantLimit ? tenantLimiter() : undefined, { logModeGuard: logCommit, logErase: settings.ledgerLogErase === true, logger: options.log ?? log }) : sqlLedger(parts.run, { acceptanceMode: "canonical", selfhostSelectionErase: sessionSelection });
+  // SESSION_CREATED_V1_ENABLED=true (session-created-v1.ts, default off): the SQL ledger's commits mint the
+  // session.created.v1 intents in their own transaction, and an outbox sender delivers them. Every admission path
+  // below commits through this one ledger. Refused (a warning, nothing minted) on the S3 ledger. Off: undefined.
+  const sessionCreated = selfhostSessionCreatedV1(process.env, { run: parts.run, s3, log: options.log ?? log, ...(options.sessionCreatedV1 ? { seams: options.sessionCreatedV1 } : {}) });
+  const ledger: Ledger = s3 ? selfhostS3Ledger(settings.keyRoot, parts, tenantLimit ? tenantLimiter() : undefined, { logModeGuard: logCommit, logErase: settings.ledgerLogErase === true, logger: options.log ?? log }) : sqlLedger(parts.run, { acceptanceMode: "canonical", selfhostSelectionErase: sessionSelection, ...(sessionCreated ? { sessionCreated: sessionCreated.commit } : {}) });
+  // The sender stops (its pass in flight finished) before the parts close.
+  const closeBase = sessionCreated ? async () => { await sessionCreated.close(); await parts.close(); } : parts.close;
   // INGEST_SEAL_WORKERS (seal-pool.ts, default 0): the raw-chunk seal on worker threads, same bytes.
   // Off: {}, so the routed spread below stands as today. On: the pool's sealer overrides it (TS engine only).
   const { sealPool, ...sealerDeps } = sealPoolDeps(process.env);
@@ -301,9 +310,9 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
       clearInterval(sealPoolTimer);
       log.info("seal pool stopped", sealPoolLogFields(sealPool));
       await sealPool.close();
-      await parts.close();
+      await closeBase();
     }
-    : parts.close;
+    : closeBase;
   const deliver: DeliverDeps = {
     ledger,
     ...(withSessionWrites ? { withSessionWrites } : {}),

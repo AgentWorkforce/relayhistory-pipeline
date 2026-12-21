@@ -795,6 +795,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "function sessions.session_share_check_for",
     sql: "SELECT to_regprocedure('sessions.session_share_check_for(text,text,text,timestamp with time zone)') IS NOT NULL AS applied",
   },
+  "upstream:20261221120000_session_created_v1.sql": {
+    evidence: "table sessions.session_created_v1_intents and the minting entry sessions.ingest_commit_batch_session_created_v1",
+    sql: "SELECT to_regclass('sessions.session_created_v1_intents') IS NOT NULL AND to_regprocedure('sessions.ingest_commit_batch_session_created_v1(jsonb)') IS NOT NULL AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",
