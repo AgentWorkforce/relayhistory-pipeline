@@ -295,6 +295,13 @@ export interface TranscriptStoreInputs {
    */
   uploadInboxLifecycle?: true;
   /**
+   * Default off. `true` adds the re-arm sweeper pass receipts' lifecycle rule (rearmPassLifecycleRule): current
+   * receipt objects under `<root>/.ledger/rearm-sweeper/passes/` expire after REARM_PASS_RECEIPT_DAYS. With per-org
+   * receipts (the sweeper's INGEST_REARM_ORG_RECEIPTS) the sweeper writes about one object per covered org per pass;
+   * the latest pointer is rewritten every pass, so only receipts nobody reads expire. Its own plan phase, alone.
+   */
+  rearmPassLifecycle?: true;
+  /**
    * The session pipeline (session-pipeline.ts): S3 manifest events -> SQS -> Lambda -> Supabase
    * pointer + ClickHouse index. Omit for the store alone.
    */
@@ -451,7 +458,7 @@ export function assertTranscriptStoreInputs(
   if (inputs.region !== TRANSCRIPT_REGION) refuse(`transcript content must stay in ${TRANSCRIPT_REGION} (migration plan, regional boundaries), got ${inputs.region}`);
   if (inputs.partition !== TRANSCRIPT_PARTITION) refuse(`partition must be exactly ${TRANSCRIPT_PARTITION}, got ${JSON.stringify(inputs.partition)}`);
   for (const k of Object.keys(store))
-    if (k !== "managementEvents" && k !== "auditPrincipalArn" && k !== "inboxAuthorityKeyRoot" && k !== "uploadControlRoleArn" && k !== "uploadInboxSse" && k !== "uploadAdmission" && k !== "uploadPresignIssuer" && k !== "sessionPipeline" && k !== "sessionReadApi" && k !== "bufferedGcRoleArn" && k !== "crossAccountWorkerRoleArn" && k !== "rearmSweeperRoleArn" && k !== "sessionAnalysisRunnerRoleArn" && k !== "backlogOpsRoles" && k !== "inboxBridgeUserArn" && k !== "uploadInboxLifecycle" && k !== "adoptIdentities") refuse(`transcriptStore.${k} is not a known setting`);
+    if (k !== "managementEvents" && k !== "auditPrincipalArn" && k !== "inboxAuthorityKeyRoot" && k !== "uploadControlRoleArn" && k !== "uploadInboxSse" && k !== "uploadAdmission" && k !== "uploadPresignIssuer" && k !== "sessionPipeline" && k !== "sessionReadApi" && k !== "bufferedGcRoleArn" && k !== "crossAccountWorkerRoleArn" && k !== "rearmSweeperRoleArn" && k !== "sessionAnalysisRunnerRoleArn" && k !== "backlogOpsRoles" && k !== "inboxBridgeUserArn" && k !== "uploadInboxLifecycle" && k !== "rearmPassLifecycle" && k !== "adoptIdentities") refuse(`transcriptStore.${k} is not a known setting`);
   assertBufferedGcRoleArn(store.bufferedGcRoleArn, inputs.accountId);
   if (store.crossAccountWorkerRoleArn !== undefined) assertCrossAccountWorkerRoleArn(store.crossAccountWorkerRoleArn, inputs.accountId);
   if (store.rearmSweeperRoleArn !== undefined) assertRearmSweeperRoleArn(store.rearmSweeperRoleArn);
@@ -461,6 +468,8 @@ export function assertTranscriptStoreInputs(
     if (store.uploadInboxLifecycle !== true) refuse("transcriptStore.uploadInboxLifecycle must be true (omit for off)");
     if (store.uploadAdmission === undefined) refuse("transcriptStore.uploadInboxLifecycle needs the upload inbox (transcriptStore.uploadAdmission)");
   }
+  if (store.rearmPassLifecycle !== undefined && store.rearmPassLifecycle !== true)
+    refuse("transcriptStore.rearmPassLifecycle must be true (omit for off)");
   if (store.inboxBridgeUserArn !== undefined) {
     assertInboxBridgeUserArn(store.inboxBridgeUserArn, inputs.accountId, stage);
     // The wall and its key grants exist only with the upload inbox: a bridge principal without it would be inert.
@@ -534,6 +543,7 @@ export type TranscriptStorePlanPhase =
   | "upload inbox rollout"
   | "upload inbox update"
   | "upload inbox lifecycle"
+  | "rearm pass receipt lifecycle"
   | "cross-account worker grants"
   | "session analysis runner grants"
   | "rearm sweeper grants"
@@ -1173,6 +1183,9 @@ export function assertTranscriptStorePlanContract(planText: string, capture: Tra
   // The inbox prefix's lifecycle rule: exactly as built, alone, after the consumer with the read deadline.
   const lifecyclePhase = uploadInboxLifecyclePhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
   if (lifecyclePhase) return lifecyclePhase;
+  // The re-arm sweeper pass receipts' lifecycle rule: exactly as built, appended, alone.
+  const passesPhase = rearmPassLifecyclePhase(compact.operations, capture.detailedPlanText, refuse);
+  if (passesPhase) return passesPhase;
   // The upload inbox (HISTORY_UPLOAD_DIRECT_INFRA=on) rolls out and updates alone.
   const uploadPhase = uploadInboxPhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
   if (uploadPhase) return uploadPhase;
@@ -1838,18 +1851,26 @@ function uploadInboxLifecyclePhase(operations: ReadonlyMap<string, string>, deta
   const liveRules = live.properties.get("lifecycleRules"), plannedRules = planned.properties.get("lifecycleRules");
   if (liveRules === undefined || plannedRules === undefined) return say("the detailed plan must show the lifecycleRules diff on both sides");
   const render = (rules: unknown[], indent: number) => [`${" ".repeat(indent)}lifecycleRules:`, ...planYaml(rules, indent + 2)].join("\n");
-  const withInbox = transcriptLifecycleRules({ uploadInbox: true }), base = transcriptLifecycleRules();
-  if (unquoteYaml(plannedRules) !== render(withInbox, planned.indent))
+  const liveText = unquoteYaml(liveRules), plannedText = unquoteYaml(plannedRules);
+  // The whole array prints as changed: adding only the pass receipt rule beside an applied inbox rule is that
+  // rule's own phase (rearmPassLifecyclePhase), not this one.
+  if (liveText === render(transcriptLifecycleRules({ uploadInbox: true }), live.indent)
+      && plannedText === render(transcriptLifecycleRules({ uploadInbox: true, rearmPasses: true }), planned.indent)) return undefined;
+  // An applied pass receipt rule stays last, unchanged, on both sides.
+  const passes = liveText.endsWith(`\n${planYaml([rearmPassLifecycleRule()], live.indent + 2).join("\n")}`);
+  const withInbox = transcriptLifecycleRules({ uploadInbox: true, rearmPasses: passes }), base = transcriptLifecycleRules();
+  if (plannedText !== render(withInbox, planned.indent))
     say(`the planned lifecycle rules must be exactly the three bucket-wide rules and ${UPLOAD_INBOX_LIFECYCLE_RULE_ID} as built (removing or changing it otherwise is not a phase)`);
-  const liveText = unquoteYaml(liveRules);
   if (liveText === render(withInbox, live.indent)) return undefined;
   const baseText = render(base, live.indent);
   // The live rules: the three bucket-wide ones, byte-identical and first, then nothing or one earlier inbox rule.
   const item = `${" ".repeat(live.indent + 2)}- `;
-  const earlier = liveText.startsWith(`${baseText}\n`) ? liveText.slice(baseText.length + 1).split("\n") : undefined;
+  const passesText = passes ? `\n${planYaml([rearmPassLifecycleRule()], live.indent + 2).join("\n")}` : "";
+  const liveCore = passes ? liveText.slice(0, liveText.length - passesText.length) : liveText;
+  const earlier = liveCore.startsWith(`${baseText}\n`) ? liveCore.slice(baseText.length + 1).split("\n") : undefined;
   const earlierInbox = earlier !== undefined && earlier[0]!.startsWith(item) && earlier.slice(1).every((l) => !l.startsWith(item)) &&
     earlier.some((l) => l.trim() === `ID: ${UPLOAD_INBOX_LIFECYCLE_RULE_ID}` || l.trim() === `- ID: ${UPLOAD_INBOX_LIFECYCLE_RULE_ID}`);
-  if (liveText !== baseText && !earlierInbox) say("the bucket-wide lifecycle rules must stay byte-identical and in place");
+  if (liveCore !== baseText && !earlierInbox) say("the bucket-wide lifecycle rules must stay byte-identical and in place");
   const changes = () => [...operations].filter(([, a]) => a !== "noop").map(([r, a]) => `${r}:${a}`).join(", ");
   if ([...UPLOAD_INBOX_RESOURCES, PRESIGN_ISSUER_RESOURCE].some((r) => (operations.get(r) ?? "noop") !== "noop"))
     say(`the lifecycle rule follows a deployed consumer: never inside the upload inbox rollout or an update (deploy those first): ${changes()}`);
@@ -1857,6 +1878,35 @@ function uploadInboxLifecyclePhase(operations: ReadonlyMap<string, string>, deta
   if (live.properties.size !== 1 || planned.properties.size !== 1) say("lifecycleRules must be the only changed property of transcripts");
   if (stateSnapshotText !== undefined) assertConsumerCarriesReadDeadline(stateSnapshotText, say);
   return "upload inbox lifecycle";
+}
+
+/**
+ * The re-arm sweeper pass receipts' lifecycle phase (transcriptStore.rearmPassLifecycle; rearmPassLifecycleRule). The
+ * transcripts bucket's `lifecycleRules` gain exactly that rule, last: the live rules must be exactly
+ * transcriptLifecycleRules() or transcriptLifecycleRules({ uploadInbox: true }) as built, and the planned rules the same
+ * with the pass receipt rule appended. It deploys alone (everything else noop, `lifecycleRules` the only changed
+ * property of `transcripts`). Removing or changing the rule is never a phase. Undefined when no changed line of the
+ * transcripts block names the rule.
+ */
+function rearmPassLifecyclePhase(operations: ReadonlyMap<string, string>, detailedPlanText: string, refuse: (why: string) => never): TranscriptStorePlanPhase | undefined {
+  if (operations.get("transcripts") !== "update") return undefined;
+  const block = planResourceBlock(detailedPlanText.split(/\r?\n/), "transcripts");
+  if (!block.some((l) => /^ {2}[+-] /.test(l) && l.includes(REARM_PASS_LIFECYCLE_RULE_ID))) return undefined;
+  const say = (why: string): never => refuse(`rearm pass receipt lifecycle: ${why}`);
+  const live = changedProperties(block, "-", say), planned = changedProperties(block, "+", say);
+  const liveRules = live.properties.get("lifecycleRules"), plannedRules = planned.properties.get("lifecycleRules");
+  if (liveRules === undefined || plannedRules === undefined) return say("the detailed plan must show the lifecycleRules diff on both sides");
+  const render = (rules: unknown[], indent: number) => [`${" ".repeat(indent)}lifecycleRules:`, ...planYaml(rules, indent + 2)].join("\n");
+  const liveText = unquoteYaml(liveRules), plannedText = unquoteYaml(plannedRules);
+  const inbox = [false, true].find((uploadInbox) => liveText === render(transcriptLifecycleRules({ uploadInbox }), live.indent));
+  if (inbox === undefined)
+    say("the live lifecycle rules must be exactly the bucket-wide rules, with or without the applied inbox rule, as built");
+  if (plannedText !== render(transcriptLifecycleRules({ uploadInbox: inbox, rearmPasses: true }), planned.indent))
+    say(`the planned lifecycle rules must be exactly the live ones and ${REARM_PASS_LIFECYCLE_RULE_ID} as built, appended (removing or changing it otherwise is not a phase)`);
+  const changes = () => [...operations].filter(([, a]) => a !== "noop").map(([r, a]) => `${r}:${a}`).join(", ");
+  if ([...operations].some(([r, a]) => r !== "transcripts" && a !== "noop")) say(`must deploy alone (only transcripts may update): ${changes()}`);
+  if (live.properties.size !== 1 || planned.properties.size !== 1) say("lifecycleRules must be the only changed property of transcripts");
+  return "rearm pass receipt lifecycle";
 }
 
 /** The capture's state has the upload-admission consumer applied (created/updated) with the read deadline in its env. */
@@ -2644,12 +2694,29 @@ function assertPendingSrvWriterKeyUpdate(stateSnapshotText: string, refuse: (why
  * 0004). Without it the rules are byte-identical to before. The plan contract accepts that rule's change only as
  * "upload inbox lifecycle", alone, consumer first, and only exactly as built here.
  */
-export function transcriptLifecycleRules(opts: { uploadInbox?: boolean } = {}) {
+/** The re-arm sweeper pass receipts (src/session-ingest/rearm-sweeper-receipt.ts rearmPassesPrefix, under TENANT_KEY_BASE). */
+export const REARM_PASS_RECEIPTS_PREFIX = `${TENANT_KEY_BASE}/.ledger/rearm-sweeper/passes/`;
+export const REARM_PASS_LIFECYCLE_RULE_ID = "expire-rearm-pass-receipts";
+/**
+ * Far beyond the marker's freshness limit (BACKLOG_OPS_REARM_MAX_AGE_SECONDS, at most 1800 s): an org's latest pointer
+ * and its receipt are rewritten on every pass that covers the org, so only receipts of orgs no pass has covered for this
+ * long expire, with their pointer. Lifecycle deletes each object on its own schedule, so for up to a lifecycle cycle a
+ * pointer can outlive its receipt; the reader then refuses that org as malformed rather than falling back to `.all`,
+ * which only affects an org no pass has covered for REARM_PASS_RECEIPT_DAYS. Noncurrent versions follow the
+ * bucket-wide rule.
+ */
+export const REARM_PASS_RECEIPT_DAYS = 30;
+export function rearmPassLifecycleRule() {
+  return { ID: REARM_PASS_LIFECYCLE_RULE_ID, Status: "Enabled", Filter: { Prefix: REARM_PASS_RECEIPTS_PREFIX }, Expiration: { Days: REARM_PASS_RECEIPT_DAYS } };
+}
+
+export function transcriptLifecycleRules(opts: { uploadInbox?: boolean; rearmPasses?: boolean } = {}) {
   return [
     { ID: "expire-noncurrent-versions", Status: "Enabled", Filter: { Prefix: "" }, NoncurrentVersionExpiration: { NoncurrentDays: NONCURRENT_VERSION_DAYS } },
     { ID: "remove-expired-delete-markers", Status: "Enabled", Filter: { Prefix: "" }, Expiration: { ExpiredObjectDeleteMarker: true } },
     { ID: "abort-incomplete-uploads", Status: "Enabled", Filter: { Prefix: "" }, AbortIncompleteMultipartUpload: { DaysAfterInitiation: ABORT_INCOMPLETE_UPLOAD_DAYS } },
     ...(opts.uploadInbox === true ? [uploadInboxLifecycleRule()] : []),
+    ...(opts.rearmPasses === true ? [rearmPassLifecycleRule()] : []),
   ];
 }
 
@@ -3229,7 +3296,7 @@ export const transcriptStoreStage = (i: TranscriptStageInputs) =>
         // Last, as live: the rearm sweeper's five statements (unset, the policy is byte-identical).
         ...(i.transcriptStore.rearmSweeperRoleArn !== undefined ? rearmSweeperBucketStatements({ bucketArn: n.bucketArn, roleArn: i.transcriptStore.rearmSweeperRoleArn }) : []),
       ] as never,
-      lifecycleRules: transcriptLifecycleRules({ uploadInbox: uploadInboxRoles !== undefined && i.transcriptStore.uploadInboxLifecycle === true }) as never,
+      lifecycleRules: transcriptLifecycleRules({ uploadInbox: uploadInboxRoles !== undefined && i.transcriptStore.uploadInboxLifecycle === true, rearmPasses: i.transcriptStore.rearmPassLifecycle === true }) as never,
       logging: { targetBucket: accessLogs.bucketName as unknown as string, targetPrefix: ACCESS_LOG_PREFIX, targetObjectKeyFormat: { PartitionedPrefix: { PartitionDateSource: "EventTime" } } as never },
       tags: i.tags("transcripts"),
     });

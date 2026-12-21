@@ -1120,6 +1120,15 @@ same key. The lifecycle removes the object instead. Each batch that acks an uplo
 the desktop re-sends it: that is an open relay-app item. Decision 0004's 2026-12-09 addendum covers the timing,
 eligibility versus removal, and that dependency.
 
+**Re-arm sweeper pass receipt lifecycle.** With `transcriptStore.rearmPassLifecycle: true`, the transcripts
+bucket's lifecycle gains `expire-rearm-pass-receipts`, appended last: current objects under
+`96bulls/.ledger/rearm-sweeper/passes/` expire after 30 days (`stacks/aws/transcript-store.ts`
+`rearmPassLifecycleRule`). It keeps the per-org receipts the sweeper writes with `INGEST_REARM_ORG_RECEIPTS=on`
+(about one object per covered org per pass) from accumulating. A covered org's pointer and receipt are rewritten
+every pass, so only orgs no pass has covered for 30 days lose theirs. The plan contract accepts it only as
+"rearm pass receipt lifecycle": exactly as built, appended to the live rules (with or without the inbox rule),
+alone. Adding the inbox rule later stays the "upload inbox lifecycle" phase.
+
 **Consumer first, enforced.** The stack puts `UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS=14` in the consumer's environment.
 The handler refuses to run if it disagrees with its own deadline, and every batch line carries
 `read_deadline_days`. The plan contract accepts the rule only as its own "upload inbox lifecycle" phase:
