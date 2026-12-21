@@ -464,6 +464,16 @@ export interface ReadApiDeps {
    * self-host service only (lambda.ts sessionPartialRetryable).
    */
   sessionPartialRetryable?: boolean;
+  /**
+   * READ_API_SESSION_OPEN_CANONICAL=true (config.ts; wired by the self-host service only, with `canonicalEvents`
+   * and the session's workspace on `directoryWorkspaces`): GET /v1/sessions/:sessionId/events with `source`
+   * serves every session that has a live pointer from its canonical objects, whatever the search backend, the
+   * session's age or the search index's state: opening a session never waits on the indexer. A canonical cursor
+   * follows the session as it grows (canonical-events.ts followGeneration). The first page falls back to the
+   * search index only when the canonical read cannot answer (deadline, size, a missing object), and an index
+   * cursor stays on the index. Absent: unchanged (old sessions on the postgres backend only, gated on the index).
+   */
+  sessionOpenCanonical?: boolean;
   /** READ_API_CORS_ALLOWED_ORIGINS, service entry only: exact origins GET read routes answer CORS for. Absent/empty = no CORS. */
   corsAllowedOrigins?: ReadonlySet<string>;
 }
@@ -1187,12 +1197,20 @@ export function createReadApi(deps: ReadApiDeps) {
       // Search retention is not canonical object retention. Only the Node
       // service with a verified Locker source can answer this exact old scope;
       // workspace search and the hosted/Worker paths retain their floor.
-      if (source !== undefined && deps.selfhost && deps.canonicalEvents && deps.adapter?.index.backend === "postgres" &&
+      // READ_API_SESSION_OPEN_CANONICAL: every session with a live pointer opens from its objects, never gated on
+      // the search index; an index cursor (a first page that fell back) stays on the index.
+      const openCanonical = deps.sessionOpenCanonical === true && cursor === undefined;
+      if (source !== undefined && deps.selfhost && deps.canonicalEvents && (openCanonical || deps.adapter?.index.backend === "postgres") &&
           (deps.directoryWorkspaces === "*" || deps.directoryWorkspaces?.has(identity.workspaceId))) {
         start ??= await deps.liveness.sessionStart(identity.orgId, identity.workspaceId, sessionId, source);
-        if (start.live > 0 && start.createdAtMs !== null && (start.createdAtMs < deps.completeSinceMs || objectCursor)) {
+        const eligible = openCanonical
+          ? start.live > 0
+          : start.live > 0 && start.createdAtMs !== null && (start.createdAtMs < deps.completeSinceMs || objectCursor);
+        if (eligible) {
           if (cursor) throw unsupported("canonical_cursor_required");
+          // The search index's completeness says nothing about these objects; it gates only the old-session path.
           const check = async () => {
+            if (openCanonical) return;
             if ((await partialSessions(pageDeps(), identity.orgId, sessionId, identity.workspaceId)).length > 0)
               throw unsupported("session_partial");
           };
@@ -1202,14 +1220,22 @@ export function createReadApi(deps: ReadApiDeps) {
           let page;
           try {
             page = await canonicalEventPage(deps.canonicalEvents, deps.liveness,
-              { orgId: identity.orgId, workspaceId: identity.workspaceId, sessionId, source, order, limit, maxContent, cursor }, objectCursor ? rawCursor : undefined);
+              { orgId: identity.orgId, workspaceId: identity.workspaceId, sessionId, source, order, limit, maxContent, cursor }, objectCursor ? rawCursor : undefined,
+              { followGeneration: openCanonical });
           } catch (error) {
-            if (error instanceof CanonicalReadError) throw error.status === 400 ? bad("canonical cursor is not valid") : unsupported(`events_canonical_${error.reason}`, error.details);
-            throw error;
+            if (!(error instanceof CanonicalReadError)) throw error;
+            // A first page the objects cannot answer (deadline, size, a missing object) is the index's to try;
+            // a bad cursor or a tenant mismatch never is, and a canonical cursor never switches backend.
+            if (openCanonical && !objectCursor && error.status !== 400 && error.reason !== "tenant_mismatch") {
+              log({ route: c.req.routePath, reason: "session_open_index_fallback", canonical_reason: error.reason, correlation_id: c.get("correlationId") });
+              page = undefined;
+            } else throw error.status === 400 ? bad("canonical cursor is not valid") : unsupported(`events_canonical_${error.reason}`, error.details);
           }
-          const events = includeMessageId ? await withMessageIds(identity, sessionId, source, page.events) : page.events;
-          await check();
-          return c.json({ sessionId, events, nextCursor: page.nextCursor, correlationId: c.get("correlationId") });
+          if (page) {
+            const events = includeMessageId ? await withMessageIds(identity, sessionId, source, page.events) : page.events;
+            await check();
+            return c.json({ sessionId, events, nextCursor: page.nextCursor, correlationId: c.get("correlationId") });
+          }
         }
       }
       // The hosted equivalent (READ_API_CANONICAL_EVENTS_HOSTED): its own allowlist, sessions older
