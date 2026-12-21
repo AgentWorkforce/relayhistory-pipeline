@@ -36,6 +36,7 @@
  *
  * Nothing here logs content; errors carry codes only.
  */
+import type { ManifestV1 } from "../../packages/object-store/src/manifest.ts";
 import { ARTIFACT_MAX_SOURCE_BYTES, ARTIFACT_MAX_SOURCE_RECORDS } from "../session-read-api/canonical-artifact.ts";
 import { readCanonicalScope } from "../session-read-api/canonical-projection.ts";
 import {
@@ -140,6 +141,15 @@ export interface SearchIndexDeps {
    * (the S3-event path): the pre-M2 behaviour, byte-identical (erase on empty keys, no extra SQL).
    */
   committedGuard?: boolean;
+  /**
+   * SEARCH_INDEX_LAG_CERTIFY (D2; the self-host consumer sets it, never with output facts): a pass that completed for
+   * the pointers it read, but whose directory write found the epoch moved (a new upload landed meanwhile: today
+   * `directory_event_sources_changed`, so a large session that keeps being written to never completes), asks this
+   * whether the pointers since only appended plain inserts (lag-certify.ts proveAppend). True: it recorded the pass
+   * complete at the read epoch and certified it lag-safe for the current one (the read API may serve it as lagging),
+   * and the pass records nothing more. False or absent: the pass is incomplete exactly as before.
+   */
+  lagComplete?: (tx: SqlExecutor, pass: { scope: SessionScope; canonicalId: string; readEpoch: string; read: ReadonlyArray<{ key: string; manifest: ManifestV1 }>; revision: number; rows: number; at: Date }) => Promise<boolean>;
   /** Test seam (replaces the writer `desktopCatalog` selects); production writes the catalog in the same Supabase transaction. */
   writeCatalog?: typeof writeDirectoryCatalog;
   writeEvents?: typeof writeDirectoryEvents;
@@ -247,6 +257,8 @@ export interface SearchIndexDebounce {
   retry?: boolean;
 }
 
+/** SearchIndexDeps.lagComplete recorded the pass complete at the epoch it read and certified it lag-safe (D2). */
+export const LAG_COMPLETE = "lag_complete";
 export const SEARCH_DEBOUNCED = "debounced";
 export const DEBOUNCE_COVERED = "debounce_covered";
 /** SQS DelaySeconds maximum, and so the widest debounce window. */
@@ -481,7 +493,8 @@ const SEP = "\u001f";
 const keyOf = (i: Pick<ScopeIdentity, "machineId" | "source" | "kind" | "eventId">) =>
   [i.machineId, i.source, i.kind, i.eventId].join(SEP);
 
-function defaultDecompress(stored: Uint8Array, maxOutputLength: number): Uint8Array {
+/** The search pass's zstd reader (also lag-certify's, through the consumer). */
+export function defaultDecompress(stored: Uint8Array, maxOutputLength: number): Uint8Array {
   if (typeof zlib.zstdDecompressSync !== "function")
     throw new PipelineError("zstd_unavailable", "this runtime cannot zstd-decompress raw chunks", false);
   return new Uint8Array(zlib.zstdDecompressSync(stored, { maxOutputLength }));
@@ -842,6 +855,7 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       return {manifests:s3.manifests,rows:0,inserted:0,deleted:0,complete:false,...(s3.partial?{partial:true}:{}),reasons:s3.reasons.length?s3.reasons:["canonical_metadata_incomplete"]};
     }
     const inWindow = s3.rows.filter((r) => tsMillis(`${r.ts.replace(" ", "T")}Z`) >= fromMs);
+    let lagRecorded = false;
     // Staged: keyset pages up to the keyed-records cap (never below SEARCH_INDEX_MAX_ROWS).
     const stagedScan = deps.staged && io.scanPages ? stagedScanBounds(deps.staged, limits) : undefined;
     let scan: Awaited<ReturnType<SearchProjectionIo["scan"]>>;
@@ -912,7 +926,11 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       const directoryKey={orgId:scope.orgId,workspaceId:scope.workspaceId,harness:scope.harness,sessionId:pointerSnapshot.canonicalId};
       const written=await (deps.writeEvents??writeDirectoryEvents)(tx,directoryKey,{sourceSessionId:scope.sessionId,expectedEpoch:pointerSnapshot.epoch,sources:s3.sources,events:s3.events});
       if(written.written)await (deps.writeCatalog??directoryCatalogWriter(deps.desktopCatalog===true))(tx,directoryKey,s3.catalog,{expectedEpoch:pointerSnapshot.epoch,sourceSessionId:scope.sessionId});
-      else {complete=false;s3.reasons.push("directory_event_sources_changed");await invalidateDirectoryEvents(tx,scope);}
+      else {
+        // D2: the epoch moved under the pass; only certified appends since, and the pass is recorded complete at what it read.
+        if(deps.lagComplete&&s3.readManifests&&await deps.lagComplete(tx,{scope,canonicalId:pointerSnapshot.canonicalId,readEpoch:pointerSnapshot.epoch,read:s3.readManifests,revision:s3.revision,rows:inWindow.length,at})){lagRecorded=true;s3.reasons.push(LAG_COMPLETE);}
+        complete=false;s3.reasons.push("directory_event_sources_changed");await invalidateDirectoryEvents(tx,scope);
+      }
     }
     let outputFacts: SearchIndexResult["outputFacts"];
     if (deps.outputFacts) {
@@ -958,7 +976,7 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       }
     }
     // Only a complete pass makes the session current; any other leaves it owing one.
-    await io.record(scope, s3.revision, inWindow.length, complete, at, pointerSnapshot.canonicalId);
+    if (!lagRecorded) await io.record(scope, s3.revision, inWindow.length, complete, at, pointerSnapshot.canonicalId);
     return {
       manifests: s3.manifests,
       rows: inWindow.length,
@@ -1648,6 +1666,7 @@ async function streamedReconcile(
   if (complete && streamDeadlinePassed(deadline)) return owing(["scope_too_large", STREAM_DEADLINE], true, inserted);
   const reasons: string[] = [];
   let deletedCount = 0;
+  let lagRecorded = false;
   if (!complete) await invalidateDirectoryEvents(tx, scope);
   else {
     // As the whole read: only kinds this pass can regenerate are diffed, and a buffered-origin
@@ -1673,12 +1692,17 @@ async function streamedReconcile(
     const written = await (deps.writeEvents ?? writeDirectoryEvents)(tx, directoryKey, { sourceSessionId: scope.sessionId, expectedEpoch: pointerSnapshot.epoch, sources: read.sources, events: read.events });
     if (written.written) await (deps.writeCatalog ?? directoryCatalogWriter(deps.desktopCatalog === true))(tx, directoryKey, read.catalog, { expectedEpoch: pointerSnapshot.epoch, sourceSessionId: scope.sessionId });
     else {
+      // D2, as the whole read: only certified appends since the read, and the pass is recorded complete at what it read.
+      if (deps.lagComplete && await deps.lagComplete(tx, { scope, canonicalId: pointerSnapshot.canonicalId, readEpoch: pointerSnapshot.epoch, read: admitted, revision, rows: read.inWindow, at })) {
+        lagRecorded = true;
+        reasons.push(LAG_COMPLETE);
+      }
       complete = false;
       reasons.push("directory_event_sources_changed");
       await invalidateDirectoryEvents(tx, scope);
     }
   }
-  await io.record(scope, revision, read.inWindow, complete, at, pointerSnapshot.canonicalId);
+  if (!lagRecorded) await io.record(scope, revision, read.inWindow, complete, at, pointerSnapshot.canonicalId);
   return {
     manifests: read.manifests,
     rows: read.inWindow,

@@ -35,7 +35,7 @@ export function createOpenSearchSearchComposition(options: {
     registry: createOpenSearchCapableSearchIndexRegistry(),
     ...(sigv4 ? { extras: { awsCredentials: () => podIdentityCredentials(env) } } : {}),
     state(input) {
-      return postgresSearchState({ schema: input.env.SEARCH_INDEX_POSTGRES_SCHEMA, backendId, fromMs, reader: input.tenantRunner });
+      return postgresSearchState({ schema: input.env.SEARCH_INDEX_POSTGRES_SCHEMA, backendId, fromMs, reader: input.tenantRunner, ...(input.env.SEARCH_INDEX_LAG_CERTIFY === "true" ? { lagCertify: true } : {}) });
     },
   };
 }
