@@ -89,6 +89,10 @@ jobs:
         env:
           SEARCH_CONFORMANCE_PG_URL: postgres://postgres@127.0.0.1:5432/postgres
         run: bun test --timeout 120000 src/hoopdb/__tests__/transcript-relevance-order.postgres.test.ts
+      - name: Released ledgers upgrade in place to the file-order catalog (real server)
+        env:
+          RELEASED_LEDGER_PG_URL: postgres://postgres@127.0.0.1:5432/postgres
+        run: bun test --timeout 600000 src/hoopdb/__tests__/released-ledger-order.postgres.test.ts
       - name: Prove auth upgrade, T0 bootstrap and switch-only membership
         env:
           PGPROOF_AUTH_UPGRADE_DISPOSABLE: "1"

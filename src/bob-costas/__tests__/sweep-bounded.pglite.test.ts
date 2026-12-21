@@ -292,7 +292,7 @@ describe("bounded summary sweep (pglite)", () => {
     const indexReads = texts.filter((t) => /sessions\.session_index i\b/.test(t));
     expect(indexReads.length).toBe(8);
     expect(indexReads.every((t) => t.startsWith("WITH page AS MATERIALIZED"))).toBe(true);
-    expect(texts.some((t) => t.includes("NOT EXISTS (SELECT 1 FROM sessions.session_summaries s"))).toBe(false);
+    expect(texts.some((t) => t.includes("NOT EXISTS (SELECT 1 FROM sessions.session_summaries_runtime s"))).toBe(false);
     expect(texts.some((t) => /JOIN sessions\.session_summaries s\s+ON/.test(t))).toBe(false);
   });
 
@@ -327,7 +327,7 @@ describe("bounded summary sweep (pglite)", () => {
     const db = { ...w.db, query: async (text: string, params?: unknown[]) => { texts.push(text); return w.db.query(text, params as never); } } as typeof w.db;
     await summarySweep({ keyring: w.keyring, regen: null, bounded: null })(db, NOW);
     expect(texts.some((t) => t.includes("WITH page AS MATERIALIZED"))).toBe(false);
-    expect(texts.filter((t) => t.includes("NOT EXISTS (SELECT 1 FROM sessions.session_summaries s")).length).toBe(2);
+    expect(texts.filter((t) => t.includes("NOT EXISTS (SELECT 1 FROM sessions.session_summaries_runtime s")).length).toBe(2);
   });
 });
 

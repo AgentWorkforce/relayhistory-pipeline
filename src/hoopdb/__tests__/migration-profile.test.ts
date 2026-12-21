@@ -556,6 +556,56 @@ describe("runtime role: required, existing, SELECT only", () => {
     expect(await snapshot(db)).toEqual(before);
   });
 
+  test("96bulls 0007 cutover: the runtime role has no effective privilege on session_summaries (re-revoked on every run); legacy Bob SQL fails before any object request; the view and definer writes work", async () => {
+    const db = await fresh();
+    await db.exec(`CREATE ROLE g6_rt NOLOGIN; ${NO_PUBLIC_TEMP}`);
+    const profile = { ...LOCAL, runtimeRole: "g6_rt", runtimeLogin: false };
+    await runMigrations(client(db), { profile });
+    const privs = async () => (await db.query<Record<string, boolean>>(
+      `SELECT has_table_privilege('g6_rt','sessions.session_summaries','SELECT') AS s,
+              has_table_privilege('g6_rt','sessions.session_summaries','INSERT') AS i,
+              has_table_privilege('g6_rt','sessions.session_summaries','UPDATE') AS u,
+              has_table_privilege('g6_rt','sessions.session_summaries','DELETE') AS d,
+              has_any_column_privilege('g6_rt','sessions.session_summaries','SELECT, INSERT, UPDATE') AS col,
+              has_table_privilege('g6_rt','sessions.session_summaries_runtime','SELECT') AS view,
+              has_function_privilege('g6_rt','sessions.summary_publish_v1(jsonb)','EXECUTE') AS publish,
+              has_function_privilege('g6_rt','sessions.summary_write_fenced_v1(text,text,text,text[])','EXECUTE') AS fenced,
+              has_function_privilege('g6_rt','sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer)','EXECUTE') AS stamp`)).rows[0];
+    const cut = { s: false, i: false, u: false, d: false, col: false, view: true, publish: true, fenced: true, stamp: true };
+    expect(await privs()).toEqual(cut);
+    // An install that predates the cutover still holds the old grant: the next migrate run revokes it.
+    await db.exec("GRANT SELECT, INSERT, UPDATE, DELETE ON sessions.session_summaries TO g6_rt");
+    await runMigrations(client(db), { profile });
+    expect(await privs()).toEqual(cut);
+    // Legacy Bob's pre-PUT reads (handler entry and under its summary lock) fail for the runtime role.
+    await db.exec("SET ROLE g6_rt");
+    try {
+      await expect(db.query("SELECT revision FROM sessions.session_summaries WHERE org_id='o'")).rejects.toMatchObject({ code: "42501" });
+      await expect(db.query("SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries WHERE org_id='o'"))
+        .rejects.toMatchObject({ code: "42501" });
+      expect((await db.query("SELECT count(*)::int AS n FROM sessions.session_summaries_runtime")).rows).toEqual([{ n: 0 }]);
+      expect((await db.query<{ r: boolean }>("SELECT sessions.summary_write_fenced_v1('o','w','claude',ARRAY['s']) AS r")).rows[0]!.r).toBe(false);
+    } finally { await db.exec("RESET ROLE"); }
+    // A column-level grant on the revoked table is also removed by the table-level REVOKE ALL on the next run.
+    await db.exec("GRANT SELECT (revision), UPDATE (revision) ON sessions.session_summaries TO g6_rt");
+    await runMigrations(client(db), { profile });
+    expect(await privs()).toEqual(cut);
+    // The pre-check exception is ONLY for the revoke list: unrelated privilege drift still refuses, before and after.
+    await db.exec("GRANT TRUNCATE ON sessions.session_verdicts TO g6_rt");
+    expect((await failure(runMigrations(client(db), { profile })))?.message).toMatch(/not least-privilege/);
+    await db.exec("REVOKE TRUNCATE ON sessions.session_verdicts FROM g6_rt");
+    await runMigrations(client(db), { profile });
+    expect(await privs()).toEqual(cut);
+    // A runtime role that inherits service_role (Supabase-style) would regain the table through the inherited
+    // GRANT ALL: the migrator's least-privilege check refuses it instead of silently undoing the cutover.
+    await db.exec("GRANT service_role TO g6_rt");
+    expect((await failure(runMigrations(client(db), { profile })))?.message).toMatch(/not least-privilege/);
+    await db.exec("REVOKE service_role FROM g6_rt");
+    // An inherited grant through any other role is refused the same way (effective privilege, not direct ACL).
+    await db.exec("CREATE ROLE g6_extra NOLOGIN; GRANT SELECT ON sessions.session_summaries TO g6_extra; GRANT g6_extra TO g6_rt");
+    expect((await failure(runMigrations(client(db), { profile })))?.message).toMatch(/not least-privilege/);
+  });
+
   test("a dedicated runtime role gets the exact service ACL plus read-only readiness metadata, no DDL, ownership or BYPASSRLS, and the live gate passes", async () => {
     const db = await fresh();
     await db.exec(`CREATE ROLE g6_rt NOLOGIN; ${NO_PUBLIC_TEMP}`);
@@ -1718,6 +1768,95 @@ describe("the ordered migration lanes: contiguous prefixes, no unledgered footpr
     expect([...migrateGuards.lateInsertionsAllowed(lane, new Map([...ledger, [LATE, "x"]]), () => reviewed)]).toEqual([]);
   });
 
+  // The cut-1 self-host release and main each recorded steps the other lacks (MIGRATION_LATE_INSERTIONS: 011000 and
+  // 012000 late for a cut-1 ledger, 030000 late for a main ledger). Each line's databases must upgrade in place to
+  // this tree, and the late steps stay bound to their reviewed bytes and shipped range.
+  type ReleasedLedger = { steps: string[]; sha256: Record<string, string> };
+  const releasedLedger = (file: string): ReleasedLedger =>
+    JSON.parse(readFileSync(join(import.meta.dir, "fixtures/released-ledgers", file), "utf8"));
+  const CUT1 = releasedLedger("selfhost-cut1-36d1e3d4.json");
+  const MAIN_FCFC = releasedLedger("main-fcfc5fb2.json");
+  const CATCH_UP = "upstream:20261208011000_work_group_evidence_catch_up.sql";
+  const ACTIVATION = "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql";
+  const UNVERIFIED = "upstream:20261208030000_operator_erase_unverified_receipts.sql";
+  const OWNER_ERASE = "upstream:20261211001000_owner_session_erase.sql";
+  const SHARE_CHECK = "upstream:20261216060000_session_share_check.sql";
+  const imageOf = async (ledger: ReleasedLedger, extra: string[] = []) => {
+    const keep = new Set([...ledger.steps, ...extra]);
+    return (await plan(LOCAL)).filter(
+      (step) =>
+        !step.name.startsWith("verify:") &&
+        (!(step.name.startsWith("upstream:") || step.name.startsWith("96bulls:")) || keep.has(step.name)),
+    );
+  };
+
+  test("every step either released ledger recorded is in this tree with the same bytes (landed migrations are frozen)", async () => {
+    const shas = new Map<string, string>();
+    for (const step of await plan(LOCAL))
+      shas.set(step.name, createHash("sha256").update(readFileSync(step.path, "utf8")).digest("hex"));
+    for (const ledger of [CUT1, MAIN_FCFC])
+      for (const name of ledger.steps) expect([name, shas.get(name)]).toEqual([name, ledger.sha256[name]]);
+    expect(CUT1.steps).toContain(UNVERIFIED);
+    expect(CUT1.steps).toContain("96bulls:0007_summary_erase_cutover.sql");
+    expect(CUT1.steps).not.toContain(CATCH_UP);
+    expect(CUT1.steps).not.toContain(ACTIVATION);
+    expect(CUT1.steps).not.toContain(OWNER_ERASE);
+    expect(MAIN_FCFC.steps).toContain(SHARE_CHECK);
+    expect(MAIN_FCFC.steps).not.toContain(UNVERIFIED);
+    expect(MAIN_FCFC.steps).not.toContain("96bulls:0007_summary_erase_cutover.sql");
+  });
+
+  for (const [label, ledger, late] of [
+    ["a cut-1 self-host ledger (011000 and 012000 missing before the recorded 030000)", CUT1, [CATCH_UP, ACTIVATION]],
+    ["a main fcfc5fb2 ledger (030000 missing before the recorded 20261211001000 and 20261216060000)", MAIN_FCFC, [UNVERIFIED]],
+  ] as const)
+    test(`${label} upgrades end to end: the late steps applied, ledger complete, readiness ok`, async () => {
+      const db = await fresh();
+      expect(await failure(runMigrations(client(db), { profile: { ...LOCAL, verify: false }, steps: await imageOf(ledger) }))).toBeNull();
+      expect(await schemaRows(db)).toEqual([...ledger.steps].sort());
+      for (const name of late) expect(await schemaRows(db)).not.toContain(name);
+
+      expect(await failure(runMigrations(client(db), { profile: LOCAL }))).toBeNull();
+      const all = (await plan(LOCAL))
+        .map((s) => s.name)
+        .filter((n) => n.startsWith("upstream:") || n.startsWith("96bulls:"))
+        .sort();
+      expect(await schemaRows(db)).toEqual(all);
+      for (const sentinel of [CATCH_UP, ACTIVATION, UNVERIFIED, OWNER_ERASE, SHARE_CHECK, "96bulls:0007_summary_erase_cutover.sql"])
+        expect([sentinel, (await db.query<{ applied: boolean }>(MIGRATION_SENTINELS[sentinel]!.sql)).rows[0]?.applied]).toEqual([sentinel, true]);
+      expect(await schemaVerdict(await expectedSchema(), transact(db))).toEqual({ ok: true });
+      expect(await failure(runMigrations(client(db), { profile: LOCAL }))).toBeNull();
+    });
+
+  test("the cut-1 allowance stays strict: with a step after 030000 recorded, a missing 011000 is ledger_gap", async () => {
+    const db = await fresh();
+    await runMigrations(client(db), { profile: { ...LOCAL, verify: false }, steps: await imageOf(CUT1, [OWNER_ERASE]) });
+    const before = await snapshot(db);
+    const error = await failure(runMigrations(client(db), { profile: LOCAL }));
+    expect(error?.code).toBe("ledger_gap");
+    expect(error?.message).toContain(CATCH_UP);
+    expect(await snapshot(db)).toEqual(before);
+  });
+
+  test("the cut-1 and main allowances are bound to their reviewed bytes and shipped ranges", () => {
+    const entry = (name: string) => migrateGuards.MIGRATION_LATE_INSERTIONS.find((l) => l.migration === name)!;
+    const lane = [CATCH_UP, ACTIVATION, UNVERIFIED, OWNER_ERASE, SHARE_CHECK];
+    const sha = (n: string) => migrateGuards.MIGRATION_LATE_INSERTIONS.find((l) => l.migration === n)?.sha;
+    // A cut-1 ledger: 011000 and 012000 late; with 030000's file edited it is no longer excused either way.
+    expect([...migrateGuards.lateInsertionsAllowed(lane, new Map([[UNVERIFIED, "x"]]), sha)].sort()).toEqual([CATCH_UP, ACTIVATION]);
+    expect([...migrateGuards.lateInsertionsAllowed(lane, new Map([[UNVERIFIED, "x"]]), (n) => (n === CATCH_UP ? "edited" : sha(n)))]).toEqual([ACTIVATION]);
+    expect([...migrateGuards.lateInsertionsAllowed(lane, new Map([[UNVERIFIED, "x"], [OWNER_ERASE, "x"]]), sha)]).toEqual([]);
+    // A main ledger: 030000 late through 20261216060000, and only with its reviewed bytes.
+    const main = new Map([[CATCH_UP, "x"], [ACTIVATION, "x"], [OWNER_ERASE, "x"], [SHARE_CHECK, "x"]]);
+    expect([...migrateGuards.lateInsertionsAllowed(lane, main, sha)]).toEqual([UNVERIFIED]);
+    expect([...migrateGuards.lateInsertionsAllowed(lane, main, (n) => (n === UNVERIFIED ? "edited" : sha(n)))]).toEqual([]);
+    const later = "upstream:20261221000000_later.sql";
+    expect([...migrateGuards.lateInsertionsAllowed([...lane, later], new Map([...main, [later, "x"]]), sha)]).toEqual([]);
+    expect(entry(UNVERIFIED).shipped_through).toBe(SHARE_CHECK);
+    expect(entry(CATCH_UP).shipped_through).toBe(UNVERIFIED);
+    expect(entry(ACTIVATION).shipped_through).toBe(UNVERIFIED);
+  });
+
   test("a contiguous prefix whose unrecorded later steps were applied anyway: refused, nothing marked", async () => {
     const db = await fresh();
     await runMigrations(client(db), { profile: LOCAL });
@@ -2756,12 +2895,6 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     const workGroupEvidenceCatchUp = "upstream:20261208011000_work_group_evidence_catch_up.sql";
     const workGroupHostedEvidence = "upstream:20261208010000_work_group_hosted_evidence.sql";
     const GC_DEFER = "upstream:20261208000000_buffered_gc_defer_over_budget.sql";
-    expect(await names()).toContain(workGroupHostedEvidence);
-    expect(await names()).toContain(workGroupEvidenceCatchUp);
-    expect(await names()).toContain(workGroupEvidenceBootstrapActivation);
-    expect(await names()).toContain(GC_DEFER);
-    expect((await failure(rollback("20261206213000_session_claim_analysis_coverage.down.sql")))?.code).toBe("55000");
-    expect((await failure(rollback("20261208000000_buffered_gc_defer_over_budget.down.sql")))?.code).toBe("55000");
     // 20261216060000 (share check) is newest: the owner erase down refuses until it is off; its own down drops one function.
     const shareCheck = "upstream:20261216060000_session_share_check.sql";
     expect(await names()).toContain(shareCheck);
@@ -2772,9 +2905,24 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     // down drops only what it created (the binding table and the owner functions).
     const ownerSessionErase = "upstream:20261211001000_owner_session_erase.sql";
     expect(await names()).toContain(ownerSessionErase);
+    expect((await failure(rollback("20261208030000_operator_erase_unverified_receipts.down.sql")))?.code).toBe("55000");
     expect((await failure(rollback("20261208012000_work_group_evidence_bootstrap_activation.down.sql")))?.code).toBe("55000");
     await rollback("20261211001000_owner_session_erase.down.sql");
     expect(await names()).not.toContain(ownerSessionErase);
+    // 20261208030000 (operator erase receipts) is newest now: hosted evidence's (and every older) down refuses
+    // (55000) while it is applied.
+    const unverifiedReceipts = "upstream:20261208030000_operator_erase_unverified_receipts.sql";
+    expect(await names()).toContain(unverifiedReceipts);
+    expect((await failure(rollback("20261208012000_work_group_evidence_bootstrap_activation.down.sql")))?.code).toBe("55000");
+    expect((await failure(rollback("20261208010000_work_group_hosted_evidence.down.sql")))?.code).toBe("55000");
+    await rollback("20261208030000_operator_erase_unverified_receipts.down.sql");
+    expect(await names()).not.toContain(unverifiedReceipts);
+    expect(await names()).toContain(workGroupHostedEvidence);
+    expect(await names()).toContain(workGroupEvidenceCatchUp);
+    expect(await names()).toContain(workGroupEvidenceBootstrapActivation);
+    expect(await names()).toContain(GC_DEFER);
+    expect((await failure(rollback("20261206213000_session_claim_analysis_coverage.down.sql")))?.code).toBe("55000");
+    expect((await failure(rollback("20261208000000_buffered_gc_defer_over_budget.down.sql")))?.code).toBe("55000");
     await rollback("20261208012000_work_group_evidence_bootstrap_activation.down.sql");
     expect(await names()).not.toContain(workGroupEvidenceBootstrapActivation);
     await rollback("20261208011000_work_group_evidence_catch_up.down.sql");

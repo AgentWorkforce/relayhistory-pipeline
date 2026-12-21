@@ -36,6 +36,7 @@ const afterNativeKeyOff = async (db: PGlite) => {
   for (const migration of [
     "20261216060000_session_share_check",
     "20261211001000_owner_session_erase",
+    "20261208030000_operator_erase_unverified_receipts",
     "20261208012000_work_group_evidence_bootstrap_activation",
     "20261208011000_work_group_evidence_catch_up",
     "20261208010000_work_group_hosted_evidence",

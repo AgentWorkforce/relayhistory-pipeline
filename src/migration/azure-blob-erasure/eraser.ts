@@ -31,7 +31,7 @@
 import { azureAuthorizeRequest, AZURE_API_VERSION, type AzureAuth } from "../../../packages/object-store/src/azure.ts";
 import { encodeKeyPath, rfc3986 } from "../../../packages/object-store/src/crypto.ts";
 import { xmlElements, xmlText } from "../../../packages/object-store/src/xml.ts";
-import { assertInventoryXml, coded, createPagedEraser, type ListedVersion, type PagedEraser, type StrictPage } from "../neon-s3-erasure/eraser.ts";
+import { assertConditionalPut, assertInventoryXml, coded, createPagedEraser, type BeforeFetch, type ConditionalPutter, type ListedVersion, type PagedEraser, type StrictPage } from "../neon-s3-erasure/eraser.ts";
 
 export interface AzureBlobEraserConfig {
   account: string;
@@ -59,7 +59,7 @@ const SNAPSHOT = "snapshot:";
 const cmpC = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 /** Which request an Azure status error came from, so a caller classifies a 403 or 404 by operation, never in bulk. */
-export type AzureEraseOp = "list" | "delete";
+export type AzureEraseOp = "list" | "delete" | "put";
 const opError = (code: string, message: string, op: AzureEraseOp) => Object.assign(coded(code, message), { op });
 const CONTROL = /[\x00-\x1f\x7f]/u;
 
@@ -70,7 +70,7 @@ export function azureEraserLabel(account: string, container: string): string {
 
 interface RawPage { entries: ListedVersion[]; nextMarker: string | null }
 
-export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser {
+export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser & ConditionalPutter {
   if (!cfg.auth && !cfg.accountKey) throw coded("erasure_config", "Azure eraser needs a credential (auth or accountKey)");
   // The key is still read per request (never kept on the eraser); an explicit auth wins.
   const credential = (): AzureAuth => cfg.auth ?? { kind: "sharedKey", accountKey: cfg.accountKey!() };
@@ -81,15 +81,21 @@ export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser {
   const blobUrl = (key: string) => new URL(`${base}/${rfc3986(cfg.container)}/${encodeKeyPath(key)}`);
 
   /** One signed request; never follows a redirect; the caller maps statuses. */
-  async function request(method: "GET" | "DELETE", url: URL, extra: Record<string, string> = {}): Promise<Response> {
-    const op: AzureEraseOp = method === "GET" ? "list" : "delete";
+  async function request(method: "GET" | "DELETE" | "PUT", url: URL, extra: Record<string, string> = {}, body?: Uint8Array, gate?: BeforeFetch): Promise<Response> {
+    const op: AzureEraseOp = method === "GET" ? "list" : method === "PUT" ? "put" : "delete";
     const headers = new Headers(extra);
     headers.set("x-ms-version", AZURE_API_VERSION);
     headers.set("x-ms-date", new Date().toUTCString());
-    await azureAuthorizeRequest(cfg.account, credential(), method, url, headers, 0);
+    await azureAuthorizeRequest(cfg.account, credential(), method, url, headers, body?.byteLength ?? 0);
+    // Arm the abort timer, then the caller's gate LAST and synchronously before fetch (as the S3 adapter): a request
+    // whose armed deadline does not fit the protected time left is refused unsent.
+    const timeoutMs = cfg.timeoutMs ?? 30_000;
+    const signal = AbortSignal.timeout(timeoutMs);
+    if (gate && !(gate() >= timeoutMs))
+      throw Object.assign(coded("stale_prefix_deadline", "the armed request deadline does not fit the protected time left"), { notSent: true, op });
     let res: Response;
     try {
-      res = await doFetch(url, { method, headers, redirect: "manual", signal: AbortSignal.timeout(cfg.timeoutMs ?? 30_000) });
+      res = await doFetch(url, { method, headers, redirect: "manual", signal, ...(body ? { body } : {}) });
     } catch {
       throw opError("azure_unavailable", `Azure ${method} failed`, op);
     }
@@ -131,7 +137,7 @@ export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser {
   };
 
   /** One List Blobs page, strictly parsed, in provider order. */
-  async function listPage(prefix: string, marker: string | undefined): Promise<RawPage> {
+  async function listPage(prefix: string, marker: string | undefined, gate?: BeforeFetch): Promise<RawPage> {
     const u = containerUrl();
     u.searchParams.set("restype", "container");
     u.searchParams.set("comp", "list");
@@ -139,7 +145,7 @@ export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser {
     u.searchParams.set("include", "deleted,snapshots,versions");
     u.searchParams.set("maxresults", String(pageSize));
     if (marker !== undefined) u.searchParams.set("marker", marker);
-    const res = await request("GET", u);
+    const res = await request("GET", u, {}, undefined, gate);
     if (!res.ok) { await res.body?.cancel().catch(() => {}); throw opError(`azure_${res.status}`, "Azure list failed", "list"); }
     const xml = await boundedText(res);
     assertInventoryXml(xml, "EnumerationResults");
@@ -185,7 +191,7 @@ export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser {
   // starts from the beginning (eraseStep without a checkpoint, every verifyErased) therefore drops them.
   const boundsByPrefix = new Map<string, { key: string; versionId: string; marker: string }[]>();
 
-  const fetchPage = async (prefix: string, keyMarker?: string, versionMarker?: string): Promise<StrictPage> => {
+  const fetchPage = async (prefix: string, keyMarker?: string, versionMarker?: string, gate?: BeforeFetch): Promise<StrictPage> => {
     if (keyMarker === undefined) boundsByPrefix.delete(prefix);
     let bounds = boundsByPrefix.get(prefix);
     if (!bounds) boundsByPrefix.set(prefix, (bounds = []));
@@ -213,7 +219,7 @@ export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser {
       return kept;
     };
     for (;;) {
-      const raw = await listPage(prefix, marker);
+      const raw = await listPage(prefix, marker, gate);
       const entries = after(raw.entries);
       if (raw.nextMarker === null) return { entries, truncated: false };
       if (entries.length) {
@@ -226,8 +232,8 @@ export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser {
     }
   };
 
-  async function del(url: URL, extra: Record<string, string> = {}, onRefused?: string): Promise<void> {
-    const res = await request("DELETE", url, extra);
+  async function del(url: URL, extra: Record<string, string> = {}, onRefused?: string, gate?: BeforeFetch): Promise<void> {
+    const res = await request("DELETE", url, extra, undefined, gate);
     await res.body?.cancel().catch(() => {});
     if (res.ok || res.status === 404) return;
     // A permanent delete refused: 403 is a permission the key or account lacks; 400/409 is the account's retention
@@ -241,7 +247,7 @@ export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser {
   /** Deletion class: snapshots, the current version, other versions, soft-deleted entries. */
   const rank = (v: ListedVersion) => (v.deleteMarker ? 3 : v.versionId.startsWith(SNAPSHOT) ? 0 : v.latest ? 1 : 2);
 
-  async function removeExact(list: ListedVersion[]): Promise<number> {
+  async function removeExact(list: ListedVersion[], gate?: BeforeFetch): Promise<number> {
     if (list.some((v) => v.key.split("/").some((seg) => seg === "." || seg === "..")))
       throw coded("erasure_key_shape", "a key with a dot segment would be normalized away");
     const order = [...list].sort((a, b) =>
@@ -256,28 +262,48 @@ export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser {
         if (inner.startsWith(SNAPSHOT)) u.searchParams.set("snapshot", inner.slice(SNAPSHOT.length));
         else u.searchParams.set("versionid", inner);
         u.searchParams.set("deletetype", "permanent");
-        await del(u, {}, "azure_soft_delete_retained");
+        await del(u, {}, "azure_soft_delete_retained", gate);
         continue;
       }
       if (id.startsWith(SNAPSHOT)) {
         const u = blobUrl(v.key);
         u.searchParams.set("snapshot", id.slice(SNAPSHOT.length));
-        await del(u);
+        await del(u, {}, undefined, gate);
         continue;
       }
       if (v.latest) {
         // The current copy: the base blob, conditional on the listed ETag (never a successor).
         if (!v.etag) throw coded("erasure_inventory", "a current blob without an ETag");
-        await del(blobUrl(v.key), { "if-match": `"${v.etag.replace(/^"|"$/g, "")}"` });
+        await del(blobUrl(v.key), { "if-match": `"${v.etag.replace(/^"|"$/g, "")}"` }, undefined, gate);
         if (id === "null") continue;
       }
       if (id === "null") throw coded("erasure_inventory", "a non-current unversioned blob");
       const u = blobUrl(v.key);
       u.searchParams.set("versionid", id);
-      await del(u);
+      await del(u, {}, undefined, gate);
     }
     return list.length;
   }
 
-  return createPagedEraser(azureEraserLabel(cfg.account, cfg.container), fetchPage, removeExact);
+  /** Put Blob with one condition (the operator erase's content-free barrier). 409/412: the condition did not hold. */
+  async function putObjectConditional(...[key, body, opts]: Parameters<ConditionalPutter["putObjectConditional"]>): ReturnType<ConditionalPutter["putObjectConditional"]> {
+    assertConditionalPut(key, opts);
+    const headers: Record<string, string> = { "x-ms-blob-type": "BlockBlob", "content-type": opts.contentType };
+    // Azure metadata names are C# identifiers: '-' maps to '_', as packages/object-store/src/azure.ts writes them.
+    for (const [k, v] of Object.entries(opts.metadata)) headers[`x-ms-meta-${k.replaceAll("-", "_")}`] = v;
+    if ("ifNoneMatch" in opts.condition) headers["if-none-match"] = "*";
+    else headers["if-match"] = `"${opts.condition.ifMatch.replace(/^"|"$/g, "")}"`;
+    const res = await request("PUT", blobUrl(key), headers, body, opts.beforeFetch);
+    await res.body?.cancel().catch(() => {});
+    if (res.status === 409 || res.status === 412) return { status: "conflict" };
+    if (res.status === 403) throw opError("azure_forbidden", "Azure forbade a put", "put");
+    if (res.status === 404) throw opError("azure_blob_container_missing", "the container is missing", "put");
+    if (!res.ok) throw opError(`azure_${res.status}`, "Azure PUT failed", "put");
+    const versionId = res.headers.get("x-ms-version-id");
+    // Without blob versioning the barrier would have no identity to pin: refuse.
+    if (!versionId || CONTROL.test(versionId)) throw opError("store_not_versioned", "the conditional put created no version", "put");
+    return { status: "written", versionId };
+  }
+
+  return { ...createPagedEraser(azureEraserLabel(cfg.account, cfg.container), fetchPage, removeExact), putObjectConditional };
 }

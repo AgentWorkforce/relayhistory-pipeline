@@ -34,9 +34,19 @@ async function setup() {
   await pg.exec(`INSERT INTO sessions.session_summaries (org_id, workspace_id, harness, session_id, machine_id, kind, trace_id, revision, content_sha256, summary)
                  VALUES ('o','w','claude','old','m','short','01a188e1-ef86-7b16-938a-e91b6b78643b',1,'${"d".repeat(64)}','OLD PLAINTEXT')`);
   await pg.exec(MIG("0004_summary_pointers.sql"));
-  const q = async (text: string, params?: unknown[]) => ({
-    rows: (await pg.query(text, params as never)).rows as never[],
-  });
+  await pg.exec(MIG("0007_summary_erase_cutover.sql"));
+  // The handler runs as a role holding exactly the 0007 cutover privileges (the runtime catalog's): the view and
+  // the three definer functions, nothing on sessions.session_summaries. Every handler path, including the
+  // liveness re-reads, is exercised natively against the cutover; test assertions keep the owner.
+  await pg.exec(`CREATE ROLE bob_rt NOLOGIN; GRANT USAGE ON SCHEMA sessions TO bob_rt;
+    GRANT SELECT ON sessions.session_summaries_runtime TO bob_rt;
+    GRANT EXECUTE ON FUNCTION sessions.summary_write_fenced_v1(text,text,text,text[]), sessions.summary_publish_v1(jsonb),
+      sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer) TO bob_rt;`);
+  const q = async (text: string, params?: unknown[]) => {
+    await pg.exec("SET ROLE bob_rt");
+    try { return { rows: (await pg.query(text, params as never)).rows as never[] }; }
+    finally { await pg.exec("RESET ROLE"); }
+  };
   const db = {
     query: q,
     pool: { connect: async () => ({ query: q, release() {} }) },
@@ -44,6 +54,16 @@ async function setup() {
   } as never;
   return { pg, db };
 }
+
+it("the handler's role has no privilege on sessions.session_summaries (legacy Bob SQL fails); the view serves it", async () => {
+  const { pg } = await setup();
+  await pg.exec("SET ROLE bob_rt");
+  try {
+    await expect(pg.query("SELECT revision FROM sessions.session_summaries")).rejects.toMatchObject({ code: "42501" });
+    await expect(pg.query("SELECT status, object_sha256 FROM sessions.session_summaries")).rejects.toMatchObject({ code: "42501" });
+    expect((await pg.query("SELECT count(*)::int AS n FROM sessions.session_summaries_runtime")).rows).toEqual([{ n: 0 }]);
+  } finally { await pg.exec("RESET ROLE"); }
+});
 
 function manifest(scrubbed: boolean, chunks: unknown[]) {
   return {
@@ -791,7 +811,8 @@ describe("one completion per summary: an object of another completion is never r
     const { pg, db: base } = await setup();
     let failUpsert = false;
     const q = async (text: string, params?: unknown[]) => {
-      if (failUpsert && text.trimStart().startsWith("INSERT INTO sessions.session_summaries")) {
+      // 96bulls 0007: the pointer upsert is sessions.summary_publish_v1.
+      if (failUpsert && text.trimStart().startsWith("SELECT sessions.summary_publish_v1(")) {
         failUpsert = false;
         throw new Error("PLANTED upsert failure: the pointer never commits");
       }
@@ -1015,10 +1036,12 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
         reader: { provider: "fs", read: async () => ({ manifest: at }) } as never,
         ...extra,
       } as never);
+    // Through the 0007 runtime view: an abandoned sibling's statement (raced at its deadline, never awaited) may
+    // still hold setup()'s SET ROLE on PGlite's one session when the test reads, and the view serves either role.
     const rows = async () =>
       (await pg.query<Record<string, unknown>>(
         `SELECT kind, status, revision, content_sha256, key_id, object_key, object_sha256, tokens_in, tokens_out
-           FROM sessions.session_summaries WHERE session_id = 's1' ORDER BY kind`,
+           FROM sessions.session_summaries_runtime WHERE session_id = 's1' ORDER BY kind`,
       )).rows;
     const row = async (kind: Kind) => (await rows()).find((r) => r.kind === kind);
     const open = async (kind: Kind) => {
@@ -1421,7 +1444,35 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     }
     expect(sibling.filter((q) => q.text === "COMMIT")).toHaveLength(2);
     expect(sibling.some(siblingLock)).toBe(true);
-    expect(sibling.some((q) => q.text.startsWith("INSERT INTO sessions.session_summaries"))).toBe(true);
+    expect(sibling.some((q) => q.text.startsWith("SELECT sessions.summary_publish_v1("))).toBe(true);
+  }, 30_000);
+
+  it("an operator erase fence committed before the sibling's publish: the sibling writes no object and no pointer (96bulls 0007)", async () => {
+    const f = await fixture();
+    // The erase chain's fence table, as summary_write_fenced_v1 reads it (owner-created; the handler's role has no
+    // privilege on it: the definer function reads it).
+    await f.pg.exec("CREATE TABLE sessions.session_erasure_fences (org_id text, workspace_id text, source text, session_id text)");
+    const puts: string[] = [];
+    f.setOnPut((key) => { puts.push(key); });
+    let fenced = false;
+    // The fence lands while the sibling looks up its own row (its own transaction, which commits): after the
+    // delivery's own kind published, before the sibling's publication lock.
+    f.setOnQuery(async (text, params) => {
+      if (fenced || !isLookup(text, params, "long")) return;
+      fenced = true;
+      await f.pg.exec("INSERT INTO sessions.session_erasure_fences VALUES ('o','w','claude','s1')");
+    });
+    expect(await f.handler("short", on)(message, recorder)).toBeUndefined();
+    expect(fenced).toBe(true);
+    // The sibling was built (one shared read, both kinds summarized) and reached its publication lock ...
+    expect(f.calls.map((c) => c.kind)).toEqual(["short", "long"]);
+    const lock = f.queries.findIndex(siblingLock);
+    expect(lock).toBeGreaterThan(0);
+    expect(f.queries.slice(lock + 1).some((q) => q.text.includes("sessions.summary_write_fenced_v1("))).toBe(true);
+    // ... and stood down there: no object request, no pointer, no commit.
+    expect(puts).not.toContain(LONG_KEY);
+    expect(f.queries.slice(lock + 1).some((q) => q.text.startsWith("SELECT sessions.summary_publish_v1(") || q.text === "COMMIT")).toBe(false);
+    expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
   }, 30_000);
 
   it("a sibling whose deadline passes at the lock writes nothing (finding 2)", async () => {
@@ -1460,7 +1511,7 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     release();
     await new Promise((r) => setTimeout(r, 200));
     expect(f.calls.map((x) => x.kind)).toEqual(["short"]);
-    expect(f.queries.slice(lookupAt).some((q) => q.text.startsWith("INSERT") || q.text === "COMMIT")).toBe(false);
+    expect(f.queries.slice(lookupAt).some((q) => q.text.startsWith("INSERT") || q.text.startsWith("SELECT sessions.summary_publish_v1(") || q.text === "COMMIT")).toBe(false);
     expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
   }, 30_000);
 

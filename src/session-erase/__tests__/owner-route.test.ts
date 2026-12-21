@@ -252,12 +252,14 @@ describe("capability cache (sqlEraseLedger)", () => {
     let now = 1_000_000, reads = 0;
     let answer: unknown = { sessionDeleteOwn: true };
     const run = async (text: string) => {
+      // Admission (20261208030000) is asked first; on a preexisting install with no worker history it admits.
+      if (text.includes("sessions.operator_erase_admission_v1(")) return { rows: [{ result: { mode: "preexisting" } }] };
       expect(text).toContain("sessions.ingest_owner_erase_capability(");
       reads++;
       if (answer instanceof Error) throw answer;
       return { rows: [{ result: answer }] };
     };
-    const ledger = sqlEraseLedger(run, { bucket: "bucket", keyRoot: "96bulls", storeRef: "a".repeat(64) }, { nowMs: () => now });
+    const ledger = sqlEraseLedger(run, { bucket: "bucket", keyRoot: "96bulls", storeRef: "a".repeat(64) }, undefined, { nowMs: () => now });
     expect(await ledger.ownerCapability!()).toEqual({ sessionDeleteOwn: true });
     answer = { sessionDeleteOwn: false };
     now += OWNER_CAPABILITY_CACHE_MS - 1;
@@ -285,5 +287,38 @@ describe("capability cache (sqlEraseLedger)", () => {
     now += OWNER_CAPABILITY_CACHE_MS;
     answer = { sessionDeleteOwn: "yes" };
     await expect(ledger.ownerCapability!()).rejects.toMatchObject({ code: "unavailable" });
+  });
+
+  test("a refused erase admission (20261208030000) answers false and is cached; the owner begin refuses before any fence", async () => {
+    const { OWNER_CAPABILITY_CACHE_MS, sqlEraseLedger } = await import("../runtime.ts");
+    let now = 1_000_000;
+    const calls: string[] = [];
+    let mode: "preexisting" | "worker_transition" | "refused" = "refused";
+    const run = async (text: string) => {
+      calls.push(text.slice(text.indexOf("sessions.") + 9, text.indexOf("(")));
+      if (text.includes("sessions.operator_erase_admission_v1(")) {
+        // RH013: summary or status workers ran on a preexisting install, or the unverified outcome is off.
+        if (mode === "refused") throw Object.assign(new Error("operator erase: select the worker transition first"), { code: "RH013" });
+        return { rows: [{ result: { mode } }] };
+      }
+      return { rows: [{ result: { sessionDeleteOwn: true } }] };
+    };
+    const ledger = sqlEraseLedger(run, { bucket: "bucket", keyRoot: "96bulls", storeRef: "a".repeat(64) }, undefined, { nowMs: () => now });
+    expect(await ledger.ownerCapability!()).toEqual({ sessionDeleteOwn: false });
+    expect(calls).toEqual(["operator_erase_admission_v1"]);
+    now += OWNER_CAPABILITY_CACHE_MS - 1;
+    expect(await ledger.ownerCapability!()).toEqual({ sessionDeleteOwn: false });
+    expect(calls).toHaveLength(1);
+    const key = { orgId: "org", workspaceId: "ws", source: "claude", sessionId: "s1" };
+    await expect(ledger.eraseOwn!(key, "user-1", { requestId: "r1", actor: { kind: "user", id: "user-1" } } as never))
+      .rejects.toMatchObject({ code: "unsupported_storage" });
+    expect(calls).toEqual(["operator_erase_admission_v1", "operator_erase_admission_v1"]); // never ingest_owner_erase_begin
+    // The chart expects no transition, but the DB selected it: refused too (the deployment expectation disagrees).
+    mode = "worker_transition";
+    now += OWNER_CAPABILITY_CACHE_MS;
+    expect(await ledger.ownerCapability!()).toEqual({ sessionDeleteOwn: false });
+    await expect(ledger.eraseOwn!(key, "user-1", { requestId: "r1", actor: { kind: "user", id: "user-1" } } as never))
+      .rejects.toMatchObject({ code: "unsupported_storage" });
+    expect(calls.filter((c) => c.startsWith("ingest_owner_erase"))).toEqual([]);
   });
 });

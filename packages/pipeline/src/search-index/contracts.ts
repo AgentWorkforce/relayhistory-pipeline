@@ -182,6 +182,12 @@ export interface SearchIndexHealth {
 
 export interface SearchCallContext {
   readonly signal?: AbortSignal;
+  /**
+   * Optional protected-deadline gate: the milliseconds left to the caller's absolute deadline. A backend checks it
+   * immediately before EVERY request it sends (each retry and each index included, after signing and credential
+   * waits) and refuses the request unsent unless its whole per-request timeout fits.
+   */
+  readonly requestGate?: () => number;
 }
 
 export interface SearchIndexAdapter {

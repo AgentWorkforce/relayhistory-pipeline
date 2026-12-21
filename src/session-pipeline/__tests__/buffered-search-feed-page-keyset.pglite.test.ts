@@ -247,6 +247,7 @@ describe("20261105062350 buffered search feed page keyset", () => {
     await db.exec(read("supabase/rollbacks/20261216060000_session_share_check.down.sql"));
     // 20261211001000 (owner session erase) comes off next.
     await db.exec(read("supabase/rollbacks/20261211001000_owner_session_erase.down.sql"));
+    await db.exec(read("supabase/rollbacks/20261208030000_operator_erase_unverified_receipts.down.sql"));
     await db.exec(read("supabase/rollbacks/20261208012000_work_group_evidence_bootstrap_activation.down.sql"));
     await db.exec(read("supabase/rollbacks/20261208011000_work_group_evidence_catch_up.down.sql"));
     await db.exec(read("supabase/rollbacks/20261208010000_work_group_hosted_evidence.down.sql"));

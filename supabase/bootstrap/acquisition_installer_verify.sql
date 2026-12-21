@@ -22,6 +22,10 @@ BEGIN
  v_allowed:=array_remove(v_allowed,CASE WHEN to_regprocedure('sessions.ingest_selfhost_set_session_uploads(jsonb)') IS NULL THEN 'sessions.ingest_selfhost_set_session_uploads(jsonb)' END);
  -- Allowed, not required: the operator erase entry points (before 20261105050000 is applied).
  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE to_regprocedure(fn) IS NOT NULL OR fn NOT LIKE 'sessions.ingest\_operator\_erase\_%');
+ -- Allowed, not required: the operator erase install mode, unverified outcome and sweep entry points (before
+ -- 20261208030000 is applied, and after its guarded rollback).
+ v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE to_regprocedure(fn) IS NOT NULL OR (fn NOT LIKE 'sessions.operator\_erase\_%'
+  AND fn NOT LIKE 'sessions.ingest\_operator\_sweep\_%' AND fn NOT LIKE 'sessions.ingest\_operator\_runtime\_record\_unverified%'));
  -- Allowed, not required: the upload consent entry points (before 20261105057010 is applied).
  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE to_regprocedure(fn) IS NOT NULL OR fn NOT LIKE 'sessions.upload\_consent\_%');
  -- Allowed, not required: the origin-scoped buffered entry points (before 20261105062010 is applied, and after

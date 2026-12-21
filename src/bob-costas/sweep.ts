@@ -42,7 +42,7 @@ export async function findMissingSummaries(db: Pick<HoopDb, "query">, stage: (ty
        LEFT JOIN sessions.session_index_ext e USING (org_id, workspace_id, harness, session_id, machine_id)
       WHERE i.deleted_at IS NULL AND i.manifest_key IS NOT NULL
         -- Needs work: no row, or a ready row still under an older key (rotation).
-        AND NOT EXISTS (SELECT 1 FROM sessions.session_summaries s
+        AND NOT EXISTS (SELECT 1 FROM sessions.session_summaries_runtime s
                          WHERE s.org_id=i.org_id AND s.workspace_id=i.workspace_id AND s.harness=i.harness
                            AND s.session_id=i.session_id AND s.machine_id=i.machine_id AND s.kind=$1
                            AND (s.status <> 'ready' OR s.key_id = $4))
@@ -126,7 +126,7 @@ export async function findRegenDue(
             (i.state IN ('done', 'abandoned')) AS ended,
             s.status AS prior_status, s.failure_code AS prior_failure_code, s.pipeline_version AS prior_pipeline_version
        FROM sessions.session_index i
-       JOIN sessions.session_summaries s
+       JOIN sessions.session_summaries_runtime s
          ON s.org_id=i.org_id AND s.workspace_id=i.workspace_id AND s.harness=i.harness
         AND s.session_id=i.session_id AND s.machine_id=i.machine_id AND s.kind=$1
        LEFT JOIN sessions.session_index_ext e
@@ -232,7 +232,7 @@ export function summarySweep(opts: {
       });
       if (purged) log.info("summary regeneration audit purged", { stage: "summary-sweep", count: purged });
     }
-    if (!coverage || !(await hasColumns(db, "sessions.session_summaries", SUMMARY_COVERAGE_COLUMNS))) return;
+    if (!coverage || !(await hasColumns(db, "sessions.session_summaries_runtime", SUMMARY_COVERAGE_COLUMNS))) return;
     const audit = coverage.settings.audit.enabled && (await hasRelation(db, AUDIT_RELATION));
     const queueRegen = async (stage: (typeof SWEEP_STAGES)[number], rows: RegenDueRow[]) => {
       const entries: RegenAuditEntry[] = [];

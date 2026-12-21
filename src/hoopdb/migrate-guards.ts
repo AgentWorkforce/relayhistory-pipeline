@@ -109,6 +109,39 @@ export const MIGRATION_LATE_INSERTIONS = [
     sha: "95cca210dd449c8dab40169fafdba7d0cf2d0e84d925b0d576b80cfa145e86cd",
     shipped_through: "upstream:20261105057010_upload_consent.sql",
   },
+  // The cut-1 self-host release (release/schema-cut1-36d1e3d4, source 36d1e3d4) shipped
+  // 20261208030000_operator_erase_unverified_receipts from a branch, while main added
+  // 20261208011000 and 20261208012000 (sorting before it) and later 20261211001000 and
+  // 20261216060000 (sorting after it). Once both lines are one tree, each line's databases
+  // have a hole the contiguous-prefix guard would refuse; every file stays byte-identical
+  // (the cut-1 ledger records 030000's sha), so the holes are reviewed late insertions:
+  // - A cut-1 database (fixtures/released-ledgers/selfhost-cut1-36d1e3d4.json) recorded through
+  //   030000 without 011000/012000. They create only the work-group catch-up cursor and health
+  //   tables and their two runtime functions, which 030000 neither reads nor alters, and
+  //   030000's objects (install mode, receipt classes, sweeps, operator_erase_*/sweep functions,
+  //   the ingest_operator_erase_render replacement) are untouched by them.
+  // - A main database (fixtures/released-ledgers/main-fcfc5fb2.json) may have recorded through
+  //   20261216060000 without 030000. 20261211001000 creates the owner bindings (FK to the
+  //   receipts' key, unchanged by 030000) and functions that call ingest_operator_erase_render and
+  //   ingest_operator_runtime_begin late-bound; 20261216060000 refuses any session with a receipt,
+  //   whatever its status. Neither creates, replaces or alters anything 030000 creates or replaces,
+  //   so 030000 applied after them yields the same catalog as in file order (pg-proof).
+  // Rollbacks stay name-ordered: on a cut-1 database 012000 and 011000 come off before 030000.
+  {
+    migration: "upstream:20261208011000_work_group_evidence_catch_up.sql",
+    sha: "d38836560b2e917c2574aedbcdc2d94a329cd9ee519d640898d75dd3a8bdeefd",
+    shipped_through: "upstream:20261208030000_operator_erase_unverified_receipts.sql",
+  },
+  {
+    migration: "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql",
+    sha: "fb39253bfa757a260c7c6873b560725156a43b40b7f5c7f7246c704f14746695",
+    shipped_through: "upstream:20261208030000_operator_erase_unverified_receipts.sql",
+  },
+  {
+    migration: "upstream:20261208030000_operator_erase_unverified_receipts.sql",
+    sha: "32052f122f8115c6c7a09cf09bd2c85bc6e0b4825c0a9cbf53c86a4c2f8c0964",
+    shipped_through: "upstream:20261216060000_session_share_check.sql",
+  },
 ] as const;
 
 /**
@@ -285,7 +318,10 @@ export const RUNTIME_APPLICATION_TABLE_PRIVILEGES = {
   "sessions.repos": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.repo_names": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.session_index_ext": ["SELECT", "INSERT", "UPDATE", "DELETE"],
-  "sessions.session_summaries": ["SELECT", "INSERT", "UPDATE", "DELETE"],
+  // 96bulls 0007 (operator erase with Bob running): no direct privilege on the base table. Every older Bob
+  // reads `revision` there before its summary PUT, so it stops before any object request; current code
+  // reads the owner view and writes through summary_publish_v1 / summary_stamp_turns_v1.
+  "sessions.session_summaries_runtime": ["SELECT"],
   "sessions.session_verdicts": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.session_directory": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.session_directory_users": ["SELECT", "INSERT", "UPDATE", "DELETE"],
@@ -315,6 +351,12 @@ export const RUNTIME_APPLICATION_TABLE_PRIVILEGES = {
   "sessions.session_analysis_ticket_invocations": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.session_analysis_ticket_reservations": ["SELECT", "INSERT"],
 } as const satisfies Record<string, readonly string[]>;
+
+/**
+ * Relations the runtime role must hold NO privilege on, revoked by every migrate run (an install that
+ * predates the catalog entry's removal still holds the old grant). 96bulls 0007: the summary base table.
+ */
+export const RUNTIME_APPLICATION_REVOKED_TABLES = ["sessions.session_summaries"] as const;
 
 export const RUNTIME_APPLICATION_SEQUENCES = [
   "sessions.pipeline_jobs_id_seq",
@@ -464,8 +506,11 @@ export const RUNTIME_APPLICATION_FUNCTIONS = [
   "sessions.set_session_state(text,text,text,text,text,text,timestamp with time zone)",
   "sessions.set_session_state_for_publication(text,text,text,text,text,text,bigint,text,timestamp with time zone,text)",
   "sessions.settle_search_job_v1(bigint,uuid,text)",
+  "sessions.summary_publish_v1(jsonb)",
   "sessions.summary_regeneration_audit_append_v1(jsonb)",
   "sessions.summary_regeneration_audit_purge_v1(integer)",
+  "sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer)",
+  "sessions.summary_write_fenced_v1(text,text,text,text[])",
   "sessions.upsert_machine(text,text,text,text,text,text,timestamp with time zone)",
   "sessions.upsert_session_index(jsonb)",
   "sessions.work_group_evidence_catch_up_run_v1(integer)",
@@ -796,6 +841,12 @@ export async function runtimeRoleViolations(
       ],
     )
   ).rows[0]!;
+  const revokedOids = (
+    await client.query<{ oids: number[] }>(
+      "SELECT ARRAY(SELECT to_regclass(x)::oid::int FROM unnest($1::text[]) x WHERE to_regclass(x) IS NOT NULL) AS oids",
+      [[...RUNTIME_APPLICATION_REVOKED_TABLES]],
+    )
+  ).rows[0]!.oids;
   // Every owner, ACL, policy and initial-privilege reference naming the role, in every
   // database of the cluster (pg_shdepend). Only the approved ACL entries may remain.
   for (const d of (
@@ -832,12 +883,15 @@ export async function runtimeRoleViolations(
           d.cls === "pg_proc" &&
           ids.functions.includes(d.objid)) ||
         (d.dbid === 0 && d.cls === "pg_database" && d.objid === ids.db));
+    // Pre phase only: any ACL entry (table or column) on a revoke-list relation; the installer revokes it in this run.
+    const pendingRevoke =
+      phase === "pre" && d.deptype === "a" && d.dbid === ids.db && d.cls === "pg_class" && revokedOids.includes(d.objid);
     const approvedPolicy =
       d.deptype === "r" &&
       d.dbid === ids.db &&
       d.cls === "pg_policy" &&
       ids.policies.includes(d.objid);
-    if (approved || approvedPolicy) continue;
+    if (approved || approvedPolicy || pendingRevoke) continue;
     const verb =
       d.deptype === "o"
         ? "owns"
@@ -990,7 +1044,11 @@ export async function runtimeRoleViolations(
     [tables.marker, ["SELECT"]],
     ...Object.entries(catalog.tables),
   ]);
+  const revoked = new Set<string>(RUNTIME_APPLICATION_REVOKED_TABLES);
   for (const t of effectiveTables) {
+    // Before the installer runs, a relation on the revoke list may still hold an older release's grant: the
+    // installer revokes it in this same run, and the post check then requires none.
+    if (phase === "pre" && revoked.has(t.rel)) continue;
     const actual = t.privs ? t.privs.split(",") : [];
     const expected = expectedTablePrivileges.get(t.rel) ?? [];
     const unexpected = actual.filter((p) => !expected.includes(p));
@@ -1722,7 +1780,7 @@ export const SESSIONS_FUNCTION_EVENT_TRIGGER_TAGS: readonly string[] =
  * `__RUNTIME_ROLE__`: exactly the reviewed body in the bootstrap file.
  */
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROSRC_SHA256 =
-  "30e64021e788872a7f5354050897800375f0aacf3a6c8094b083bce9626cc0ca";
+  "f883d259bfe6f4fa9e9896743975ae81de37a805694d7d63c02859d7070d3888";
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROCONFIG: readonly string[] =
   Object.freeze(["search_path=pg_catalog, pg_temp"]);
 const RUNTIME_LITERAL = /v_runtime text := '([a-z_][a-z0-9_]{0,62})';/g;

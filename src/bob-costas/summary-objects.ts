@@ -22,6 +22,7 @@
  * (or create-only), so a late writer for an older revision never replaces a
  * newer summary. Nothing read or written here is logged.
  */
+import { isSummarySentinel } from "../session-erase/summary-sentinel.ts";
 import {
   PipelineError,
   ObjectStoreError,
@@ -190,8 +191,9 @@ const MAX_SUMMARY_OBJECT_BYTES = 1024 * 1024;
  * the caller's own committed object is reused as it is, never overwritten. The same manifest
  * with another status (an opt-out after a summary) is overwritten.
  *
- * `createOnly` (a BOB_COSTAS_SHARED_READ sibling) is decided first: any object at
- * the key is left as it is (`exists`, no GET, no reuse decision, no PUT); only an
+ * `createOnly` (a BOB_COSTAS_SHARED_READ sibling) is decided first, after only the
+ * terminal erase sentinel (`erased`): any other object at the key is left as it is
+ * (`exists`, no GET, no reuse decision, no PUT); only an
  * If-None-Match create is ever issued. `cancel` bounds every store call.
  */
 export async function writeSummaryObject(args: {
@@ -224,8 +226,17 @@ export async function writeSummaryObject(args: {
    * write returns `exists`; its replacement is left to the kind's own delivery, synchronous under its lock.
    */
   createOnly?: boolean;
+  /**
+   * Operator erase (design rev 6): called before EVERY put attempt, on the caller's locked transaction.
+   * false (the session is fenced) stops the loop with `erased` and nothing is sent.
+   */
+  beforePut?: () => Promise<boolean>;
 }): Promise<
-  WrittenSummary | { outcome: "stale"; storedRevision: number } | { outcome: "live" } | { outcome: "exists" }
+  | WrittenSummary
+  | { outcome: "stale"; storedRevision: number }
+  | { outcome: "live" }
+  | { outcome: "exists" }
+  | { outcome: "erased" }
 > {
   const { store, record } = args;
   if (record.revision !== args.current.revision)
@@ -246,6 +257,9 @@ export async function writeSummaryObject(args: {
       throw storeError(err);
     }
     checkpoint();
+    // The operator erase sentinel is terminal: never replace it, whatever its validator. Decided before
+    // createOnly, so a shared-read sibling also reports the session erased rather than an existing object.
+    if (head && isSummarySentinel(head.metadata)) return { outcome: "erased" };
     if (args.createOnly && head) return { outcome: "exists" };
     const keyId = head?.metadata[META_SUMMARY_KEY_ID];
     // 96bulls deviation: the current key is resolved before the reuse check, and
@@ -283,6 +297,8 @@ export async function writeSummaryObject(args: {
         if (decision === "reuse") return { outcome: "written", key: args.key, sha256: stored.sha256, keyId };
       }
     }
+    checkpoint();
+    if (args.beforePut && !(await args.beforePut())) return { outcome: "erased" };
     checkpoint();
     try {
       await call(() =>
@@ -397,7 +413,8 @@ export async function clearSummaryObject(args: {
   record: SummaryRecord;
   current: { revision: number; manifestSha256: string };
   storeTimeoutMs?: number;
-}): Promise<"cleared" | "absent" | "stale"> {
+  beforePut?: () => Promise<boolean>;
+}): Promise<"cleared" | "absent" | "stale" | "erased"> {
   if (args.record.revision !== args.current.revision) return "stale";
   let head;
   try {
@@ -409,8 +426,9 @@ export async function clearSummaryObject(args: {
     throw storeError(err);
   }
   if (!head) return "absent";
+  if (isSummarySentinel(head.metadata)) return "erased";
   const written = await writeSummaryObject(args);
-  return written.outcome === "written" ? "cleared" : "stale";
+  return written.outcome === "written" ? "cleared" : written.outcome === "erased" ? "erased" : "stale";
 }
 
 /**

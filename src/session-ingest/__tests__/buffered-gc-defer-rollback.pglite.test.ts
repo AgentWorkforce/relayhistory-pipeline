@@ -25,6 +25,8 @@ const EVIDENCE_CATCH_UP_STEP = "upstream:20261208011000_work_group_evidence_catc
 const EVIDENCE_CATCH_UP_DOWN = read("supabase/rollbacks/20261208011000_work_group_evidence_catch_up.down.sql");
 const EVIDENCE_ACTIVATION_STEP = "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql";
 const EVIDENCE_ACTIVATION_DOWN = read("supabase/rollbacks/20261208012000_work_group_evidence_bootstrap_activation.down.sql");
+const UNVERIFIED_RECEIPTS_STEP = "upstream:20261208030000_operator_erase_unverified_receipts.sql";
+const UNVERIFIED_RECEIPTS_DOWN = read("supabase/rollbacks/20261208030000_operator_erase_unverified_receipts.down.sql");
 // 20261211001000 (owner session erase): its down comes off before the hosted-evidence chain's.
 const OWNER_ERASE_STEP = "upstream:20261211001000_owner_session_erase.sql";
 const OWNER_ERASE_DOWN = read("supabase/rollbacks/20261211001000_owner_session_erase.down.sql");
@@ -76,18 +78,21 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
   expect(await appliedDigest()).toBe(digest);
   // The complete hosted-evidence chain is newer and must come off newest-first
   // before this checksum-pinned down. The migrator restores all four steps in
-  // timestamp order below.
+  // timestamp order below. 20261208030000 (operator erase unverified receipts)
+  // sorts between the work-group chain and the owner erase.
   expect((await db.query<{ name: string }>(
     `SELECT name FROM ${ledger} WHERE name LIKE 'upstream:%' AND name COLLATE "C" > $1 ORDER BY name`, [STEP],
   )).rows).toEqual([
     { name: HOSTED_EVIDENCE_STEP },
     { name: EVIDENCE_CATCH_UP_STEP },
     { name: EVIDENCE_ACTIVATION_STEP },
+    { name: UNVERIFIED_RECEIPTS_STEP },
     { name: OWNER_ERASE_STEP },
     { name: SHARE_CHECK_STEP },
   ]);
   await db.exec(SHARE_CHECK_DOWN);
   await db.exec(OWNER_ERASE_DOWN);
+  await db.exec(UNVERIFIED_RECEIPTS_DOWN);
   await db.exec(EVIDENCE_ACTIVATION_DOWN);
   await db.exec(EVIDENCE_CATCH_UP_DOWN);
   await db.exec(HOSTED_EVIDENCE_DOWN);
@@ -141,11 +146,12 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
   expect(await applied()).toBe(true);
   expect((await db.query<{ name: string }>(
     `SELECT name FROM ${ledger} WHERE name=ANY($1::text[]) ORDER BY name`,
-    [[HOSTED_EVIDENCE_STEP, EVIDENCE_CATCH_UP_STEP, EVIDENCE_ACTIVATION_STEP, OWNER_ERASE_STEP, SHARE_CHECK_STEP]],
+    [[HOSTED_EVIDENCE_STEP, EVIDENCE_CATCH_UP_STEP, EVIDENCE_ACTIVATION_STEP, UNVERIFIED_RECEIPTS_STEP, OWNER_ERASE_STEP, SHARE_CHECK_STEP]],
   )).rows).toEqual([
     { name: HOSTED_EVIDENCE_STEP },
     { name: EVIDENCE_CATCH_UP_STEP },
     { name: EVIDENCE_ACTIVATION_STEP },
+    { name: UNVERIFIED_RECEIPTS_STEP },
     { name: OWNER_ERASE_STEP },
     { name: SHARE_CHECK_STEP },
   ]);

@@ -58,11 +58,13 @@ const CUSTOM_PLANS_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/
 const PAGE_KEYSET_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql"), "utf8");
 const PUB_AZURE_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261205174326_ingest_publication_azure_provider.down.sql"), "utf8");
 const holdOff = async (pg: PGlite) => {
-  // 20261216060000 (share check) is the tip when present: its down comes off first, then 20261211001000 (owner session erase).
+  // 20261216060000 (share check) is the tip when present: its down comes off first, then 20261211001000 (owner session erase), then 20261208030000 (operator erase unverified receipts).
   const shareCheck = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261216060000_session_share_check.sql"])).rows.length;
   if (shareCheck) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261216060000_session_share_check.down.sql"), "utf8"));
   const ownerErase = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261211001000_owner_session_erase.sql"])).rows.length;
   if (ownerErase) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261211001000_owner_session_erase.down.sql"), "utf8"));
+  const unverifiedReceipts = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261208030000_operator_erase_unverified_receipts.sql"])).rows.length;
+  if (unverifiedReceipts) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261208030000_operator_erase_unverified_receipts.down.sql"), "utf8"));
   const bootstrapActivation = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261208012000_work_group_evidence_bootstrap_activation.sql"])).rows.length;
   if (bootstrapActivation) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261208012000_work_group_evidence_bootstrap_activation.down.sql"), "utf8"));
   const evidenceCatchUp = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261208011000_work_group_evidence_catch_up.sql"])).rows.length;
