@@ -6,13 +6,29 @@ export function eraseRuntimeFlag(env: Record<string, string | undefined>, name: 
   if (raw === "1") return true;
   throw new Error(`96bulls: ${name} must be unset, "0" or "1"`);
 }
+/**
+ * SESSION_ERASE_STAGES: how the erase worker treats staged payloads. "global" (unset, "" or "global", the default)
+ * keeps the original proof that no staged payload exists anywhere, which holds only with synchronous admission, no
+ * direct upload and the SQL ledger, so those stay refused. "scoped" uses the per-workspace staged-payload step
+ * (scoped-stages.ts), which lifts the async-admission and direct-upload refusals and, with INGEST_S3_ERASE_FENCE=on,
+ * the S3 ledger's (selfhost-config.ts). Anything else refuses startup.
+ */
+export const ERASE_STAGES_FLAG = "SESSION_ERASE_STAGES";
+export function eraseStagesMode(raw: string | undefined): "global" | "scoped" {
+  if (raw === undefined || raw === "" || raw === "global") return "global";
+  if (raw === "scoped") return "scoped";
+  throw new Error(`96bulls: ${ERASE_STAGES_FLAG} must be global or scoped`);
+}
 export function eraseRuntimeSettings(env: Record<string, string | undefined>, api: { enabled: boolean }, admission?: unknown) {
   const enforced = eraseRuntimeFlag(env, ERASE_FENCE_FLAG), bytes = eraseRuntimeFlag(env, ERASE_BYTES_FLAG);
+  const scoped = eraseStagesMode(env[ERASE_STAGES_FLAG]) === "scoped";
   if ((api.enabled || bytes) && !enforced) throw Error(`96bulls: operator erase needs ${ERASE_FENCE_FLAG}=1`);
-  if (enforced && admission) throw Error("96bulls: operator erase requires synchronous self-host admission");
-  if (enforced && env.HISTORY_UPLOAD_DIRECT && env.HISTORY_UPLOAD_DIRECT !== "off")
+  if (scoped && !enforced) throw Error(`96bulls: ${ERASE_STAGES_FLAG}=scoped needs ${ERASE_FENCE_FLAG}=1`);
+  if (enforced && admission && !scoped) throw Error("96bulls: operator erase requires synchronous self-host admission");
+  if (enforced && !scoped && env.HISTORY_UPLOAD_DIRECT && env.HISTORY_UPLOAD_DIRECT !== "off")
     throw Error("96bulls: operator erase requires direct desktop uploads to remain off");
-  return { ...(enforced ? { eraseFenceEnforced: true as const } : {}), ...(bytes ? { eraseBytesEnabled: true as const } : {}) };
+  return { ...(enforced ? { eraseFenceEnforced: true as const } : {}), ...(bytes ? { eraseBytesEnabled: true as const } : {}),
+    ...(scoped ? { eraseStagesScoped: true as const } : {}) };
 }
 
 /**

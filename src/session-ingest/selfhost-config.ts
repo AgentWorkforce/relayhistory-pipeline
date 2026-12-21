@@ -142,7 +142,8 @@
  *                                    operator_session_erased (s3-erase-fence.ts). Set it on EVERY process on the
  *                                    store (async consumers and promotion too): one without it fails open (a startup
  *                                    warning is logged when s3 runs with it off). Not the hosted Lambda.
- *                                    Still refused on s3: SESSION_ERASE_BYTES_ENABLED, selection, consent, whole-user
+ *                                    SESSION_ERASE_BYTES_ENABLED on s3 also needs SESSION_ERASE_STAGES=scoped
+ *                                    (session-erase/flags.ts). Still refused on s3: selection, consent, whole-user
  *                                    erase. Tombstones are never deleted. Residual: a claim in another process past
  *                                    its tombstone HEAD before the write can still land (as the SQL cross-process one).
  *   INGEST_LEDGER_BUCKET             unset | "" (default: the ledger lives in LOCKER_BUCKET, unchanged) | a bucket name other
@@ -578,7 +579,7 @@ export function selfhostLedgerLogErase(env: NodeJS.ProcessEnv, ledger: "s3" | un
  * all admit and fence through S3, and the database is never called for upload accounting. Refused with s3: the
  * features whose state is SQL-only (the per-session erase ledger, the operator erase runtime, upload consent).
  */
-function selfhostLedger(env: NodeJS.ProcessEnv, s: { sessionSelection: boolean; sessionErase: { enabled: boolean }; uploadConsent: UploadConsentEnforcement; eraseRuntime: { eraseFenceEnforced?: true; eraseBytesEnabled?: true }; eraseFence: boolean }): "s3" | undefined {
+function selfhostLedger(env: NodeJS.ProcessEnv, s: { sessionSelection: boolean; sessionErase: { enabled: boolean }; uploadConsent: UploadConsentEnforcement; eraseRuntime: { eraseFenceEnforced?: true; eraseBytesEnabled?: true; eraseStagesScoped?: true }; eraseFence: boolean }): "s3" | undefined {
   let mode;
   try { mode = ingestLedgerMode(env[INGEST_LEDGER_VAR]?.trim() === "" ? undefined : env[INGEST_LEDGER_VAR]?.trim()); } catch { throw new Error(`96bulls: ${INGEST_LEDGER_VAR} must be sql or s3`); }
   const logCommit = selfhostLedgerLogCommit(env);
@@ -591,9 +592,11 @@ function selfhostLedger(env: NodeJS.ProcessEnv, s: { sessionSelection: boolean; 
   if (s.eraseFence && logCommit === "on") throw new Error(`96bulls: ${S3_ERASE_FENCE_VAR}=on refuses ${INGEST_LEDGER_LOG_COMMIT_VAR}=on`);
   const refuse = (what: string) => { throw new Error(`96bulls: ${INGEST_LEDGER_VAR}=s3 refuses ${what} (its state is SQL-only)`); };
   if (s.sessionSelection) refuse("RELAYHISTORY_SELFHOST_SESSION_SELECTION");
-  // INGEST_S3_ERASE_FENCE=on lifts the per-session erase route and its fence only (s3-erase-fence.ts); the bytes
-  // worker stays refused (its staged-objects proof lists the admission inbox, which holds the S3 ledger).
-  if (s.eraseRuntime.eraseBytesEnabled || !s.eraseFence && (s.sessionErase.enabled || s.eraseRuntime.eraseFenceEnforced)) refuse("the operator session erase");
+  // INGEST_S3_ERASE_FENCE=on lifts the per-session erase route and its fence (s3-erase-fence.ts). The bytes worker
+  // also needs SESSION_ERASE_STAGES=scoped: the global staged-objects proof lists the admission inbox, which holds
+  // the S3 ledger and is never empty; the scoped step (scoped-stages.ts) selects payload objects only.
+  if (!s.eraseFence && (s.sessionErase.enabled || s.eraseRuntime.eraseFenceEnforced || s.eraseRuntime.eraseBytesEnabled)
+    || s.eraseRuntime.eraseBytesEnabled && !s.eraseRuntime.eraseStagesScoped) refuse("the operator session erase");
   if (s.uploadConsent !== "off") refuse(UPLOAD_CONSENT_VAR);
   return "s3";
 }
