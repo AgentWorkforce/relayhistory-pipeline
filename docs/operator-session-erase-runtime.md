@@ -192,8 +192,8 @@ noncurrent versions there.
 
 The writer drain is unchanged: the async consumer and upload promotion deliver through the same SQL write
 obligations and S3 tombstones as synchronous admission. With `INGEST_S3_ERASE_FENCE=on`, async accept also refuses
-an erased session 409 before staging it. The eraser credential needs ListBucketVersions and DeleteObjectVersion
-under `<keyRoot>/.admission-inbox/` and `<keyRoot>/.upload-inbox/`.
+an erased session 409 before staging it. The eraser's existing `<keyRoot>/*` grants (ListBucketVersions,
+DeleteObjectVersion) already cover `<keyRoot>/.admission-inbox/` and `<keyRoot>/.upload-inbox/`.
 
 ## Failed writes and operator recovery
 
