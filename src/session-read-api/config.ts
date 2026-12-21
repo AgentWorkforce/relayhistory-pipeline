@@ -153,6 +153,31 @@ export function sessionOpenCanonicalFlag(raw: string | undefined): boolean {
   return true;
 }
 
+/**
+ * Self-host SERVICE only (ReadApiDeps.timeoutMs): the deadline in milliseconds of one index-backed read (the coverage
+ * check, the partial-session lookup and the page of every events read and search), and of the ClickHouse reads that
+ * take the same dep (summary search, output, daily digest, coordination overlaps) when the service has that binding.
+ * Unset or "": every one keeps its 3000 ms default. The
+ * upper bound is the OpenSearch adapter's own per-request HTTP timeout (DEFAULT_OPENSEARCH_TIMEOUT_MS), so a longer
+ * deadline could never let a request finish. The hosted Lambda refuses to start with it set
+ * (lambda.ts searchTimeoutMs).
+ */
+export const READ_API_SEARCH_TIMEOUT_MS = "READ_API_SEARCH_TIMEOUT_MS";
+export const SEARCH_TIMEOUT_MS_MIN = 3_000, SEARCH_TIMEOUT_MS_MAX = 10_000;
+
+/**
+ * READ_API_SEARCH_TIMEOUT_MS, strict: undefined when unset or "", else a whole number of milliseconds in
+ * SEARCH_TIMEOUT_MS_MIN..SEARCH_TIMEOUT_MS_MAX; anything else throws, naming the variable and its range, never its
+ * value. Never clamps. The entry gate is the caller's.
+ */
+export function parseSearchTimeoutMs(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === "") return undefined;
+  const value = /^[1-9][0-9]{0,5}$/u.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(value) || value < SEARCH_TIMEOUT_MS_MIN || value > SEARCH_TIMEOUT_MS_MAX)
+    throw new Error(`session read api: ${READ_API_SEARCH_TIMEOUT_MS} must be a whole number of milliseconds in ${SEARCH_TIMEOUT_MS_MIN}..${SEARCH_TIMEOUT_MS_MAX}`);
+  return value;
+}
+
 /** READ_API_BRIEF_SUMMARY_ENABLED / READ_API_LIST_SHORT_SUMMARY_ENABLED / READ_API_LIST_READINESS_ENABLED: only the exact string "true" enables, as coordinationOverlapsEnabled. */
 export function exactTrueFlag(raw: unknown): boolean {
   return raw === "true";
