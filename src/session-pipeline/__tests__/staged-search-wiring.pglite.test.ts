@@ -138,7 +138,7 @@ async function rig(x: ExportedScope) {
     const hits = (await adapter.index.query({ tenant: tenantOf, order: "asc", limit: n })).hits;
     await adapter.index.deleteEvents(tenantOf, hits.map((h) => ({ tsMs: h.tsMs, sessionId: h.sessionId, source: h.source, machineId: h.machineId, kind: h.kind, eventId: h.eventId })));
   };
-  return { hoop, adapter, tick, pass, transact, scan, directory, runs, staged, expire, addStale, dropSome, recorded, requeued };
+  return { hoop, adapter, tick, pass, transact, scan, directory, runs, staged, expire, addStale, dropSome, recorded, requeued, consumer, messages };
 }
 
 /** The whole read with unlimited limits: the reference every staged run must end equal to. */
@@ -735,5 +735,106 @@ describe("staged reconcile through the consumer wiring", () => {
     await expect(assertStagedReconcileSchema(r.hoop.db as never)).resolves.toBeUndefined();
     await r.hoop.pg.exec(`DROP FUNCTION ${STAGED_RECONCILE_FUNCTIONS[2]}`);
     await expect(assertStagedReconcileSchema(r.hoop.db as never)).rejects.toThrow("20261105062110_search_reconcile_staging.sql");
+  }, 120_000);
+});
+
+describe("CONSUMER_SEARCH_LANES: the large-scope handoff and the size refusals it caches", () => {
+  let x: ExportedScope;
+  let ref: Awaited<ReturnType<typeof reference>>;
+  beforeAll(async () => {
+    x = await exportStreamScope(generate(31), 1200);
+    cleanup.length = 0;
+    ref = await reference(x);
+  }, 120_000);
+  afterAll(() => x?.dispose());
+
+  test("outside the large lane a too-large scope is handed off with nothing written; the large lane then completes it", async () => {
+    const r = await seeded(x);
+    const before = { scan: await r.scan(), recorded: r.recorded.length };
+    const staged = stagedOn();
+    const handed: string[] = [];
+    // What serve() gives the tick and the manifest-advance search lane: the stream slot already taken.
+    const fitted = r.consumer({ limits: STAGED_LIMITS, stream: UNLIMITED, staged, streamSlot: { used: true } });
+    const out = await processBatch(r.messages, { ...fitted, largeHandoff: (key) => void handed.push(key) });
+    expect(out.batchItemFailures).toEqual([]);
+    expect(handed).toHaveLength(1);
+    expect(x.keys).toContain(handed[0]!);
+    // Not requeued (no busy row, no attempt), no run claimed, no state or index row written: still owing.
+    expect(r.requeued).toEqual([]);
+    expect(await r.runs()).toBe(0);
+    expect(r.recorded.length).toBe(before.recorded);
+    expect(await r.scan()).toEqual(before.scan);
+    // The large lane: the full deps.
+    const large = await processBatch([{ messageId: "large", body: JSON.stringify({ reconcile: { key: handed[0]! } }) }],
+      r.consumer({ limits: STAGED_LIMITS, stream: UNLIMITED, staged }));
+    expect(large.batchItemFailures).toEqual([]);
+    expect(r.recorded.at(-1)?.complete).toBe(true);
+    expect(await r.scan()).toEqual(ref.scan);
+    expect(await r.directory()).toEqual(ref.directory);
+  }, 120_000);
+
+  test("a scope the whole read admits is indexed where it is found, never handed off", async () => {
+    const r = await seeded(x);
+    const handed: string[] = [];
+    const fitted = r.consumer({ limits: { insertBatch: 4 }, stream: UNLIMITED, staged: stagedOn(), streamSlot: { used: true } });
+    expect((await processBatch(r.messages, { ...fitted, largeHandoff: (key) => void handed.push(key) })).batchItemFailures).toEqual([]);
+    expect(handed).toEqual([]);
+    expect(r.recorded.at(-1)?.complete).toBe(true);
+    expect(await r.scan()).toEqual(ref.scan);
+  }, 120_000);
+
+  test("without the handoff a deferred scope is requeued as before", async () => {
+    const r = await seeded(x);
+    await r.tick({ limits: STAGED_LIMITS, stream: UNLIMITED, staged: stagedOn(), streamSlot: { used: true } });
+    expect(r.requeued).toHaveLength(1);
+    expect(await r.runs()).toBe(0);
+  }, 120_000);
+
+  /** The claims of the scope's staged run: a cached refusal claims nothing. */
+  const attempts = async (r: Awaited<ReturnType<typeof rig>>) =>
+    (await r.hoop.pg.query<{ n: number }>("SELECT coalesce(max(attempts), 0)::int n FROM sessions.search_reconcile_runs_v1")).rows[0]!.n;
+  const REFUSED = { complete: false, partial: true, inserted: 0, deleted: 0, reasons: ["scope_too_large", "stream_keyed_records_cap"] };
+
+  test("cacheSizeRefusals: a keyed-records refusal is not claimed or read again for the same source; a new revision is judged again", async () => {
+    const r = await seeded(x);
+    const staged = { ...stagedOn(), keyedRecordsCap: 2, cacheSizeRefusals: true };
+    const deps = { limits: STAGED_LIMITS, stream: UNLIMITED, staged };
+    expect(await r.pass(deps)).toMatchObject(REFUSED);
+    expect(await attempts(r)).toBe(1);
+    // The same stamp: the same answer and owing state, without a claim (so no attempt towards staged_run_failed) or a read.
+    const again = await r.pass(deps);
+    expect(again).toMatchObject(REFUSED);
+    expect(again.stream).toBeUndefined();
+    expect(await attempts(r)).toBe(1);
+    expect(r.recorded.at(-1)?.complete).toBe(false);
+    // A new upload moves the directory epoch, so the source stamp: the scope is claimed and judged again.
+    await r.hoop.pg.exec("UPDATE sessions.session_directory SET event_projection_epoch = event_projection_epoch + 1");
+    const judged = await r.pass(deps);
+    expect(judged).toMatchObject(REFUSED);
+    expect(judged.stream).toBeDefined();
+    expect(await attempts(r)).toBeGreaterThan(0);
+    // Raised bounds on a new start (a fresh refusal cache) index it.
+    expect(await r.pass({ limits: STAGED_LIMITS, stream: UNLIMITED, staged: { ...stagedOn(), cacheSizeRefusals: true } })).toMatchObject({ complete: true });
+    expect(await r.scan()).toEqual(ref.scan);
+  }, 120_000);
+
+  test("without cacheSizeRefusals a size refusal is claimed and read again every pass (flag off: unchanged)", async () => {
+    const r = await seeded(x);
+    const staged = { ...stagedOn(), keyedRecordsCap: 2 };
+    for (let i = 1; i <= 2; i++) {
+      const out = await r.pass({ limits: STAGED_LIMITS, stream: UNLIMITED, staged });
+      expect(out).toMatchObject(REFUSED);
+      expect(out.stream).toBeDefined();
+      expect(await attempts(r)).toBe(i);
+    }
+  }, 120_000);
+
+  test("a deadline refusal is never cached: the next pass reads again", async () => {
+    const r = await seeded(x);
+    const staged = { ...stagedOn(), cacheSizeRefusals: true };
+    const out = await r.pass({ limits: STAGED_LIMITS, stream: UNLIMITED, staged, streamDeadline: { at: 0 } });
+    expect(out.reasons).toContain("stream_deadline");
+    const next = await r.pass({ limits: STAGED_LIMITS, stream: UNLIMITED, staged });
+    expect(next).toMatchObject({ complete: true });
   }, 120_000);
 });

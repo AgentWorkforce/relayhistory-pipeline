@@ -109,16 +109,19 @@ export function listenManifestAdvanced(config: ClientConfig, seal: Pick<Seal, "o
  * Runs `work` for each hinted key, one at a time. A key hinted while it waits runs once; one
  * hinted while it runs, runs again. Each key then rests for `duty` times what its last run
  * took (at least `gapMs`, at most `restMs`), so a large session that keeps moving cannot hold the lane.
+ * With `failureRestMs`, a key whose run failed `n` times in a row rests at least `gapMs` x 2^n (at most
+ * `failureRestMs`) instead, so a pass that keeps failing backs off; a successful run resets it.
  */
 export class AdvanceLane {
   private readonly due = new Map<string, number>();
   private readonly rest = new Map<string, number>();
+  private readonly failures = new Map<string, number>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private running: Promise<void> | undefined;
   private closed = false;
 
   constructor(private readonly work: (key: string) => Promise<void>,
-    private readonly pace: { gapMs: number; duty: number; restMs: number }, private readonly now: () => number = Date.now) {}
+    private readonly pace: { gapMs: number; duty: number; restMs: number; failureRestMs?: number }, private readonly now: () => number = Date.now) {}
 
   hint(key: string): void {
     if (this.closed || this.due.has(key) || this.due.size >= MAX_WAITING) return;
@@ -147,11 +150,23 @@ export class AdvanceLane {
 
   private async run(key: string): Promise<void> {
     const started = this.now();
+    let failed = false;
     try { await this.work(key); }
-    catch (error) { log.warn("manifest advance pass failed; the scheduled scan retries", errorFields(error)); }
+    catch (error) { failed = true; log.warn("manifest advance pass failed; the scheduled scan retries", errorFields(error)); }
     const ended = this.now();
     for (const [k, t] of this.rest) if (t <= ended) this.rest.delete(k);
-    const until = ended + Math.min(this.pace.restMs, Math.max(this.pace.gapMs, (ended - started) * this.pace.duty));
+    let rest = Math.min(this.pace.restMs, Math.max(this.pace.gapMs, (ended - started) * this.pace.duty));
+    if (this.pace.failureRestMs !== undefined) {
+      const n = failed ? (this.failures.get(key) ?? 0) + 1 : 0;
+      this.failures.delete(key);
+      if (n > 0) {
+        // Bounded like the waiting keys: past the cap the oldest streak is forgotten (it then backs off from 1 again).
+        if (this.failures.size >= MAX_WAITING) this.failures.delete(this.failures.keys().next().value!);
+        this.failures.set(key, n);
+        rest = Math.max(rest, Math.min(this.pace.failureRestMs, this.pace.gapMs * 2 ** Math.min(n, 30)));
+      }
+    }
+    const until = ended + rest;
     this.rest.set(key, until);
     const waiting = this.due.get(key);
     if (waiting !== undefined && waiting < until) this.due.set(key, until);
