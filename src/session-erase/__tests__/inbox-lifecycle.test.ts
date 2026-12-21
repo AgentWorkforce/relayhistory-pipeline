@@ -8,47 +8,47 @@ const rule = (filter: string, opts: { status?: string; ncv?: string } = {}) =>
 const config = (...rules: string[]) => `<?xml version="1.0" encoding="UTF-8"?><LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${rules.join("")}</LifecycleConfiguration>`;
 const inbox = `<Filter><Prefix>${ROOT}/.admission-inbox/</Prefix></Filter>`;
 const upload = `<Filter><Prefix>${ROOT}/.upload-inbox/</Prefix></Filter>`;
-const covered = (xml: string, maxDays?: number) => inboxLifecycleCovered(parseLifecycleConfiguration(xml), ROOT, maxDays);
+const covered = (xml: string) => inboxLifecycleCovered(parseLifecycleConfiguration(xml), ROOT);
+const ncv = (days: string) => `<NoncurrentVersionExpiration><NoncurrentDays>${days}</NoncurrentDays></NoncurrentVersionExpiration>`;
+const abortAll = `<Rule><ID>abort</ID><Filter></Filter><Status>Enabled</Status><AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule>`;
 
-describe("inboxLifecycleCovered", () => {
-  test("both inbox prefixes, each with an enabled noncurrent expiry within the bound: covered", () => {
+describe("inboxLifecycleCovered: exactly the two inbox prefixes, noncurrent-only, 1 day", () => {
+  test("covered: one exact rule per inbox prefix; legacy and <And>-with-prefix forms; a bucket-wide abort-multipart rule", () => {
     expect(inboxPrefixes(ROOT)).toEqual([`${ROOT}/.admission-inbox/`, `${ROOT}/.upload-inbox/`]);
     expect(covered(config(rule(inbox), rule(upload)))).toBe(true);
-    // One rule on a shorter dot prefix covers both, and still cannot reach canonical <keyRoot>/<org>/ bytes.
-    expect(covered(config(rule(`<Filter><Prefix>${ROOT}/.</Prefix></Filter>`)))).toBe(true);
-    // The <And> form with only a prefix, and the legacy rule-level <Prefix>.
     expect(covered(config(rule(`<Filter><And><Prefix>${ROOT}/.admission-inbox/</Prefix></And></Filter>`), rule(`<Prefix>${ROOT}/.upload-inbox/</Prefix>`)))).toBe(true);
-    // Extra actions on the same rule (an abort-multipart cleanup) do not matter.
-    expect(covered(config(rule(inbox, { ncv: "<NoncurrentVersionExpiration><NoncurrentDays>7</NoncurrentDays></NoncurrentVersionExpiration><AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>" }), rule(upload)))).toBe(true);
+    expect(covered(config(abortAll, rule(inbox), rule(upload)))).toBe(true);
+    // A rule outside the key root may expire anything.
+    expect(covered(config(rule(inbox), rule(upload), rule(`<Filter><Prefix>logs/</Prefix></Filter>`, { ncv: "<Expiration><Days>3</Days></Expiration>" })))).toBe(true);
   });
 
-  test("not covered: a missing prefix, no configuration, or a disabled rule", () => {
+  test("not covered: a missing prefix, no configuration, a disabled rule", () => {
     expect(covered(config(rule(inbox)))).toBe(false);
     expect(covered(config(rule(upload)))).toBe(false);
     expect(covered(config())).toBe(false);
     expect(covered(config(rule(inbox, { status: "Disabled" }), rule(upload)))).toBe(false);
   });
 
-  test("not covered: newer noncurrent versions kept, no noncurrent expiry, or days outside 1..max", () => {
-    const keep = "<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays><NewerNoncurrentVersions>3</NewerNoncurrentVersions></NoncurrentVersionExpiration>";
-    expect(covered(config(rule(inbox, { ncv: keep }), rule(upload)))).toBe(false);
-    expect(covered(config(rule(inbox, { ncv: "<Expiration><Days>1</Days></Expiration>" }), rule(upload)))).toBe(false);
-    for (const days of ["0", "8", "30"])
-      expect(covered(config(rule(inbox, { ncv: `<NoncurrentVersionExpiration><NoncurrentDays>${days}</NoncurrentDays></NoncurrentVersionExpiration>` }), rule(upload)))).toBe(false);
-    expect(covered(config(rule(inbox, { ncv: "<NoncurrentVersionExpiration><NoncurrentDays>30</NoncurrentDays></NoncurrentVersionExpiration>" }), rule(upload)), 30)).toBe(true);
+  test("not covered: any day count but 1, newer noncurrent versions kept, or current-version expiry on the inbox rule", () => {
+    for (const days of ["0", "2", "7", "30"]) expect(covered(config(rule(inbox, { ncv: ncv(days) }), rule(upload)))).toBe(false);
+    expect(covered(config(rule(inbox, { ncv: "<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays><NewerNoncurrentVersions>3</NewerNoncurrentVersions></NoncurrentVersionExpiration>" }), rule(upload)))).toBe(false);
+    expect(covered(config(rule(inbox, { ncv: `${ncv("1")}<Expiration><Days>14</Days></Expiration>` }), rule(upload)))).toBe(false);
+    expect(covered(config(rule(inbox, { ncv: `${ncv("1")}<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>` }), rule(upload)))).toBe(false);
   });
 
-  test("not covered: a tag or size condition, or a prefix that could reach canonical bytes", () => {
-    const tagged = `<Filter><And><Prefix>${ROOT}/.admission-inbox/</Prefix><Tag><Key>k</Key><Value>v</Value></Tag></And></Filter>`;
-    expect(covered(config(rule(tagged), rule(upload)))).toBe(false);
-    expect(covered(config(rule(`<Filter><And><Prefix>${ROOT}/.admission-inbox/</Prefix><ObjectSizeGreaterThan>1</ObjectSizeGreaterThan></And></Filter>`), rule(upload)))).toBe(false);
-    expect(covered(config(rule(`<Filter><Tag><Key>k</Key><Value>v</Value></Tag></Filter>`), rule(upload)))).toBe(false);
-    // The key root itself, the whole bucket (empty filter or empty prefix), or a legacy rule with no prefix.
-    for (const f of [`<Filter><Prefix>${ROOT}/</Prefix></Filter>`, "<Filter></Filter>", "<Filter/>", "<Filter><Prefix></Prefix></Filter>", "<Prefix></Prefix>", ""])
-      expect(covered(config(rule(f)))).toBe(false);
-    // Another key root, or a sibling prefix that does not contain the inbox.
-    expect(covered(config(rule(`<Filter><Prefix>other/.admission-inbox/</Prefix></Filter>`), rule(upload)))).toBe(false);
+  test("not covered: a broader or narrower prefix, a tag or size condition, or ANY other expiring rule touching the key root", () => {
+    // A shorter dot prefix also reaches <keyRoot>/.ledger/: not exact scope.
+    expect(covered(config(rule(`<Filter><Prefix>${ROOT}/.</Prefix></Filter>`)))).toBe(false);
     expect(covered(config(rule(`<Filter><Prefix>${ROOT}/.admission-inbox/org-a/</Prefix></Filter>`), rule(upload)))).toBe(false);
+    expect(covered(config(rule(`<Filter><And><Prefix>${ROOT}/.admission-inbox/</Prefix><Tag><Key>k</Key><Value>v</Value></Tag></And></Filter>`), rule(upload)))).toBe(false);
+    expect(covered(config(rule(`<Filter><And><Prefix>${ROOT}/.admission-inbox/</Prefix><ObjectSizeGreaterThan>1</ObjectSizeGreaterThan></And></Filter>`), rule(upload)))).toBe(false);
+    // The exact rules present, plus an expiring rule over the bucket, the key root, canonical bytes or an unknown scope.
+    for (const f of ["<Filter></Filter>", "<Filter/>", "<Filter><Prefix></Prefix></Filter>", "", `<Filter><Prefix>${ROOT}/</Prefix></Filter>`,
+      `<Filter><Prefix>${ROOT}/org-a/</Prefix></Filter>`, `<Filter><Prefix>${ROOT}/.ledger/</Prefix></Filter>`, `<Filter><Tag><Key>k</Key><Value>v</Value></Tag></Filter>`, `<Filter><Prefix>9</Prefix></Filter>`])
+      for (const action of [ncv("30"), "<Expiration><Days>30</Days></Expiration>", "<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>"])
+        expect(covered(config(rule(inbox), rule(upload), rule(f, { ncv: action })))).toBe(false);
+    // The staging bucket's pre-erase shape: a bucket-wide 30-day noncurrent rule.
+    expect(covered(config(abortAll, `<Rule><ID>expire-noncurrent-versions</ID><Filter></Filter><Status>Enabled</Status>${ncv("30")}</Rule>`, rule(inbox), rule(upload)))).toBe(false);
   });
 
   test("the parser refuses what is not a lifecycle configuration, or a rule without a valid status", () => {

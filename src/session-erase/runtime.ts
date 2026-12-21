@@ -6,6 +6,7 @@ import { dbErrorSnapshot } from "../session-ingest/db-error-class.ts";
 import { DeliveryError } from "../session-ingest/vendor/delivery/delivery-contracts.ts";
 import { erasureReceipt, SessionEraseServiceError, type ArtifactKey, type EraseKey, type ErasureReceipt } from "./receipt.ts";
 import type { SessionEraseBytesResult } from "./selfhost-eraser.ts";
+import { INBOX_LIFECYCLE_EXPIRY_HOURS } from "./inbox-lifecycle.ts";
 
 export type SessionWriteGuard = <T>(tenant: { orgId: string; workspaceId: string }, sessions: readonly [string, string][], work: () => Promise<T>) => Promise<T>;
 export interface EraseStoreIdentity { bucket: string; keyRoot: string; storeRef: string; storageNamespaceSha256?: string }
@@ -364,7 +365,8 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       if (mode === "worker_transition") {
         // Legacy residual unverified (owner option 2): never completed; the bounded sweep is scheduled atomically.
         await ledger.recordUnverified(work, lease);
-        log({ event: "operator_session_erase_pass", outcome: "erased_unverified" });
+        log({ event: "operator_session_erase_pass", outcome: "erased_unverified",
+          ...(scoped ? { staged_copies_expire_within_hours: INBOX_LIFECYCLE_EXPIRY_HOURS } : {}) });
         return true;
       }
       log({ event: "operator_session_erase_pass", outcome: "verified" });
