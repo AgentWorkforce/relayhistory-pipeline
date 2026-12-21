@@ -421,13 +421,25 @@ async function writeGroup(
  * no session go to the origin's `_none/_origin` session. `index[g][l]` is the
  * input record at line l of group g.
  */
+/** A record's session identity, exactly as groupRecords groups it (a record without a session: the NO_SESSION pair). */
+export function recordSessionPair(record: Pick<PreparedDeliveryRecord, "source" | "session_id">): [string, string] {
+  const none = record.session_id === null || record.session_id === "";
+  return none ? [NO_SESSION_HARNESS, NO_SESSION_ID] : [record.source, record.session_id!];
+}
+
+/** The distinct session pairs of a batch in groupRecords' order, without building any group (no scrub, no lines). */
+export function sessionPairs(records: readonly Pick<PreparedDeliveryRecord, "source" | "session_id">[]): [string, string][] {
+  const map = new Map<string, [string, string]>();
+  for (const record of records) { const pair = recordSessionPair(record); map.set(JSON.stringify(pair), pair); }
+  return [...map.values()];
+}
+
 export function groupRecords(records: PreparedDeliveryRecord[], receivedAt: Date): { groups: Group[]; index: number[][] } {
   const map = new Map<string, { group: Group; index: number[] }>();
   const stamp = receivedAt.toISOString();
   records.forEach((record, i) => {
     const none = record.session_id === null || record.session_id === "";
-    const source = none ? NO_SESSION_HARNESS : record.source;
-    const sessionId = none ? NO_SESSION_ID : record.session_id!;
+    const [source, sessionId] = recordSessionPair(record);
     const key = JSON.stringify([source, sessionId]);
     const entry = map.get(key) ?? { group: { source, sessionId, lines: [], meta: [] }, index: [] };
     entry.group.lines.push(liveLine(fitForScrub(record), stamp));
