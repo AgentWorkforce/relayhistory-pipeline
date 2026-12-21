@@ -26,7 +26,9 @@ export function eraseRuntimeSettings(env: Record<string, string | undefined>, ap
   if ((api.enabled || bytes) && !enforced) throw Error(`96bulls: operator erase needs ${ERASE_FENCE_FLAG}=1`);
   if (scoped && !enforced) throw Error(`96bulls: ${ERASE_STAGES_FLAG}=scoped needs ${ERASE_FENCE_FLAG}=1`);
   // Staged copies processed after a pass are removed only by the re-verify sweeps of a worker-transition install.
-  if (scoped && bytes && !eraseRuntimeFlag(env, "SESSION_ERASE_WORKER_TRANSITION"))
+  // Scoped lifts the async and direct-upload refusals only for an install that runs the erase worker.
+  if (scoped && !bytes) throw Error(`96bulls: ${ERASE_STAGES_FLAG}=scoped needs ${ERASE_BYTES_FLAG}=1`);
+  if (scoped && !eraseRuntimeFlag(env, "SESSION_ERASE_WORKER_TRANSITION"))
     throw Error(`96bulls: ${ERASE_STAGES_FLAG}=scoped with ${ERASE_BYTES_FLAG}=1 needs SESSION_ERASE_WORKER_TRANSITION=1`);
   if (enforced && admission && !scoped) throw Error("96bulls: operator erase requires synchronous self-host admission");
   if (enforced && !scoped && env.HISTORY_UPLOAD_DIRECT && env.HISTORY_UPLOAD_DIRECT !== "off")

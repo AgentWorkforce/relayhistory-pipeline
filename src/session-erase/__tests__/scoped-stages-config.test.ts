@@ -29,6 +29,9 @@ describe("SESSION_ERASE_STAGES (flags.ts)", () => {
     // Bytes need the worker transition: only its re-verify sweeps remove copies processed after a pass.
     const { SESSION_ERASE_WORKER_TRANSITION: _t, ...noTransition } = scoped;
     expect(() => eraseRuntimeSettings(noTransition, { enabled: true }, {})).toThrow(/needs SESSION_ERASE_WORKER_TRANSITION=1/);
+    // Never without the erase worker: scoped alone would lift the refusals with nothing erasing staged copies.
+    const { SESSION_ERASE_BYTES_ENABLED: _b, ...noBytes } = scoped;
+    expect(() => eraseRuntimeSettings(noBytes, { enabled: true }, {})).toThrow(/SESSION_ERASE_STAGES=scoped needs SESSION_ERASE_BYTES_ENABLED=1/);
     // Still needs the fence, whatever else is set.
     expect(() => eraseRuntimeSettings({ SESSION_ERASE_STAGES: "scoped" }, { enabled: false })).toThrow(/SESSION_ERASE_STAGES=scoped needs SESSION_ERASE_FENCE_ENFORCED=1/);
     expect(() => eraseRuntimeSettings({ SESSION_ERASE_STAGES: "scoped", SESSION_ERASE_BYTES_ENABLED: "1" }, { enabled: false })).toThrow(/SESSION_ERASE_FENCE_ENFORCED=1/);
@@ -73,11 +76,11 @@ describe("SESSION_ERASE_STAGES on the S3 ledger (selfhost-config.ts)", () => {
     expect(selfhostIngestConfig(full)).toMatchObject({ eraseStagesScoped: true });
   });
 
-  test("the fence alone (no bytes) on s3 + async needs scoped stages too, and the default render is unchanged", async () => {
+  test("the fence alone (no bytes) on s3 + async stays refused, scoped or not, and the default render is unchanged", async () => {
     const { selfhostIngestConfig } = await import("../../session-ingest/selfhost-config.ts");
     const { SESSION_ERASE_BYTES_ENABLED: _b, ...apiOnly } = erase;
-    expect(selfhostIngestConfig({ ...enabled, ...apiOnly, SELFHOST_INGEST_ADMISSION: "async", INGEST_S3_ERASE_FENCE: "on", SESSION_ERASE_STAGES: "scoped" }))
-      .toMatchObject({ eraseFenceEnforced: true, eraseStagesScoped: true });
+    expect(() => selfhostIngestConfig({ ...enabled, ...apiOnly, SELFHOST_INGEST_ADMISSION: "async", INGEST_S3_ERASE_FENCE: "on", SESSION_ERASE_STAGES: "scoped" }))
+      .toThrow(/SESSION_ERASE_STAGES=scoped needs SESSION_ERASE_BYTES_ENABLED=1/);
     expect(() => selfhostIngestConfig({ ...enabled, ...apiOnly, SELFHOST_INGEST_ADMISSION: "async", INGEST_S3_ERASE_FENCE: "on" })).toThrow(/synchronous/);
     expect("eraseStagesScoped" in selfhostIngestConfig(enabled)).toBe(false);
     expect(selfhostIngestConfig({ ...enabled, SESSION_ERASE_STAGES: "global" })).toEqual(selfhostIngestConfig(enabled));
