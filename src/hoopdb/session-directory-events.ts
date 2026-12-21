@@ -490,7 +490,7 @@ async function taskTitleEventColumn(db: SqlExecutor): Promise<boolean> {
     throw new Error("directory_event_schema_unavailable");
   return rows[0].supported;
 }
-/** The same compatibility for migration 20261221010000. Asked only by a pass
+/** The same compatibility for migration 20261221140000. Asked only by a pass
  * that collected references, so a writer with WORK_GROUP_REFS_ENABLED off sends
  * exactly the statements it sent before. */
 async function workGroupRefsColumn(db: SqlExecutor): Promise<boolean> {

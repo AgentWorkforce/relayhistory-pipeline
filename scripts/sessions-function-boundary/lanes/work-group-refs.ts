@@ -1,13 +1,13 @@
-/** Work-group references (slot 20261221010000): the directory guard and the producer's reference reader. */
+/** Work-group references (slot 20261221140000): the directory guard and the producer's reference reader. */
 import { createHash } from "node:crypto";
 import type { LaneContext, LaneManifest } from "../types.ts";
 
-const MIGRATION = "supabase/migrations/20261221010000_work_group_refs.sql";
-const NAME = "upstream:20261221010000_work_group_refs.sql";
+const MIGRATION = "supabase/migrations/20261221140000_work_group_refs.sql";
+const NAME = "upstream:20261221140000_work_group_refs.sql";
 
 async function rollback(ctx: LaneContext): Promise<Record<string, string>> {
   const checksum = createHash("sha256").update(ctx.sql).digest("hex");
-  return { "supabase/rollbacks/20261221010000_work_group_refs.down.sql": [
+  return { "supabase/rollbacks/20261221140000_work_group_refs.down.sql": [
     "-- Generated work-group references rollback. Drops the reference reader, the guard and the column; the column holds",
     "-- only identifiers and event locators, rebuilt by the next flagged directory pass. Turn",
     "-- WORK_GROUPS_REF_TIERS_ENABLED off first: with it on and the reader gone, each producer tick fails its workspaces.",
@@ -35,7 +35,7 @@ async function rollback(ctx: LaneContext): Promise<Record<string, string>> {
 
 export const workGroupRefs: LaneManifest = {
   lane: "work-group-refs",
-  owner: "work-group references for coordinator workstreams (slot 20261221010000)",
+  owner: "work-group references for coordinator workstreams (slot 20261221140000)",
   migration: MIGRATION,
   prefixes: ["sessions.session_directory_work_group_refs_guard(", "sessions.work_groups_ref_rows_v1("],
   grantSources: [{ path: MIGRATION, roles: ["service_role"] }],

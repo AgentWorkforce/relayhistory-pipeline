@@ -48,7 +48,7 @@ but it applies to every source alike. It has two switches and a migration:
   locator of the earliest event naming it, never the text. Each event's first 65,536 characters are scanned, and a
   session keeps at most 256 references, the smallest by key, so the result does not depend on read order. The
   writer stores them in `session_directory.work_group_refs` only while that column exists (migration
-  `20261221010000_work_group_refs.sql`); with the flag off it sends exactly the statements it sent before. Index rows,
+  `20261221140000_work_group_refs.sql`); with the flag off it sends exactly the statements it sent before. Index rows,
   the canonical projection and every other directory column are unchanged.
 - The migration's guard clears the references whenever readiness is invalidated or the session is tombstoned, as
   it clears the task-title locator, and clears a value that is not exactly `{kind, value, event}` instead of failing

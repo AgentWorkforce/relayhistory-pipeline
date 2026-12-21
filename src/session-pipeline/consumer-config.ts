@@ -57,7 +57,7 @@
  *   WORK_GROUP_REFS_ENABLED                   enabled only: exactly "true" collects each session's
  *                                   task-ID and pull-request references into
  *                                   session_directory.work_group_refs once migration
- *                                   20261221010000 added it
+ *                                   20261221140000 added it
  *                                   (docs/session-intel-work-groups.md); default off.
  *   SEARCH_INDEX_PREREAD_ENABLED              enabled only: unset | "" | "false" is off;
  *                                   exactly "true" requests the search pre-read. The portable

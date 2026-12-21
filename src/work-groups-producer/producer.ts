@@ -153,7 +153,7 @@ const refValue = (kind: unknown, value: unknown): { refKind: RefRow["refKind"]; 
 };
 
 export interface SqlWorkGroupsProducerStoreOptions {
-  /** WORK_GROUPS_REF_TIERS_ENABLED=true: read the reference tiers' input (migration 20261221010000). */
+  /** WORK_GROUPS_REF_TIERS_ENABLED=true: read the reference tiers' input (migration 20261221140000). */
   refTiers?: boolean;
 }
 

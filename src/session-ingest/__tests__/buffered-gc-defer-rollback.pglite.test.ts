@@ -31,9 +31,9 @@ const OWNER_ERASE_DOWN = read("supabase/rollbacks/20261211001000_owner_session_e
 // 20261216060000 (share check) sits above it and comes off first.
 const SHARE_CHECK_STEP = "upstream:20261216060000_session_share_check.sql";
 const SHARE_CHECK_DOWN = read("supabase/rollbacks/20261216060000_session_share_check.down.sql");
-// 20261221010000 (work-group references) is the tip and comes off before the share check.
-const WORK_GROUP_REFS_STEP = "upstream:20261221010000_work_group_refs.sql";
-const WORK_GROUP_REFS_DOWN = read("supabase/rollbacks/20261221010000_work_group_refs.down.sql");
+// 20261221140000 (work-group references) is the tip and comes off before the share check.
+const WORK_GROUP_REFS_STEP = "upstream:20261221140000_work_group_refs.sql";
+const WORK_GROUP_REFS_DOWN = read("supabase/rollbacks/20261221140000_work_group_refs.down.sql");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
 const CLAIM = "sessions.ingest_buffer_gc_claim(jsonb)";
 const PREIMAGE = "897cf68a127dc331dfbf2170aae11a1405d515641349ae5ba30092bdc0fdfcfc";

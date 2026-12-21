@@ -13,10 +13,10 @@ import { sqlWorkGroupsProducerStore, suggestedRefGroups } from "../producer.ts";
 
 const root = join(import.meta.dir, "../../..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
-const FILE = "20261221010000_work_group_refs.sql";
+const FILE = "20261221140000_work_group_refs.sql";
 const STEP = `upstream:${FILE}`;
 const SHA = createHash("sha256").update(read(`supabase/migrations/${FILE}`)).digest("hex");
-const DOWN = read("supabase/rollbacks/20261221010000_work_group_refs.down.sql");
+const DOWN = read("supabase/rollbacks/20261221140000_work_group_refs.down.sql");
 const TASK_ID = "0b9c2f5e-7a41-4c3d-9e8f-1a2b3c4d5e6f";
 let db: PGlite;
 

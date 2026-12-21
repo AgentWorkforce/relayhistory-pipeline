@@ -795,7 +795,7 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "function sessions.session_share_check_for",
     sql: "SELECT to_regprocedure('sessions.session_share_check_for(text,text,text,timestamp with time zone)') IS NOT NULL AS applied",
   },
-  "upstream:20261221010000_work_group_refs.sql": {
+  "upstream:20261221140000_work_group_refs.sql": {
     evidence: "column sessions.session_directory.work_group_refs, its guard trigger and function sessions.work_groups_ref_rows_v1",
     sql: "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='work_group_refs' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('sessions.session_directory') AND tgname='session_directory_work_group_refs_guard') AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_ref_rows_v1(text,text,integer)') AND prosecdef) AS applied",
   },

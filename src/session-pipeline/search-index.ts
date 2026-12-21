@@ -136,7 +136,7 @@ export interface SearchIndexDeps {
   /**
    * WORK_GROUP_REFS_ENABLED=true only: each complete pass also collects the scope's work-group references
    * (hoopdb/work-group-refs.ts) and writes them to session_directory.work_group_refs, once migration
-   * 20261221010000 added that column. Absent or false: nothing is collected and the column is not written.
+   * 20261221140000 added that column. Absent or false: nothing is collected and the column is not written.
    * Index rows and every other directory column are unchanged either way.
    */
   workGroupRefs?: boolean;

@@ -1,4 +1,4 @@
--- Slot 20261221010000. Work-group references: the task IDs and pull requests a session's canonical events name,
+-- Slot 20261221140000. Work-group references: the task IDs and pull requests a session's canonical events name,
 -- each with the earliest event that names it (src/hoopdb/work-group-refs.ts). The directory writer fills
 -- session_directory.work_group_refs only on a pass with WORK_GROUP_REFS_ENABLED=true; the work-groups producer reads
 -- references at least two live sessions share through work_groups_ref_rows_v1, only with
