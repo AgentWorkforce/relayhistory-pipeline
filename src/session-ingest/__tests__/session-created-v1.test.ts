@@ -1,8 +1,12 @@
-/** session-created-v1.ts without a database: the flag and its no-op cases, the response classes and the backoff. */
+/** session-created-v1.ts without a database: the flag and its no-op cases, provenance, the response classes and the backoff. */
 import { describe, expect, test } from "bun:test";
+import type { CommitInput } from "../ledger.ts";
+import { sqlLedger } from "../ledger-sql.ts";
 import {
-  BACKOFF_CAP_S, MAX_ATTEMPTS, PAUSE_S, RETRY_AFTER_MAX_S, SESSION_CREATED_V1_PATH, backoffSeconds, classify, selfhostSessionCreatedV1, sessionCreatedV1Settings,
+  BACKOFF_CAP_S, MAX_ATTEMPTS, PAUSE_S, RETRY_AFTER_MAX_S, SESSION_CREATED_V1_PATH, admissionProvenance, backoffSeconds, classify, selfhostSessionCreatedV1,
+  sessionCreatedSource, sessionCreatedV1Settings, type AdmissionProvenance,
 } from "../session-created-v1.ts";
+import { TENANT } from "./support.ts";
 
 const SECRET = "staging-session-created-secret-0001";
 const ON = { SESSION_CREATED_V1_ENABLED: "true", SESSION_CREATED_V1_CONTROL_URL: "https://control.staging.test", SESSION_CREATED_V1_CONTROL_SECRET: SECRET };
@@ -56,6 +60,53 @@ describe("SESSION_CREATED_V1_ENABLED", () => {
     expect(l.lines.map((x) => x.fields.reason)).toEqual(["s3_ledger"]);
     // Off: nothing at all, on either ledger.
     expect(selfhostSessionCreatedV1({}, { run: async () => ({ rows: [] }), s3: false, log: l.log })).toBeUndefined();
+  });
+});
+
+/** A commit as both self-host admission paths hand it to the ledger, every client-controlled field saying live. */
+const COMMIT: CommitInput = { tenant: TENANT, originId: "live", batchId: "live-sync", batchDigest: "a".repeat(64), claimToken: "t",
+  sessions: [["claude", "sess-1"]], records: [], machineId: "m=srv_live" };
+
+describe("provenance", () => {
+  test("live only for an authenticated live-sync admission with no marker; anything else is unknown or its marker", () => {
+    const live: AdmissionProvenance = { route: "live_sync", authenticated: true };
+    expect(sessionCreatedSource(live)).toBe("live");
+    expect(sessionCreatedSource({ ...live, authenticated: false })).toBe("unknown");
+    expect(sessionCreatedSource({ route: "history_export", authenticated: true })).toBe("unknown");
+    expect(sessionCreatedSource({ route: "unrecorded", authenticated: true })).toBe("unknown");
+    for (const marker of ["replay", "reconstruction", "legacy_replay"] as const) {
+      expect(sessionCreatedSource({ ...live, marker })).toBe(marker);
+      expect(sessionCreatedSource({ route: "history_export", authenticated: true, marker })).toBe(marker);
+    }
+    // Missing or malformed evidence is ambiguous: unknown, never live.
+    expect(sessionCreatedSource(undefined)).toBe("unknown");
+    for (const bad of [null, "live", { route: "LIVE_SYNC", authenticated: true }, { route: "live_sync", authenticated: "true" }, { route: "live_sync" },
+      { ...live, marker: "backfill" }, { ...live, marker: "live" }, { ...live, marker: null }])
+      expect(sessionCreatedSource(bad as never)).toBe("unknown");
+  });
+
+  test("no admission path can prove live today: whatever the commit carries, its provenance is unrecorded", () => {
+    expect(admissionProvenance(COMMIT)).toEqual({ route: "unrecorded", authenticated: true });
+    expect(sessionCreatedSource(admissionProvenance(COMMIT))).toBe("unknown");
+  });
+
+  test("the producer as deployed sends unknown on every commit and says so once", async () => {
+    const l = logger();
+    const p = selfhostSessionCreatedV1(ON, { run: async () => ({ rows: [] }), s3: false, log: l.log, seams: { start: false } })!;
+    expect(p.commit.source(COMMIT)).toBe("unknown");
+    expect(l.lines.filter((x) => x.fields.reason === "provenance_unproven")).toHaveLength(1);
+    await p.close();
+  });
+
+  test("the ledger fails closed: a throwing or malformed source is sent as unknown", async () => {
+    for (const source of [() => { throw new Error("no evidence"); }, () => "Live", () => undefined, () => "live " ] as never[]) {
+      const sent: unknown[] = [];
+      const ledger = sqlLedger(async (_text, params) => { sent.push(JSON.parse(String(params[0]))); return { rows: [{ result: { rearmed: 0, invalidated: false, sessionCreated: { minted: 0 } } }] }; },
+        { acceptanceMode: "canonical", sessionCreated: { source } });
+      await ledger.commit(COMMIT).catch(() => {});
+      expect(sent).toHaveLength(1);
+      expect((sent[0] as { sessionCreated: unknown }).sessionCreated).toEqual({ source: "unknown" });
+    }
   });
 });
 

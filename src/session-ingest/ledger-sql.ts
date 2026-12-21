@@ -37,10 +37,28 @@ import {
 
 export type SqlRun = (text: string, params: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>;
 
-/** sqlLedger's session.created.v1 minting option (session-created-v1.ts). Only `live` is ever passed today. */
+/** session.created.v1 provenance (docs/design/session-created-v1.md wire contract). Only `live` can mint. */
+export type SessionCreatedSource = "live" | "replay" | "reconstruction" | "legacy_replay" | "unknown";
+const SESSION_CREATED_SOURCES: ReadonlySet<unknown> = new Set<SessionCreatedSource>(["live", "replay", "reconstruction", "legacy_replay", "unknown"]);
+
+/** sqlLedger's session.created.v1 minting option (session-created-v1.ts). */
 export interface SqlSessionCreated {
-  source: "live";
+  /**
+   * This commit's provenance, derived per admission (session-created-v1.ts sessionCreatedSource). Fails closed: a
+   * throw, or anything that is not a SessionCreatedSource, is sent as `unknown`, which records the prior-seen
+   * fence and mints nothing.
+   */
+  source: (input: CommitInput) => SessionCreatedSource;
   minted?: (count: number) => void;
+}
+
+function commitSource(option: SqlSessionCreated, input: CommitInput): SessionCreatedSource {
+  try {
+    const source: unknown = option.source(input);
+    return SESSION_CREATED_SOURCES.has(source) ? source as SessionCreatedSource : "unknown";
+  } catch {
+    return "unknown";
+  }
 }
 
 const SQLSTATE = /^[0-9A-Z]{5}$/;
@@ -310,8 +328,9 @@ export function sqlLedger(run: SqlRun, options: { acceptanceMode?: IngestAccepta
   /**
    * SESSION_CREATED_V1_ENABLED=true (session-created-v1.ts; self-host, canonical acceptance only): every commit goes
    * through the 20261221120000 minting entry, which runs the unchanged ingest_commit_batch and, in the same
-   * transaction, mints the session.created.v1 delivery intents. `minted` hears how many (never awaited, must not
-   * throw). Absent: ingest_commit_batch exactly as before.
+   * transaction, records the prior-seen fences and, only for a commit whose `source` is `live`, mints the
+   * session.created.v1 delivery intents. `minted` hears how many (never awaited, must not throw). Absent:
+   * ingest_commit_batch exactly as before.
    */
   sessionCreated?: SqlSessionCreated } = {}): Ledger {
   if(options.claimLockWaitMs!==undefined&&(!Number.isSafeInteger(options.claimLockWaitMs)||options.claimLockWaitMs<CLAIM_LOCK_WAIT_MS_MIN||options.claimLockWaitMs>CLAIM_LOCK_WAIT_MS_MAX))throw new LedgerUnavailableError("ledger_claim_lock_wait_invalid");
@@ -439,7 +458,7 @@ export function sqlLedger(run: SqlRun, options: { acceptanceMode?: IngestAccepta
     },
     async commit(input: CommitInput): Promise<CommitResult> {
       const r = (sessionCreated
-        ? await call(run, "ingest_commit_batch_session_created_v1", { ...input, sessionCreated: { source: sessionCreated.source } })
+        ? await call(run, "ingest_commit_batch_session_created_v1", { ...input, sessionCreated: { source: commitSource(sessionCreated, input) } })
         : await call(run, "ingest_commit_batch", input)) as Record<string, unknown>;
       if (sessionCreated) {
         const minted = (r.sessionCreated as { minted?: unknown } | undefined)?.minted;

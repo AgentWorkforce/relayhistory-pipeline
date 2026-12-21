@@ -31,12 +31,23 @@
  * refused (fetch redirect: "error"). A gap of RECONCILE_GAP_S between two claims (every sender off: a disabled
  * era) retires every pending intent for reconciliation instead of sending it on restart.
  *
+ * Provenance (sessionCreatedSource below): `source` is derived per commit from what the server itself recorded about
+ * the admission, never from the batch. Only an authenticated admission on a live-sync route, with no replay,
+ * reconstruction or legacy marker, is `live`; the database adds the prior-seen fence (a session seen before, on
+ * any path or while disabled, never mints). Anything else is `unknown`: the fence is recorded and nothing is
+ * minted, so the session stays private. TODAY NO PATH CAN PROVE LIVE: both self-host admission paths accept
+ * /v1/delivery/batches and /v1/turns/batches, a history export that carries live sync, a new origin's backlog, a
+ * reinstall's re-export and legacy replays in identical bytes, and the commit carries no server-recorded route. So
+ * every admission is `unknown` and, enabled, the producer records fences and mints nothing. What would let a path
+ * prove live: docs/session-created-v1-producer.md, "Provenance".
+ *
  * Fenced off, never minting: the S3 ledger (INGEST_LEDGER=s3: no SQL transaction to bind the intent to; a warning
  * says so) and every hosted path (the Worker's tenant ids are not Control ids; it never imports this file).
  */
 import { log } from "../shared/log.ts";
 import { assertDestinationUrl, destinationPolicy } from "../shared/destination-url.ts";
-import type { SqlRun, SqlSessionCreated } from "./ledger-sql.ts";
+import type { SessionCreatedSource, SqlRun, SqlSessionCreated } from "./ledger-sql.ts";
+import type { CommitInput } from "./ledger.ts";
 
 export const SESSION_CREATED_V1_ENABLED_VAR = "SESSION_CREATED_V1_ENABLED";
 export const SESSION_CREATED_V1_CONTROL_URL_VAR = "SESSION_CREATED_V1_CONTROL_URL";
@@ -341,9 +352,55 @@ export interface SelfhostSessionCreatedV1 {
   close(): Promise<void>;
 }
 
+/**
+ * What the server itself recorded about how one admission arrived. Never a field, header or claim taken from the
+ * batch: a replaying, re-exporting or backfilling client can send exactly the bytes a live one does.
+ */
+export interface AdmissionProvenance {
+  /**
+   * The server's own admission route, recorded at acceptance and carried with the admission to its commit (on the
+   * async path that means inside the server-written inbox object, not the client's body).
+   * - `live_sync`: a route that accepts only sessions as they start. No such admission route exists yet.
+   * - `history_export`: /v1/delivery/batches and /v1/turns/batches, which carry live sync, a new origin's backlog,
+   *   re-exports and legacy replays alike.
+   * - `unrecorded`: the commit carries no route.
+   */
+  route: "live_sync" | "history_export" | "unrecorded";
+  authenticated: boolean;
+  /** A non-live marker the server knows for this admission (a recovery or re-export route, a reconstruction job). */
+  marker?: "replay" | "reconstruction" | "legacy_replay";
+}
+
+const NON_LIVE_MARKERS: ReadonlySet<unknown> = new Set(["replay", "reconstruction", "legacy_replay"]);
+
+/**
+ * The wire `source` for one admission. `live` only for an authenticated live-sync admission with no marker; a
+ * known marker is reported as itself; anything missing, malformed or ambiguous is `unknown`. Never-seen-before is
+ * the database's half (the prior-seen fence in sessions.ingest_commit_batch_session_created_v1), not this one's.
+ */
+export function sessionCreatedSource(p: AdmissionProvenance | undefined): SessionCreatedSource {
+  if (!p || typeof p !== "object") return "unknown";
+  if (p.marker !== undefined) return NON_LIVE_MARKERS.has(p.marker) ? p.marker : "unknown";
+  return p.route === "live_sync" && p.authenticated === true ? "live" : "unknown";
+}
+
+/**
+ * The provenance both self-host SQL admission paths can prove for a commit today. The synchronous request path
+ * and the async consumer both reach the ledger with a CommitInput, which records no admission route, so this is
+ * `unrecorded` and every commit is `unknown`. When a live-sync route exists, the route it recorded is read here.
+ */
+export function admissionProvenance(_input: CommitInput): AdmissionProvenance {
+  return { route: "unrecorded", authenticated: true };
+}
+
 /** Test seams for selfhostIngestRuntime (SelfhostRuntimeOptions.sessionCreatedV1); production passes none. */
 export interface SessionCreatedV1Seams {
   env?: NodeJS.ProcessEnv;
+  /**
+   * Tests only: stands in for the live-sync admission route that does not exist yet, so the minting, outbox and
+   * race machinery can be exercised. Production passes none and gets admissionProvenance (always `unknown`).
+   */
+  provenance?: (input: CommitInput) => AdmissionProvenance;
   fetch?: Fetch;
   /** false: build the sender but do not start its loop (a test drives pass()). */
   start?: boolean;
@@ -369,6 +426,10 @@ export function selfhostSessionCreatedV1(env: NodeJS.ProcessEnv, deps: { run: Sq
     ...(deps.seams?.fetch ? { fetch: deps.seams.fetch } : {}), ...(deps.seams?.random ? { random: deps.seams.random } : {}) });
   deps.seams?.onSender?.(sender);
   if (deps.seams?.start !== false) sender.start();
+  const provenance = deps.seams?.provenance ?? admissionProvenance;
   logger.info("session.created.v1 producer on", { route: "ingest.session_created_v1", state: "on" });
-  return { commit: { source: "live", minted: () => sender.wake() }, sender, close: () => sender.stop() };
+  if (!deps.seams?.provenance)
+    logger.warn("session.created.v1: no admission path can prove live provenance yet; every admission is source unknown, records its prior-seen fence and mints nothing",
+      { route: "ingest.session_created_v1", state: "on", reason: "provenance_unproven" });
+  return { commit: { source: (input) => sessionCreatedSource(provenance(input)), minted: () => sender.wake() }, sender, close: () => sender.stop() };
 }

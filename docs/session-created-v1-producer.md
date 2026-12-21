@@ -96,14 +96,48 @@ user's batch on the minting origin, or an alias binding suppresses the intent (`
 a race with another user's commit that was still in flight when the intent was minted. What remains (an erase or
 a second creator landing between the claim and the POST) is Control's to fence, as the RFC says.
 
+## Provenance: nothing mints today
+
+`source` is derived per commit (`sessionCreatedSource` in `session-created-v1.ts`) from what the server itself
+recorded about the admission, never from the batch. Only an authenticated admission on a live-sync route, with no
+replay, reconstruction or legacy marker, is `live`. Never-seen-before is the database's half: the prior-seen
+fence in the minting entry. Missing or ambiguous evidence is `unknown`. An unknown commit records its prior-seen
+fence and mints nothing, so the session stays private, and Control treats `unknown` as ineligible anyway. A
+source callback that throws or returns anything else is sent as `unknown` (`ledger-sql.ts`, fail closed).
+
+**No admission path can prove live today, so every admission is `unknown`.** Enabled, the producer records
+fences and mints nothing, and it logs `provenance_unproven` once at start. The reason: both self-host paths
+accept `/v1/delivery/batches` and `/v1/turns/batches`. That is a history export, which carries live sync, a new
+origin's backlog, a reinstall's re-export and legacy replays in identical bytes. Every field in it (`job_id`,
+`instance_id`, payloads, record `source`) is the client's word. And the `CommitInput` both paths hand the ledger
+records no admission route.
+
+What would let a path prove live:
+
+1. A dedicated live-sync admission route, or a server-minted capability on the existing route. It accepts only
+   sessions as they start, never history. The client side must make that true: a backlog, a re-export or a
+   recovery must never use it.
+2. The server records that route at acceptance and carries it to the commit. On the sync path that is the request
+   context. On the async path it goes inside the server-written inbox object, not the client's body, so the consumer
+   reads the server's record. `admissionProvenance(input)` then returns `{ route: "live_sync", authenticated: true }`
+   for exactly those commits.
+3. The prior-seen fence (already in place) keeps anything seen before off, on any path or while disabled.
+
+Until then, the tests drive minting through a test-only stand-in for that route (`SessionCreatedV1Seams.provenance`),
+which production never passes. The negative tests run with production provenance on every path, and none mints
+a live intent: a fresh first upload (even one whose client fields claim live), replays, backfill,
+reconstruction and legacy replay, a new origin's backlog, and re-upload after an erase or a deselection. Each of
+those fences then holds once a live route exists.
+
 ## Admission paths
 
-- **Emitting:** the self-host SQL ledger, on both admission paths. These are the synchronous request path
+- **Minting entry (records fences on both paths; mints only for a live source, which no path has yet):** the
+  self-host SQL ledger, on both admission paths. These are the synchronous request path
   (`SELFHOST_INGEST_ADMISSION=sync|drain`) and the async consumer (`async`, including upload-inbox promotion).
-  Both commit through the one ledger built in `selfhostIngestRuntime`, so both mint in the same transaction. The
-  hook is the ledger's commit call, so `deliver.ts` and the admission consumer are unchanged. The optional session
+  Both commit through the one ledger built in `selfhostIngestRuntime`, so both would mint in the same transaction.
+  The hook is the ledger's commit call, so `deliver.ts` and the admission consumer are unchanged. The optional session
   serialization (`SELFHOST_ADMISSION_SERIALIZE_SESSIONS`) and the live-sync manifest hints only order or announce
-  work. Neither is a witness, and neither carries an intent.
+  work. Neither is a witness, and neither carries an intent or provenance.
 - **Fenced off (no emission):**
   - `INGEST_LEDGER=s3`: no SQL transaction to bind an intent to. Enabled there, the producer logs `s3_ledger` and
     builds nothing. TODO in `session-created-v1.ts`.
@@ -133,10 +167,8 @@ first. The migration adopts it (`IF NOT EXISTS`) instead of building it under a 
 - A privacy review of the digest tombstone.
 - `session_index` alias checks only see aliases that exist at commit time, and the canonical-side check only
   sees live rows.
-- Provenance is server-side only. The upload carries no trusted live/backlog marker, so a new origin, first
-  seen after the cutover, that uploads an old local backlog would mint for those sessions. A pre-cutover origin
-  never mints. Before activation, either the client sends trustworthy provenance or Control treats this as a
-  known limit.
+- A live-sync admission route, so that some path can prove live (see Provenance). Until one exists the
+  producer mints nothing.
 - The tombstone digests are unkeyed sha256: anyone who knows a session id can confirm its tombstone. The RFC
   asks for a privacy-reviewed keyed tombstone. A key would be a new secret, which this change does not
   provision.

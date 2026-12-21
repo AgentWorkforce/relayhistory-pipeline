@@ -57,7 +57,9 @@ describe.skipIf(!url)("20261221120000 session.created.v1 minting under concurren
     const runtime = selfhostIngestRuntime(
       { keyRoot: "96bulls", maxPerUser: 64, maxPerOrg: 256 },
       { run, store, verify: async () => { throw new Error("unused"); }, ready: async () => true, close: async () => {} },
-      { startConsumer: false, log: quiet, sessionCreatedV1: { env: env ?? {}, start: false, fetch: async () => new Response("{}") } },
+      { startConsumer: false, log: quiet, sessionCreatedV1: { env: env ?? {}, start: false, fetch: async () => new Response("{}"),
+        // Stands in for the live-sync route that does not exist yet, so the races exercise minting (session-created-v1.ts).
+        provenance: () => ({ route: "live_sync", authenticated: true }) } },
     );
     runtimes.push(runtime);
     return async (records: { record_id: string; session_id: string }[], origin: string, batchId: string, who: Partial<typeof TENANT> = {}) => {

@@ -22,7 +22,7 @@ import { LedgerUnavailableError } from "../ledger.ts";
 import { selfhostAdmissionSettings } from "../selfhost-config.ts";
 import type { SelfhostAdmissionConsumer } from "../selfhost-admission.ts";
 import { selfhostIngestRuntime } from "../selfhost-server.ts";
-import { MAX_ATTEMPTS, SESSION_CREATED_V1_PATH, type SessionCreatedV1Sender } from "../session-created-v1.ts";
+import { MAX_ATTEMPTS, SESSION_CREATED_V1_PATH, type AdmissionProvenance, type SessionCreatedV1Sender } from "../session-created-v1.ts";
 import { deliveryAccount } from "../vendor/delivery/prepare.ts";
 import { TENANT, batch, record, scratchStore } from "./support.ts";
 import { migrationFiles } from "./pglite-schema.ts";
@@ -55,7 +55,7 @@ afterEach(async () => { for (const f of cleanups.splice(0).reverse()) await f();
 type Path = "direct" | "async" | "async-serialized";
 const PATHS: readonly Path[] = ["direct", "async", "async-serialized"];
 
-interface Db { db: PGlite; run: SqlRun; texts: string[]; failNext: (match: string) => void; forceSource: (source: string | undefined) => void }
+interface Db { db: PGlite; run: SqlRun; texts: string[]; /** The `sessionCreated` sent with each minting call, in order. */ sources: string[]; failNext: (match: string) => void; forceSource: (source: string | undefined) => void }
 
 /** Every migration (or up to and excluding ours with `beforeOurs`) and the ingest role; `run` is SET ROLE, serialized. */
 async function database(opts: { witness?: boolean; cutover?: boolean; beforeOurs?: (db: PGlite) => Promise<void> } = {}): Promise<Db> {
@@ -73,10 +73,15 @@ async function database(opts: { witness?: boolean; cutover?: boolean; beforeOurs
   if (opts.cutover !== false) await db.query("SELECT sessions.session_created_v1_cutover()");
   let chain: Promise<unknown> = Promise.resolve();
   const texts: string[] = [];
+  const sources: string[] = [];
   let fail: string | undefined;
   let source: string | undefined;
   const run: SqlRun = (text, given) => {
     texts.push(text);
+    if (text.includes("ingest_commit_batch_session_created_v1")) {
+      const sent = (JSON.parse(String(given[0])) as { sessionCreated?: { source?: unknown } }).sessionCreated?.source;
+      sources.push(String(sent));
+    }
     // A provenance other than live, as a replay / reconstruction / legacy writer would pass it to the minting entry.
     const params = source && text.includes("ingest_commit_batch_session_created_v1")
       ? [String(given[0]).replace('"sessionCreated":{"source":"live"}', `"sessionCreated":{"source":"${source}"}`)] : given;
@@ -95,7 +100,7 @@ async function database(opts: { witness?: boolean; cutover?: boolean; beforeOurs
     chain = next.catch(() => {});
     return next;
   };
-  return { db, run, texts, failNext: (m) => { fail = m; }, forceSource: (v) => { source = v; } };
+  return { db, run, texts, sources, failNext: (m) => { fail = m; }, forceSource: (v) => { source = v; } };
 }
 
 interface Sent { url: string; headers: Record<string, string>; body: string; redirect: RequestRedirect | undefined }
@@ -121,8 +126,15 @@ interface Edge {
   close: () => Promise<void>;
 }
 
+/**
+ * Stands in for the live-sync admission route that does not exist yet (SessionCreatedV1Seams.provenance), so the
+ * minting and outbox machinery can be exercised. `production` is what a deployment gets: no seam, always unknown.
+ */
+type Provenance = "live-stand-in" | "production";
+const LIVE_STAND_IN = (): AdmissionProvenance => ({ route: "live_sync", authenticated: true });
+
 /** The self-host runtime over `d` and `store`, on `path`, with the producer configured by `env` (undefined: off). */
-function edge(d: Db, store: ObjectStore, path: Path, env: NodeJS.ProcessEnv | undefined, ctl: ReturnType<typeof control>): Edge {
+function edge(d: Db, store: ObjectStore, path: Path, env: NodeJS.ProcessEnv | undefined, ctl: ReturnType<typeof control>, provenance: Provenance = "live-stand-in"): Edge {
   let consumer: SelfhostAdmissionConsumer | undefined;
   let sender: SessionCreatedV1Sender | undefined;
   const quiet = { info: () => {}, warn: () => {}, error: () => {} };
@@ -132,7 +144,8 @@ function edge(d: Db, store: ObjectStore, path: Path, env: NodeJS.ProcessEnv | un
     { keyRoot: "96bulls", maxPerUser: 8, maxPerOrg: 32, ...(admission ? { admission } : {}) },
     { run: d.run, store, verify: async () => { throw new Error("unused"); }, ready: async () => true, close: async () => {} },
     { startConsumer: false, onConsumer: (c) => { consumer = c; }, log: quiet,
-      sessionCreatedV1: { env: env ?? {}, fetch: ctl.fetch, start: false, onSender: (s) => { sender = s; }, random: () => 0.5 } },
+      sessionCreatedV1: { env: env ?? {}, fetch: ctl.fetch, start: false, onSender: (s) => { sender = s; }, random: () => 0.5,
+        ...(provenance === "live-stand-in" ? { provenance: LIVE_STAND_IN } : {}) } },
   );
   let closed = false;
   const close = async () => { if (!closed) { closed = true; await runtime.close(); } };
@@ -149,12 +162,12 @@ function edge(d: Db, store: ObjectStore, path: Path, env: NodeJS.ProcessEnv | un
   return { path, post, drain, sender: () => sender, close };
 }
 
-async function fixture(path: Path, opts: Parameters<typeof database>[0] & { env?: NodeJS.ProcessEnv | null } = {}) {
+async function fixture(path: Path, opts: Parameters<typeof database>[0] & { env?: NodeJS.ProcessEnv | null; provenance?: Provenance } = {}) {
   const d = await database(opts);
   const fs = scratchStore();
   cleanups.push(fs.done);
   const ctl = control();
-  const e = edge(d, fs.store, path, opts.env === null ? undefined : opts.env ?? ENABLED, ctl);
+  const e = edge(d, fs.store, path, opts.env === null ? undefined : opts.env ?? ENABLED, ctl, opts.provenance);
   const rows = async () => (await d.db.query<Record<string, unknown>>("SELECT * FROM sessions.session_created_v1_intents ORDER BY created_at, event_id")).rows;
   const seen = async () => (await d.db.query<{ id_digest: string; key_digest: string; ambiguous: boolean; provenance: string }>("SELECT * FROM sessions.session_created_v1_seen ORDER BY id_digest")).rows;
   const idDigest = async (session: string) => ((await d.db.query<{ d: string }>("SELECT sessions.session_created_v1_id_digest($1) AS d", [session])).rows[0]!.d);
@@ -166,7 +179,7 @@ async function fixture(path: Path, opts: Parameters<typeof database>[0] & { env?
     await via.drain();
   };
   const pass = async (via: Edge = e) => via.sender()!.pass();
-  return { ...d, store: fs.store, ctl, e, rows, seen, idDigest, upload, pass, edgeOn: (p: Path, env: NodeJS.ProcessEnv | undefined) => edge(d, fs.store, p, env, ctl) };
+  return { ...d, store: fs.store, ctl, e, rows, seen, idDigest, upload, pass, edgeOn: (p: Path, env: NodeJS.ProcessEnv | undefined, prov?: Provenance) => edge(d, fs.store, p, env, ctl, prov ?? opts.provenance) };
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -550,6 +563,98 @@ describe("Control's answers", () => {
   });
 });
 
+/**
+ * Provenance as deployed: no seam, so the producer derives `source` from what the server recorded, which today is
+ * nothing (session-created-v1.ts admissionProvenance). Every admission is `unknown` and none mints live, on every
+ * path, whatever the client claims. The fences are still kept, so a later live route cannot upgrade them either.
+ */
+describe.each(PATHS)("%s admission path, production provenance: no live intent", (path) => {
+  /** Nothing minted, nothing sent, and every minting call carried `unknown`. */
+  async function noLive(f: Awaited<ReturnType<typeof fixture>>) {
+    expect(await f.rows()).toHaveLength(0);
+    expect(f.sources.length).toBeGreaterThan(0);
+    expect(new Set(f.sources)).toEqual(new Set(["unknown"]));
+    expect(await f.pass()).toMatchObject({ claimed: 0, delivered: 0 });
+    expect(f.ctl.sent).toHaveLength(0);
+  }
+
+  test("a fresh first upload, even one whose client-controlled fields say live, is source unknown: fenced, never minted", async () => {
+    const f = await fixture(path, { provenance: "production" });
+    await f.upload([{ record_id: "f1", session_id: "sess-fresh" }]);
+    // Nothing the client sends is provenance: job, instance, destination and payload all claiming live change nothing.
+    await f.upload([{ record_id: "f2", session_id: "sess-claims-live", payload: { text: "hi", ts_ms: Date.now(), source: "live", live: true } }],
+      { batch_id: "b-claims", job_id: "live-sync", instance_id: "live", destination_id: "live" });
+    await noLive(f);
+    expect(await f.seen()).toHaveLength(2);
+  });
+
+  test("replay: the same batch again, a re-sent history at old revisions and a later revision never mint", async () => {
+    const f = await fixture(path, { provenance: "production" });
+    await f.upload([{ record_id: "r1", session_id: "sess-replay" }, { record_id: "r2", session_id: "sess-replay" }]);
+    await f.upload([{ record_id: "r1", session_id: "sess-replay" }, { record_id: "r2", session_id: "sess-replay" }]); // the identical batch
+    await f.upload([{ record_id: "r1", session_id: "sess-replay" }], { batch_id: "b-resend" }); // an old Desktop re-sending history
+    await f.upload([{ record_id: "r1", session_id: "sess-replay", revision: 2 }], { batch_id: "b-rev2" });
+    await noLive(f);
+  });
+
+  test("backfill, reconstruction and legacy replay never mint, whatever writer or source they come through", async () => {
+    const f = await fixture(path, { provenance: "production" });
+    // A bulk backfill of never-seen sessions with old timestamps, as one history export.
+    await f.upload(Array.from({ length: 5 }, (_, i) => ({ record_id: `bf-${i}`, session_id: `sess-backfill-${i}`, payload: { text: "old", ts_ms: 1_600_000_000_000 + i } })),
+      { batch_id: "b-backfill", job_id: "backfill" });
+    // Reconstruction / legacy writers outside the request path: the seen trigger fences them.
+    await f.db.query(`INSERT INTO sessions.ingest_record_revisions (org_id, workspace_id, origin_id, record_id, revision, revision_id, digest, user_id, source, session_id)
+      VALUES ($1, $2, 'origin-legacy', 'leg-1', 1, 'leg-1:r1', repeat('b', 64), $3, 'claude', 'sess-legacy')`, [TENANT.orgId, TENANT.workspaceId, TENANT.userId]);
+    await f.upload([{ record_id: "leg-2", session_id: "sess-legacy" }], { batch_id: "b-legacy" });
+    // The database half: an explicit non-live source never mints a fresh session either.
+    for (const source of ["replay", "reconstruction", "legacy_replay"]) {
+      f.forceSource(source);
+      await f.upload([{ record_id: `${source}-1`, session_id: `sess-forced-${source}` }], { batch_id: `b-forced-${source}` });
+      f.forceSource(undefined);
+    }
+    expect(await f.rows()).toHaveLength(0);
+    expect(await f.pass()).toMatchObject({ claimed: 0 });
+    expect(f.ctl.sent).toHaveLength(0);
+  });
+
+  test("a new origin's backlog: a second machine's never-seen history mints nothing, now or once a live route exists", async () => {
+    const f = await fixture(path, { provenance: "production" });
+    await f.upload([{ record_id: "a1", session_id: "sess-machine-a" }]);
+    // A new machine joins and exports its whole history: sessions the server has never seen, all at once.
+    await f.upload(Array.from({ length: 4 }, (_, i) => ({ record_id: `nb-${i}`, session_id: `sess-new-origin-${i}`, payload: { text: "backlog", ts_ms: 1_700_000_000_000 + i } })),
+      { batch_id: "b-new-origin", origin_id: "origin-new" });
+    await noLive(f);
+    // Those fences hold: the same sessions later reaching a live route are prior-seen, so they still never mint.
+    const live = f.edgeOn(path, ENABLED, "live-stand-in");
+    for (let i = 0; i < 4; i++) await f.upload([{ record_id: `nb-${i}-live`, session_id: `sess-new-origin-${i}` }], { batch_id: `b-nb-live-${i}`, origin_id: "origin-new" }, {}, live);
+    expect(await f.rows()).toHaveLength(0);
+    await live.close();
+  });
+
+  test("re-upload after erase: a deselected-then-re-enabled session and an erased one never mint", async () => {
+    const f = await fixture(path, { provenance: "production" });
+    await f.upload([{ record_id: "d1", session_id: "sess-deselected" }]);
+    await f.db.query("INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1, $2, $3, 'origin-1', 'claude', 'sess-deselected')", [TENANT.orgId, TENANT.workspaceId, TENANT.userId]);
+    await f.db.query("DELETE FROM sessions.upload_deletions");
+    await f.upload([{ record_id: "d2", session_id: "sess-deselected" }], { batch_id: "b-d2", origin_id: "origin-2" });
+    // An erasure fence: whatever the ingest answers the re-upload, nothing is minted for it.
+    await f.upload([{ record_id: "e1", session_id: "sess-erased" }], { batch_id: "b-e1" });
+    await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'sess-erased')", [TENANT.orgId, TENANT.workspaceId]);
+    const again = await batch([record({ record_id: "e2", session_id: "sess-erased", origin_id: "origin-3" })], { batch_id: "b-e2", origin_id: "origin-3", account_id: await deliveryAccount(TENANT) });
+    await f.e.post(again);
+    await f.e.drain();
+    await noLive(f);
+    // Not even once a live route exists: the erased and the re-enabled ids stay prior-seen.
+    const live = f.edgeOn(path, ENABLED, "live-stand-in");
+    await f.upload([{ record_id: "d3", session_id: "sess-deselected" }], { batch_id: "b-d3", origin_id: "origin-4" }, {}, live);
+    const late = await batch([record({ record_id: "e3", session_id: "sess-erased", origin_id: "origin-4" })], { batch_id: "b-e3", origin_id: "origin-4", account_id: await deliveryAccount(TENANT) });
+    await live.post(late);
+    await live.drain();
+    expect(await f.rows()).toHaveLength(0);
+    await live.close();
+  });
+});
+
 describe("fenced off", () => {
   test("off by default: the plain commit runs, no producer is built, and nothing is minted", async () => {
     const f = await fixture("direct", { env: null });
@@ -561,7 +666,7 @@ describe("fenced off", () => {
   });
 
   test("only canonical acceptance mints: a buffered (staged ACK) ledger refuses the option", () => {
-    expect(() => sqlLedger(async () => ({ rows: [] }), { acceptanceMode: "buffered", expectedGeneration: "a".repeat(64), sessionCreated: { source: "live" } }))
+    expect(() => sqlLedger(async () => ({ rows: [] }), { acceptanceMode: "buffered", expectedGeneration: "a".repeat(64), sessionCreated: { source: () => "live" } }))
       .toThrow(LedgerUnavailableError);
   });
 
