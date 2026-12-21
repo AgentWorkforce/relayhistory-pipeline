@@ -527,9 +527,12 @@ export class LiveTail {
   }
 }
 
-/** What a head holds beyond the tail's copy of that manifest (all of it for a source the tail has not read). */
+/**
+ * What taking a head adds to what the tail holds: nothing if it is the tail's own copy, otherwise all of it, as a
+ * newly parsed (or cached, or shared) manifest and the tail's old one are both reachable until the tail swaps.
+ */
 const manifestGrowth = (head: Head, known?: Source) =>
-  Math.max(0, head.manifest.raw.chunks.length - (known?.manifest.raw.chunks.length ?? 0)) * LIVE_MANIFEST_ENTRY_BYTES;
+  head.manifest === known?.manifest ? 0 : head.manifest.raw.chunks.length * LIVE_MANIFEST_ENTRY_BYTES;
 const hiddenKey = (r: RelayhistoryStreamRecord) => JSON.stringify([r.origin_id, r.record_id, String(r.revision)]);
 function trim(source: Source): boolean {
   const had = source.window.length;

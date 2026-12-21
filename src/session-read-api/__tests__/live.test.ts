@@ -407,6 +407,38 @@ describe("LiveTail", () => {
     }
   });
 
+  test("a replaced manifest is charged whole until the tail swaps to it, even for a one-chunk append", async () => {
+    const f = await fixture();
+    for (let i = 0; i < 300; i++) await f.put(`r${i}`, "t"); // a long manifest
+    await f.index();
+    const { tail } = await opened(f);
+    tail.delivered();
+    const held = tail.heldBytes(), whole = 301 * LIVE_MANIFEST_ENTRY_BYTES;
+    const slots = new LiveSlots(10, 10, Date.now, held + 2 * whole + 10_000); // room for the body's parse estimate
+    const lease = slots.take("u")!; tail.reserve = (b) => lease.charge(b);
+    expect(lease.charge(held)).toBe(true);
+    await f.put("last", "tiny append");
+    const store = f.canonical.store, get = store.getObject.bind(store);
+    let release!: () => void, blocked!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const reached = new Promise<void>((resolve) => { blocked = resolve; });
+    store.getObject = (async (...args: Parameters<typeof get>) => {
+      if (!String(args[0]).endsWith("manifest.json")) { blocked(); await gate; }
+      return get(...args);
+    }) as typeof store.getObject;
+    try {
+      const polling = tail.poll(signal);
+      await reached; // old and new manifests are both reachable here
+      // Fits only if the new manifest were charged as one entry: it is charged whole.
+      expect(slots.take("v")!.charge(whole + 20_000)).toBe(false);
+      release();
+      expect(texts((await polling)!.events)).toEqual(["tiny append"]);
+    } finally { store.getObject = get; }
+    tail.delivered();
+    expect(lease.charge(tail.heldBytes())).toBe(true);
+    expect(tail.heldBytes()).toBeLessThan(held + 2 * LIVE_MANIFEST_ENTRY_BYTES + 1000); // after the swap only one copy
+  }, 60_000);
+
   test("simultaneous loads of distinct manifests leave the cache within its cap once they settle", async () => {
     const f = await fixture();
     for (let m = 0; m < 6; m++) for (let i = 0; i < 20; i++) await f.put(`m${m}r${i}`, "t", {}, {}, `origin-${m}`);
@@ -715,22 +747,18 @@ describe("liveFrames", () => {
     expect(slots.take("u")!.charge(60)).toBe(true);
     b(); expect(b.charge(1)).toBe(false); // a released slot takes no charge
   });
-  test("a slot stays held while its stream is still settling, and lapses only far past any cleanup", () => {
+  test("a slot and its charge stay held while cleanup is blocked, however long, until released", () => {
     let at = 0;
-    const slots = new LiveSlots(10, 1, () => at);
+    const slots = new LiveSlots(2, 1, () => at, 1500);
     const release = slots.take("u")!;
     expect(release.charge(1000)).toBe(true);
-    at += 10 * 60_000; // far past any stall deadline: a blocked next has not settled yet
+    at += 16 * 60_000; // cleanup still blocked past any age
     expect(slots.take("u")).toBeNull();
-    const other = new LiveSlots(2, 2, () => at, 1500);
-    expect(other.take("a")!.charge(1000)).toBe(true);
-    at += 10 * 60_000; // the charge stays with the unreleased slot
-    expect(other.take("b")!.charge(1000)).toBe(false);
-    at -= 10 * 60_000;
-    at += 5 * 60_000; // 15 minutes: only a request the runtime killed outright still holds it
+    expect(slots.take("v")!.charge(1000)).toBe(false); // the charge is still counted
+    release();
     expect(slots.take("u")).not.toBeNull();
-    release(); // late, harmless
   });
+
   test("stopping a live body errors it and returns its generator", async () => {
     let finished = false, closed = 0;
     async function* frames() { try { for (;;) yield "event: x\ndata: {}\n\n"; } finally { finished = true; } }

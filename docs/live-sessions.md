@@ -79,11 +79,12 @@ A stream lasts at most 30 seconds, and a reconnect runs every check again. A cli
 without leaving is ended after 60 seconds: its body errors (so node:http and the Worker runtime drop the
 response; the Worker's wrapper sees the failure even if nothing pulls again, and closes the tenant client once),
 any read the stream is waiting on is aborted, and its slot (with its charge) is given back only once the
-generator has settled. Only a slot still held 15 minutes after it was taken lapses (cleanup is bounded to about a
-minute, so it belongs to a request the runtime killed outright). A failed chunk read is reported only once the reads beside
+generator has settled; a slot is never reclaimed by age. A hosted request the runtime kills outright runs no
+release, so its slot stays taken until the isolate is recycled: new streams then get `live_busy` and use `/events`. A failed chunk read is reported only once the reads beside
 it have ended. Parsed manifests no stream holds stay cached for up to 10 seconds, at most 16 MiB per process (a
 hosted stream's cache is its own, and ends with it). Every manifest a stream takes, read, cached or shared with
-another stream's read, is charged to it as it is taken, and an advance reserves every source's growth at once
+another stream's read, is charged to it whole as it is taken (a replacement and the copy it replaces are both
+held until the stream swaps), and an advance reserves every source's growth at once
 before it reads. Separately, node:http closes any
 response that makes no progress for 65 seconds. While it is open, the live
 pointer of every machine the content came from, the erasure fences and the operator fence are read again

@@ -23,8 +23,6 @@ import { LiveBusy, LiveResync, LiveTail, type LiveAdvance } from "./live-tail.ts
 export const LIVE_MAX_MS = 30_000;
 /** A client that stopped reading never reaches the end frame: its slot is taken back this long after opening. */
 export const LIVE_STALLED_MS = 60_000;
-/** See LiveSlots: far past any cleanup, which the stall timer and store timeouts bound to about a minute. */
-export const LIVE_LEASE_BACKSTOP_MS = 15 * 60_000;
 export const LIVE_REFRESH_MS = 5_000;
 export const LIVE_HEARTBEAT_MS = 10_000;
 const FRAME_CHARS = 256 * 1024;
@@ -183,26 +181,21 @@ export type LiveLease = (() => void) & { charge(bytes: number): boolean };
 /**
  * Bounds open streams by count and by what they hold in memory: each keeps a window of recent records and its
  * parsed manifests (LiveTail.heldBytes). A refused one falls back to polling /events.
- * A slot is held until its stream releases it (after the generator settles). Only a slot still held
- * LIVE_LEASE_BACKSTOP_MS after it was taken lapses: cleanup is bounded by the stall timer and store timeouts
- * (about a minute), so it belongs to a request the runtime killed outright (a Worker over a limit), which
- * releases nothing.
+ * A slot and its charge are held until its stream releases it (after the generator settles), never reclaimed by
+ * age. A request the runtime kills outright (a Worker over a limit) runs no release: its slot stays taken until the
+ * isolate is recycled, which fails safe (new streams get live_busy and use /events).
  */
 export class LiveSlots {
-  private readonly open = new Map<symbol, { user: string; until: number; bytes: number }>();
+  private readonly open = new Map<symbol, { user: string; bytes: number }>();
   constructor(private readonly max = 256, private readonly perUser = 32, private readonly now: () => number = Date.now,
     // A quarter of the charts' 512Mi read API limit; streams of one session share its manifest here, so this overcounts.
     private readonly budgetBytes = 128 * 1024 * 1024) {}
   take(user: string): LiveLease | null {
-    const at = this.now();
     let held = 0;
-    for (const [id, slot] of this.open) {
-      if (slot.until <= at) this.open.delete(id);
-      else if (slot.user === user) held++;
-    }
+    for (const slot of this.open.values()) if (slot.user === user) held++;
     if (this.open.size >= this.max || held >= this.perUser) return null;
     const id = Symbol();
-    this.open.set(id, { user, until: at + LIVE_LEASE_BACKSTOP_MS, bytes: 0 });
+    this.open.set(id, { user, bytes: 0 });
     const release = () => { this.open.delete(id); };
     return Object.assign(release, {
       /** False, and nothing charged: the stream would take the open streams past the budget. */
