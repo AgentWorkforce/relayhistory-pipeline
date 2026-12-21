@@ -207,6 +207,8 @@ export function canonicalSourceGeneration(
  * projected, a display-value refusal omits those rows (`displayOmitted`) instead of failing.
  */
 export const CANONICAL_SCOPE_EVENTS = 100000;
+/** A manifest lists every upload at about 400 bytes: some 10,000 uploads to one session. A Worker isolate has 128 MB. */
+export const CANONICAL_MANIFEST_BYTES = 4 * 1024 * 1024;
 export function canonicalSnapshot(
   deps: CanonicalDeps,
   identity: CanonicalIdentity,
@@ -250,7 +252,7 @@ async function snapshotWithLimits(
   const reader = objectStoreManifestReader(deps.store, {
     provider: deps.provider as "s3",
     bucket: deps.bucket,
-    maxBytes: 1024 * 1024,
+    maxBytes: CANONICAL_MANIFEST_BYTES,
   });
   const result = await readCanonicalScope(
     {

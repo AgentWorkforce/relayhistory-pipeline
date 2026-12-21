@@ -48,6 +48,19 @@ export async function sha256(data: string | Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", buf(data)));
 }
 
+type NodeCrypto = { createHash(name: "sha256"): { update(data: Uint8Array): { digest(): Uint8Array } } };
+
+/**
+ * SHA-256 without a promise per call, where the runtime has node:crypto (Node, Bun, Workers with
+ * nodejs_compat); undefined elsewhere. For many small inputs it is some fifty times faster than WebCrypto.
+ */
+export function syncSha256(): ((data: Uint8Array) => Uint8Array) | undefined {
+  const runtime = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+  const node = runtime?.getBuiltinModule?.("node:crypto") as NodeCrypto | undefined;
+  if (!node?.createHash) return undefined;
+  return (data) => new Uint8Array(node.createHash("sha256").update(data).digest());
+}
+
 export async function sha256Hex(data: string | Uint8Array): Promise<string> {
   return toHex(await sha256(data));
 }
