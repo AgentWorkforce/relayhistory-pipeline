@@ -697,6 +697,9 @@ function attestWorkspace(c: Context, identity: VerifiedIdentity): void {
   if (all[0] !== identity.workspaceId) throw new HttpError(403, "forbidden", "workspace does not match the token");
 }
 
+/** A SearchIndexError detail that may be logged: identifier tokens joined by `:` (shared/log.ts SEARCH_ERROR_DETAIL). */
+const SEARCH_ERROR_DETAIL = /^[a-z0-9_.:]+$/;
+
 export function createReadApi(deps: ReadApiDeps) {
   if (Boolean(deps.ch) === Boolean(deps.adapter)) throw new Error("read API requires exactly one search service binding");
   if (deps.bufferedSearchGate && !deps.ch) throw new Error("buffered search gate requires the ClickHouse binding");
@@ -909,8 +912,10 @@ export function createReadApi(deps: ReadApiDeps) {
       log({ route: c.req.routePath, reason: timeout ? "clickhouse_timeout" : "clickhouse_error", error_code: error.code ?? String(error.status), status: 503, correlation_id: correlationId });
       return c.json({ error: { code: timeout ? "search_timeout" : "backend_unavailable", message: timeout ? "search took too long" : "read backend unavailable" }, correlationId }, 503);
     }
-    const detail = error instanceof SearchIndexError && (error.detail === "timeout" || error.detail === "partial_page_cap" || error.detail === "partial_page_order" || error.detail === "folded_content_backfill_required")
-      ? error.detail
+    // Every SearchIndexError's detail code, so a 503 names its cause (a deadline, partial_results, a contract check,
+    // a credential failure). Only identifier tokens, as log.ts searchIndexErrorDetail, never backend text.
+    const detail = error instanceof SearchIndexError && typeof error.detail === "string" && SEARCH_ERROR_DETAIL.test(error.detail)
+      ? error.detail.slice(0, 256)
       : undefined;
     log({ route: c.req.routePath, reason: "unavailable", error_code: (error as { name?: string })?.name ?? "error", ...(detail ? { error_detail: detail } : {}), status: 503, correlation_id: correlationId });
     return c.json({ error: { code: "backend_unavailable", message: "read backend unavailable" }, correlationId }, 503);
