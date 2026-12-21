@@ -58,7 +58,10 @@ const CUSTOM_PLANS_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/
 const PAGE_KEYSET_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql"), "utf8");
 const PUB_AZURE_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261205174326_ingest_publication_azure_provider.down.sql"), "utf8");
 const holdOff = async (pg: PGlite) => {
-  // 20261216060000 (share check) is the tip when present: its down comes off first, then 20261211001000 (owner session erase).
+  // 20261221120000 (session.created.v1) is the tip when present: its down comes off before the share check's.
+  const createdV1 = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261221120000_session_created_v1.sql"])).rows.length;
+  if (createdV1) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261221120000_session_created_v1.down.sql"), "utf8"));
+  // 20261216060000 (share check) is next when present: its down comes off first, then 20261211001000 (owner session erase).
   const shareCheck = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261216060000_session_share_check.sql"])).rows.length;
   if (shareCheck) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261216060000_session_share_check.down.sql"), "utf8"));
   const ownerErase = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261211001000_owner_session_erase.sql"])).rows.length;

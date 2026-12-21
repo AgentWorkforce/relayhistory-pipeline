@@ -9,32 +9,44 @@ activates delivery, applies a migration, or provisions a credential.
   `session-created-v1` function-boundary lane). Code only: applying it to any real database needs Khaliq's
   separate, explicit OK.
   - `session_created_v1_seen`: the prior-seen fence and erasure tombstone. One row per canonical session id,
-    globally, holding only sha256 digests of the id and of (org, workspace, harness, id). A second key for one id
-    marks it ambiguous for ever. Rows are never deleted.
-  - Two statement triggers on `ingest_record_revisions` record every stored session as seen, whichever writer
-    stored it and whether the producer is on or off. This is the prior-seen record kept during disabled periods.
+    globally, holding only sha256 digests of the id, of (org, workspace, harness, id) and of the first user. A
+    second key or a second user for one id marks it ambiguous for ever, and suppresses any pending intent for
+    it. Rows are never deleted.
+  - Statement triggers on `ingest_record_revisions` (insert, update, delete) record every stored or deleted
+    session as seen, whichever writer did it and whether the producer is on or off. This is the prior-seen
+    record kept during disabled periods, and across the gap between the migration and the cutover. A trigger
+    on `ingest_session_ownership` marks a seen id ambiguous when another user claims it.
   - `session_created_v1_intents`: the outbox. There is at most one intent per key. Identity (event_id, keys,
     source, attribution, the minting transaction id) is immutable. The envelope and `accepted_at` are written once
     and never regenerated; a guard trigger refuses any rewrite.
   - `ingest_commit_batch_session_created_v1(p)`: the only minting entry. In one statement (one transaction) it
-    claims the seen fences, runs the unchanged `ingest_commit_batch`, then mints an intent for each key it
-    claimed fresh. A rollback leaves none of the three. It mints only when all of these hold:
+    takes the user's fence lock (the lock `ingest_commit_batch` takes first, so every writer locks the fence
+    before any seen fence), claims the seen fences, runs the unchanged `ingest_commit_batch`, then mints an
+    intent for each key it claimed fresh. A rollback leaves none of them. It mints only when all of these hold:
     - the source is `live`; replay, reconstruction, legacy_replay and unknown never mint;
     - history is complete (the cutover has run);
+    - the origin's first batch is after the cutover (a pre-cutover origin never mints);
+    - no other user has uploaded from this origin, and the user had no reset before the cutover;
+    - org, workspace, user and harness are nonempty;
     - the id is not ambiguous;
     - this tenant and origin stored the session;
     - the session is not deselected, re-armed or erased;
-    - no other user has a claim of the session or has uploaded from this origin (sole creator);
+    - no other user has a claim of the session (sole creator);
     - the read-side index has no alias binding for the id.
+
+    Every call also suppresses a pending intent another user minted from the same origin.
 
     Everything that mints carries `attribution=verified` and `creator_user_id` = the Control user id from the
     upload's introspected identity. `workspace_id` is the Control workspace id, and `canonical_session_id` is the
     uploaded session id exactly.
-  - `session_created_v1_claim` / `_settle`: the sender's lease and settle. Before the first send, the claim
-    rechecks erasure (it suppresses the intent and clears every raw id if the session was erased) and finalizes
-    `accepted_at` from the commit witness. The witness is `pg_xact_commit_timestamp` of the minting transaction,
+  - `session_created_v1_claim` / `_settle`: the sender's lease and settle. Before each send, the claim
+    rechecks erasure (erase fences, deselections, a user erase, and a reset of the user's uploads since minting)
+    and ambiguity, and suppresses the intent, clearing every raw id, when either holds. Before the first send it
+    finalizes `accepted_at` from the commit witness. The witness is `pg_xact_commit_timestamp` of the minting transaction,
     so it needs `track_commit_timestamp=on`. Without the witness nothing is sent. The claim then persists the exact
-    envelope bytes.
+    envelope bytes, and its transaction commits before the POST. A delivered or tombstoned intent keeps only its
+    digests. A quarantined or exhausted one keeps its ids and bytes for reconciliation until its session or
+    creator is erased.
   - `session_created_v1_cutover()`: owner only. It backfills historical keys (stored revisions, claims,
     deselections, erase fences, and the session index with its aliases), then marks history complete. The
     migration's own `CREATE TRIGGER` is the gap-free watermark.
@@ -67,9 +79,17 @@ Delivery is at least once. The sender posts the persisted bytes and never rebuil
 | 409 `tombstoned` | `tombstoned` |
 | Timeout, network error, 429, 5xx, other statuses | Retried with exponential backoff and full jitter (2 s doubling, capped at 300 s, never under Retry-After). |
 
-After 16 attempts the intent is `exhausted` and kept. An intent older than 7 days is never sent automatically: it
-is exhausted with reason `expired`, so outstanding intents from before a disable get reconciled instead of
-published on restart.
+401, 403 and 404 mean Control refused the credential or the route, not the event. The attempt is refunded, the
+rest of the pass is put back unsent, and the sender tries again after 300 s, so a bad secret rotation or an
+undeployed route never exhausts an intent. 400 is quarantined like 422: the bytes never change, so a retry
+cannot help.
+
+Retries are bounded by age: 7 days (the 1000-attempt bound is not reached first with the 900 s cap). After that
+the intent is `exhausted` with reason `expired` and kept.
+
+A gap of more than 15 minutes between two claims means no sender ran: a disabled era. The next claim retires
+every pending intent as `exhausted` with reason `reconcile`, so outstanding intents from before a disable are
+reconciled, never published on restart. A restart inside that window still sends.
 
 ## Admission paths
 
@@ -94,11 +114,27 @@ published on restart.
 4. Set the three variables on the self-host ingest.
 
 Rollback: unset the flag, reconcile pending intents, then apply the generated down file. The down file refuses
-while any intent is pending.
+while any intent is pending. After the cutover it also refuses unless the session sets
+`session_created_v1.drop_fences` to `true`, because the prior-seen fence cannot be rebuilt from history that has
+since been deleted.
+
+For a production apply (not part of this change), build `session_created_v1_ownership_session` CONCURRENTLY
+first. The migration adopts it (`IF NOT EXISTS`) instead of building it under a lock.
 
 ## Not done
 
 - Policy and membership as of accepted_at (Control's side).
 - Control's own recovery and race suite.
 - A privacy review of the digest tombstone.
-- `session_index` alias checks only see aliases that exist at commit time.
+- `session_index` alias checks only see aliases that exist at commit time, and the canonical-side check only
+  sees live rows.
+- Provenance is server-side only. The upload carries no trusted live/backlog marker, so a new origin, first
+  seen after the cutover, that uploads an old local backlog would mint for those sessions. A pre-cutover origin
+  never mints. Before activation, either the client sends trustworthy provenance or Control treats this as a
+  known limit.
+- The tombstone digests are unkeyed sha256: anyone who knows a session id can confirm its tombstone. The RFC
+  asks for a privacy-reviewed keyed tombstone. A key would be a new secret, which this change does not
+  provision.
+- The cutover backfill is one statement. On a large history, run it in a quiet window.
+- With the producer off, every revision statement still pays for the seen triggers: two or three sha256
+  digests per distinct key, and one insert attempt.

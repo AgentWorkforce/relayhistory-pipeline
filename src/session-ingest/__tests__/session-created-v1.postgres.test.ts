@@ -1,0 +1,212 @@
+/**
+ * Opt-in OWNED PostgreSQL (SESSION_INGEST_TEST_PG_URL, loopback fixture only): the session.created.v1 minting entry
+ * (20261221120000) under real concurrency, through the real self-host runtime on a connection pool. Each upload is
+ * its own autocommit claim and commit on a pooled connection, so these are real lock races, never serialized.
+ *   R1  one person, many origins, one new session, all at once: one key, one intent.
+ *   R2  two people upload one new id at once: never a verified event (whoever mints, the other marks it ambiguous).
+ *   R3  minting and plain (producer off) commits of one person's overlapping sessions, in opposite orders: no
+ *       deadlock (both lock the person's fence first, then the seen fences in id order).
+ *   R4  two people, the same two ids, opposite orders: no deadlock on the global seen fences.
+ *   R5  the lock order itself, held step by step: a plain writer holding the person's fence and then storing a
+ *       revision, against a minting commit that arrives in between. The minting entry waits on the fence before
+ *       it claims any seen fence, so the writer's trigger never waits on it (no 40P01), and the session the
+ *       writer stored first is not new to the minting commit.
+ * Each run creates and drops its own database.
+ */
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import pg from "pg";
+import { runMigrations, type MigrationProfile } from "../../hoopdb/migrate.ts";
+import type { ObjectStore } from "../../shared/vendor.ts";
+import { SYNC_SCOPE, type IngestIdentity } from "../app.ts";
+import type { SqlRun } from "../ledger-sql.ts";
+import { selfhostIngestRuntime } from "../selfhost-server.ts";
+import { deliveryAccount } from "../vendor/delivery/prepare.ts";
+import { TENANT, batch, record, scratchStore } from "./support.ts";
+
+setDefaultTimeout(300_000);
+const url = process.env.SESSION_INGEST_TEST_PG_URL;
+// Refuse credentials, remote endpoints and nonfixture database identities before connecting.
+if (url) {
+  const u = new URL(url);
+  if (!["postgresql:", "postgres:"].includes(u.protocol) || !["127.0.0.1", "localhost", "[::1]"].includes(u.hostname) || u.username !== "postgres" ||
+      u.password || u.pathname !== "/postgres" || u.search || u.hash) throw Error("owned_loopback_fixture_required");
+}
+const profile: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: true, runtimeRole: "postgres" };
+const ENABLED = { SESSION_CREATED_V1_ENABLED: "true", SESSION_CREATED_V1_CONTROL_URL: "https://control.staging.test", SESSION_CREATED_V1_CONTROL_SECRET: "staging-session-created-secret-0001" };
+const quiet = { info: () => {}, warn: () => {}, error: () => {} };
+
+describe.skipIf(!url)("20261221120000 session.created.v1 minting under concurrency (owned PostgreSQL)", () => {
+  let admin: pg.Client, pool: pg.Pool, name: string, scratch: ReturnType<typeof scratchStore>;
+  const errors: string[] = [];
+  let capture: ((params: unknown[]) => void) | undefined;
+  const run: SqlRun = async (text, params) => {
+    if (capture && text.includes("ingest_commit_batch_session_created_v1")) {
+      capture(params as unknown[]); capture = undefined;
+      throw Object.assign(new Error("captured"), { code: "08006" });
+    }
+    const c = await pool.connect();
+    try {
+      await c.query("SET ROLE bulls96_session_ingest");
+      try { return (await c.query(text, params as never)) as never; }
+      catch (e) { errors.push(String((e as { code?: string }).code)); throw e; }
+      finally { await c.query("RESET ROLE"); }
+    } finally { c.release(); }
+  };
+  const runtimes: { close: () => Promise<void> }[] = [];
+  function edge(env: NodeJS.ProcessEnv | undefined, store: ObjectStore) {
+    const runtime = selfhostIngestRuntime(
+      { keyRoot: "96bulls", maxPerUser: 64, maxPerOrg: 256 },
+      { run, store, verify: async () => { throw new Error("unused"); }, ready: async () => true, close: async () => {} },
+      { startConsumer: false, log: quiet, sessionCreatedV1: { env: env ?? {}, start: false, fetch: async () => new Response("{}") } },
+    );
+    runtimes.push(runtime);
+    return async (records: { record_id: string; session_id: string }[], origin: string, batchId: string, who: Partial<typeof TENANT> = {}) => {
+      const b = await batch(records.map((r) => record({ ...r, origin_id: origin })), { batch_id: batchId, origin_id: origin, account_id: await deliveryAccount({ ...TENANT, ...who }) });
+      const identity: IngestIdentity = { ...TENANT, ...who, scopes: [SYNC_SCOPE] };
+      const request = new Request("https://history.selfhost.test/v1/delivery/batches", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocolVersion: 1, batch: b }) });
+      runtime.bind(request, identity);
+      const res = await runtime.app.fetch(request);
+      const text = await res.text();
+      if (res.status !== 200 && process.env.DEBUG_SC) console.log("STATUS", res.status, text);
+      return res.status;
+    };
+  }
+  const intents = async (session: string) => (await pool.query("SELECT state, reason, creator_user_id FROM sessions.session_created_v1_intents WHERE id_digest = sessions.session_created_v1_id_digest($1)", [session])).rows;
+  const seen = async (session: string) => (await pool.query("SELECT ambiguous FROM sessions.session_created_v1_seen WHERE id_digest = sessions.session_created_v1_id_digest($1)", [session])).rows;
+
+  beforeAll(async () => {
+    admin = new pg.Client({ connectionString: url }); await admin.connect();
+    name = "session_created_" + crypto.randomUUID().replaceAll("-", "");
+    await admin.query("CREATE DATABASE " + name);
+    const target = new URL(url!); target.pathname = "/" + name;
+    pool = new pg.Pool({ connectionString: target.href, max: 24 });
+    scratch = scratchStore();
+    await pool.query("CREATE EXTENSION pg_trgm;CREATE EXTENSION btree_gin");
+    const c = await pool.connect(); try { await runMigrations(c, { profile }); } finally { c.release(); }
+    await pool.query("SELECT sessions.session_created_v1_cutover()");
+  });
+  const heldOpen = new Set<(verb: "ROLLBACK") => Promise<void>>();
+  afterEach(async () => {
+    for (const end of [...heldOpen]) { heldOpen.delete(end); await end("ROLLBACK").catch(() => {}); }
+  });
+  async function held(sql: string, params: unknown[], role: boolean) {
+    const client = await pool.connect();
+    const pid = (await client.query("SELECT pg_backend_pid() AS pid")).rows[0].pid as number;
+    await client.query(`BEGIN;SET LOCAL statement_timeout=20000;SET LOCAL deadlock_timeout='100ms'${role ? ";SET LOCAL ROLE bulls96_session_ingest" : ""}`);
+    const done = client.query(sql, params as never).then(() => ({ ok: true as const }), (e: { code?: string }) => ({ ok: false as const, code: String(e.code) }));
+    let open = true;
+    const end = async (verb: "COMMIT" | "ROLLBACK") => { if (!open) return; open = false; try { await client.query(verb); } finally { client.release(); } };
+    heldOpen.add(end);
+    return { client, pid, done, end };
+  }
+  async function waitBlockedBy(waiter: number, blocker: number) {
+    const end = Date.now() + 10_000;
+    while (Date.now() < end) {
+      if ((await pool.query("SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS ok", [waiter, blocker])).rows[0].ok) return;
+      await Bun.sleep(10);
+    }
+    throw Error("expected_fixture_wait_missing");
+  }
+
+  afterAll(async () => {
+    for (const r of runtimes.splice(0)) await r.close();
+    await pool?.end();
+    scratch?.done();
+    if (admin) { await admin.query("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)"); await admin.end(); }
+  });
+
+  test("R1: one person, many origins, one new session at once: one key, one intent", async () => {
+    const up = edge(ENABLED, scratch.store);
+    for (let round = 0; round < 3; round++) {
+      const session = `r1-${round}`;
+      const statuses = await Promise.all(Array.from({ length: 8 }, (_, i) => up([{ record_id: `${session}-${i}`, session_id: session }], `r1-o${round}-${i}`, `r1-b${round}-${i}`)));
+      expect(statuses).toEqual(Array(8).fill(200));
+      expect(await intents(session)).toEqual([{ state: "pending", reason: null, creator_user_id: TENANT.userId }]);
+      expect(await seen(session)).toEqual([{ ambiguous: false }]);
+    }
+    expect(errors.filter((e) => e === "40P01" || e === "55P03")).toEqual([]);
+  });
+
+  test("R2: two people upload one new id at once: it never stays a verified event", async () => {
+    const up = edge(ENABLED, scratch.store);
+    for (let round = 0; round < 40; round++) {
+      const session = `r2-${round}`;
+      const statuses = await Promise.all([
+        up([{ record_id: `${session}-a`, session_id: session }], `r2-a${round}`, `r2-a${round}`),
+        up([{ record_id: `${session}-b`, session_id: session }], `r2-b${round}`, `r2-b${round}`, { userId: "user-r2" }),
+      ]);
+      expect(statuses).toEqual([200, 200]);
+      expect(await seen(session)).toEqual([{ ambiguous: true }]);
+      expect((await intents(session)).filter((i) => i.state === "pending")).toEqual([]);
+    }
+    expect(errors.filter((e) => e === "40P01" || e === "55P03")).toEqual([]);
+  });
+
+  test("R3: minting and plain commits of one person's overlapping sessions, in opposite orders: no deadlock", async () => {
+    const on = edge(ENABLED, scratch.store);
+    const off = edge(undefined, scratch.store);
+    for (let round = 0; round < 40; round++) {
+      const [x, y] = [`r3-${round}-x`, `r3-${round}-y`];
+      const uploads = [
+        () => on([{ record_id: `${x}-1`, session_id: x }, { record_id: `${y}-1`, session_id: y }], `r3-a-${round}`, `r3-a-${round}`),
+        () => off([{ record_id: `${y}-2`, session_id: y }, { record_id: `${x}-2`, session_id: x }], `r3-b-${round}`, `r3-b-${round}`),
+        () => on([{ record_id: `${y}-3`, session_id: y }, { record_id: `${x}-3`, session_id: x }], `r3-c-${round}`, `r3-c-${round}`),
+      ];
+      const statuses = await Promise.all(uploads.map((u) => u()));
+      // One person's overlapping in-flight claims of a session may be refused (409, the ingest's own claim rule, a
+      // client retries); never a 503 (a deadlock or any other database failure).
+      expect(statuses.every((s) => s === 200 || s === 409)).toBe(true);
+      for (const [i, s] of statuses.entries()) if (s === 409) expect(await uploads[i]!()).toBe(200);
+      // Whichever committed first claimed the fence: one intent at most per session, and never a second.
+      for (const s of [x, y]) expect((await intents(s)).length).toBeLessThanOrEqual(1);
+    }
+    expect(errors.filter((e) => e === "40P01" || e === "55P03")).toEqual([]);
+  });
+
+  test("R4: two people, the same two ids in opposite orders: no deadlock on the global seen fences", async () => {
+    const up = edge(ENABLED, scratch.store);
+    for (let round = 0; round < 40; round++) {
+      const [x, y] = [`r4-${round}-x`, `r4-${round}-y`];
+      const uploads = [
+        () => up([{ record_id: `${x}-a`, session_id: x }, { record_id: `${y}-a`, session_id: y }], `r4-a${round}`, `r4-a${round}`),
+        () => up([{ record_id: `${y}-b`, session_id: y }, { record_id: `${x}-b`, session_id: x }], `r4-b${round}`, `r4-b${round}`, { userId: "user-r4" }),
+      ];
+      const statuses = await Promise.all(uploads.map((u) => u()));
+      expect(statuses.every((s) => s === 200 || s === 409)).toBe(true);
+      for (const [i, s] of statuses.entries()) if (s === 409) expect(await uploads[i]!()).toBe(200);
+      for (const s of [x, y]) {
+        expect(await seen(s)).toEqual([{ ambiguous: true }]);
+        expect((await intents(s)).filter((i) => i.state === "pending")).toEqual([]);
+      }
+    }
+    expect(errors.filter((e) => e === "40P01" || e === "55P03")).toEqual([]);
+  });
+
+  test("R5: a plain writer holding the fence, then storing, against a minting commit in between: no deadlock", async () => {
+    const up = edge(ENABLED, scratch.store);
+    const who = { userId: "user-r5" };
+    // The real minting payload of batch r5 (sessions x and y, both new), after its claim committed.
+    let payload: unknown;
+    capture = (params) => { payload = params[0]; };
+    expect(await up([{ record_id: "r5-x", session_id: "r5-x" }, { record_id: "r5-y", session_id: "r5-y" }], "r5-origin", "r5-batch", who)).toBe(503);
+    expect(typeof payload).toBe("string");
+    // The plain writer: the person's fence first (ingest_commit_batch's first lock), held.
+    const writer = await held("SELECT sessions.ingest_lock_fences($1,$2,$3)", [TENANT.orgId, TENANT.workspaceId, who.userId], false);
+    expect(await writer.done).toEqual({ ok: true });
+    // The minting commit arrives and waits on that fence, before claiming any seen fence.
+    const mint = await held("SELECT sessions.ingest_commit_batch_session_created_v1($1::jsonb)", [payload], true);
+    await waitBlockedBy(mint.pid, writer.pid);
+    // The writer now stores a revision of x: its seen trigger must not wait on the minting commit.
+    const stored = await writer.client.query(`INSERT INTO sessions.ingest_record_revisions (org_id, workspace_id, origin_id, record_id, revision, revision_id, digest, user_id, source, session_id)
+      VALUES ($1, $2, 'r5-other', 'r5-w', 1, 'r5-w:r1', repeat('c', 64), $3, 'claude', 'r5-x')`, [TENANT.orgId, TENANT.workspaceId, who.userId])
+      .then(() => "ok", (e: { code?: string }) => String(e.code));
+    expect(stored).toBe("ok");
+    await writer.end("COMMIT");
+    // Without the fence-first order the minting commit is the deadlock victim here (40P01).
+    expect(await mint.done).toEqual({ ok: true });
+    await mint.end("COMMIT");
+    // x was the writer's first: not new to the minting commit. y was new: one intent.
+    expect(await intents("r5-x")).toEqual([]);
+    expect(await intents("r5-y")).toEqual([{ state: "pending", reason: null, creator_user_id: who.userId }]);
+  });
+});

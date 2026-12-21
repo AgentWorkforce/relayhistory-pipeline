@@ -419,6 +419,8 @@
     "src/session-read-api/__tests__/session-analysis-reader.test.ts": 1,
     "src/session-read-api/__tests__/session-share-check.pglite.test.ts": 10,
     "src/session-read-api/__tests__/session-share-check.test.ts": 1,
+    "src/session-ingest/__tests__/session-created-v1.pglite.test.ts": 45,
+    "src/session-ingest/__tests__/session-created-v1.test.ts": 1,
     "src/session-read-api/__tests__/session-share-transcript.test.ts": 1,
     "src/session-read-api/__tests__/session-share.postgres.test.ts": 1,
     "src/session-read-api/__tests__/sessions-users.test.ts": 1,

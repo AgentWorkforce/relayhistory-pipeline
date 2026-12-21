@@ -1,7 +1,7 @@
 /** session-created-v1.ts without a database: the flag and its no-op cases, the response classes and the backoff. */
 import { describe, expect, test } from "bun:test";
 import {
-  BACKOFF_CAP_S, MAX_ATTEMPTS, RETRY_AFTER_MAX_S, SESSION_CREATED_V1_PATH, backoffSeconds, classify, selfhostSessionCreatedV1, sessionCreatedV1Settings,
+  BACKOFF_CAP_S, MAX_ATTEMPTS, PAUSE_S, RETRY_AFTER_MAX_S, SESSION_CREATED_V1_PATH, backoffSeconds, classify, selfhostSessionCreatedV1, sessionCreatedV1Settings,
 } from "../session-created-v1.ts";
 
 const SECRET = "staging-session-created-secret-0001";
@@ -76,7 +76,12 @@ describe("Control's answers", () => {
     expect(await classify(r(429, "", { "retry-after": "30" }), 1, () => 0, 0)).toEqual({ outcome: "retry", status: 429, code: "throttled", retryAfterSeconds: 30 });
     expect(await classify(r(503, "", { "retry-after": new Date(60_000).toUTCString() }), 1, () => 0, 0)).toMatchObject({ outcome: "retry", status: 503, retryAfterSeconds: 60 });
     expect(await classify(r(500), 1, () => 0, 0)).toMatchObject({ outcome: "retry", status: 500, code: "unavailable" });
-    expect(await classify(r(401), 1, () => 0, 0)).toMatchObject({ outcome: "retry", code: "http_401" });
+    // A refused credential or route is not the event's fault: refunded, paused, never exhausted.
+    for (const status of [401, 403, 404]) {
+      expect(await classify(r(status), 1, () => 0, 0)).toEqual({ outcome: "retry", status, code: `http_${status}`, retryAfterSeconds: PAUSE_S, refund: true });
+      expect(await classify(r(status), MAX_ATTEMPTS, () => 0, 0)).toMatchObject({ outcome: "retry", refund: true });
+    }
+    expect(await classify(r(418), 1, () => 0, 0)).toMatchObject({ outcome: "retry", code: "http_418" });
     expect(await classify(r(302, "", { location: "https://elsewhere.test" }), 1, () => 0, 0)).toMatchObject({ outcome: "retry", code: "http_302" });
     // The attempt bound turns any retry into exhausted.
     expect(await classify(r(503), MAX_ATTEMPTS, () => 0, 0)).toEqual({ outcome: "exhausted", status: 503, code: "unavailable" });

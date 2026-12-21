@@ -185,27 +185,33 @@ describe.each(PATHS)("%s admission path", (path) => {
     expect(same.rows[0]!.same).toBe(true);
     // Nothing is sent before the sender runs.
     expect(f.ctl.sent).toHaveLength(0);
+    // What the database holds while the POST is in flight: the envelope is persisted (and committed) before the send.
+    let during: Record<string, unknown> | undefined;
+    f.ctl.answer(async () => { [during] = await f.rows(); return new Response("{}", { status: 200 }); });
     expect(await f.pass()).toMatchObject({ claimed: 1, delivered: 1, witness: "on" });
     expect(f.ctl.sent).toHaveLength(1);
     const sent = f.ctl.sent[0]!;
-    const [row] = await f.rows();
+    const row = during!;
+    expect(row).toMatchObject({ state: "pending", attempts: 1 });
     expect(sent.url).toBe(CONTROL + SESSION_CREATED_V1_PATH);
     expect(sent.redirect).toBe("error");
     expect(sent.headers.authorization).toBe(`Bearer ${SECRET}`);
-    expect(sent.headers["idempotency-key"]).toBe(String(row!.event_id));
+    expect(sent.headers["idempotency-key"]).toBe(String(row.event_id));
     expect(sent.headers["content-type"]).toBe("application/json");
-    expect(sent.body).toBe(String(row!.body));
+    expect(sent.body).toBe(String(row.body));
     const body = JSON.parse(sent.body) as Record<string, unknown>;
     expect(Object.keys(body).sort()).toEqual(["accepted_at", "attribution", "canonical_session_id", "creator_user_id", "event_id", "harness", "org_id", "source", "type", "workspace_id"]);
     expect(body).toMatchObject({ type: "session.created.v1", org_id: TENANT.orgId, workspace_id: TENANT.workspaceId, harness: "claude",
       canonical_session_id: "sess-live", creator_user_id: TENANT.userId, attribution: "verified", source: "live" });
     expect(body.event_id).toMatch(UUID);
-    expect(body.event_id).toBe(row!.event_id);
+    expect(body.event_id).toBe(row.event_id);
     // accepted_at is the commit witness: the minting transaction's commit timestamp, RFC 3339 UTC.
     expect(body.accepted_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
     const witness = await f.db.query<{ t: string }>(`SELECT to_char(pg_xact_commit_timestamp((commit_xid::text::numeric % 4294967296)::text::xid) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS t FROM sessions.session_created_v1_intents`);
     expect(body.accepted_at).toBe(witness.rows[0]!.t);
-    expect(row).toMatchObject({ state: "delivered", attempts: 1, last_status: 200 });
+    // Delivered: only the digests and the settle remain; the raw ids and the envelope are cleared.
+    expect((await f.rows())[0]).toMatchObject({ state: "delivered", attempts: 1, last_status: 200, body: null, org_id: null, workspace_id: null,
+      harness: null, canonical_session_id: null, creator_user_id: null, event_id: row.event_id });
     // More of the same session, and a replay of the first batch: no second event.
     await f.upload([{ record_id: "r2", session_id: "sess-live" }], { batch_id: "batch-2" });
     await f.upload([{ record_id: "r1", session_id: "sess-live" }]);
@@ -331,20 +337,53 @@ describe.each(PATHS)("%s admission path", (path) => {
     await f.upload([{ record_id: "d2", session_id: "sess-disabled" }], { batch_id: "b-d2" }, {}, early);
     await f.upload([{ record_id: "e2", session_id: "sess-early" }], { batch_id: "b-e2" }, {}, early);
     expect(await f.rows()).toHaveLength(0);
-    await f.upload([{ record_id: "n1", session_id: "sess-new" }], { batch_id: "b-new" }, {}, early);
+    // origin-1 uploaded before the cutover: a pre-cutover origin never mints, even a session new to the server.
+    await f.upload([{ record_id: "p1", session_id: "sess-pre-origin" }], { batch_id: "b-pre-origin" }, {}, early);
+    expect(await f.rows()).toHaveLength(0);
+    // A new origin after the cutover: a new session mints.
+    await f.upload([{ record_id: "n1", session_id: "sess-new" }], { batch_id: "b-new", origin_id: "origin-2" }, {}, early);
     expect((await f.rows()).map((r) => r.canonical_session_id)).toEqual(["sess-new"]);
-    // Disabled again with an intent outstanding: nothing sends it, and a disabled-era session never mints later.
+    // Control is down for the first send: the intent stays pending (and the sender's heartbeat is recorded).
+    f.ctl.answer(() => new Response("", { status: 503 }));
+    expect(await early.sender()!.pass()).toMatchObject({ claimed: 1, retried: 1 });
+    await f.db.query("UPDATE sessions.session_created_v1_intents SET next_attempt_at = clock_timestamp()");
+    // Disabled with that intent outstanding: nothing sends it, and a disabled-era session never mints later.
     await early.close();
     const off = f.edgeOn(path, undefined);
     expect(off.sender()).toBeUndefined();
-    await f.upload([{ record_id: "o1", session_id: "sess-off-era" }], { batch_id: "b-off" }, {}, off);
+    await f.upload([{ record_id: "o1", session_id: "sess-off-era" }], { batch_id: "b-off", origin_id: "origin-2" }, {}, off);
     await off.close();
+    // Re-enabled after a gap longer than the reconcile window: the outstanding intent is retired, not published.
+    await f.db.query("UPDATE sessions.session_created_v1_state SET sender_heartbeat_at = clock_timestamp() - interval '1 hour'");
+    f.ctl.answer(() => new Response("{}", { status: 200 }));
     const back = f.edgeOn(path, ENABLED);
-    await f.upload([{ record_id: "o2", session_id: "sess-off-era" }], { batch_id: "b-off-2" }, {}, back);
+    await f.upload([{ record_id: "o2", session_id: "sess-off-era" }], { batch_id: "b-off-2", origin_id: "origin-2" }, {}, back);
     expect((await f.rows()).map((r) => r.canonical_session_id)).toEqual(["sess-new"]);
-    expect(f.ctl.sent).toHaveLength(0);
-    await back.sender()!.pass();
-    expect(f.ctl.sent.map((s) => JSON.parse(s.body).canonical_session_id)).toEqual(["sess-new"]);
+    expect(await back.sender()!.pass()).toMatchObject({ claimed: 0 });
+    expect(f.ctl.sent).toHaveLength(1);
+    expect((await f.rows())[0]).toMatchObject({ state: "exhausted", reason: "reconcile", canonical_session_id: "sess-new" });
+    // The suppression survives the re-enable: nothing of the disabled era, or before it, mints now.
+    await f.upload([{ record_id: "o3", session_id: "sess-off-era" }], { batch_id: "b-off-3", origin_id: "origin-3" }, {}, back);
+    await f.upload([{ record_id: "d3", session_id: "sess-disabled" }], { batch_id: "b-d3", origin_id: "origin-3" }, {}, back);
+    expect(await f.rows()).toHaveLength(1);
+  });
+
+  test("matrix 5: a reset before the cutover keeps its user private; a restart within the window still sends", async () => {
+    const f = await fixture(path, { cutover: false });
+    await f.db.query("INSERT INTO sessions.upload_resets (org_id, workspace_id, user_id, request_id, reset_at, deleted) VALUES ($1, $2, $3, 'reset-1', clock_timestamp(), 0)", [TENANT.orgId, TENANT.workspaceId, TENANT.userId]);
+    await f.db.query("SELECT sessions.session_created_v1_cutover()");
+    await f.upload([{ record_id: "z1", session_id: "sess-after-reset" }], { batch_id: "b-z1", origin_id: "origin-7" });
+    expect(await f.rows()).toHaveLength(0);
+    // Another user, no reset: mints; a restart within the reconcile window still sends it.
+    await f.upload([{ record_id: "z2", session_id: "sess-other" }], { batch_id: "b-z2", origin_id: "origin-8" }, { userId: "user-3" });
+    expect(await f.rows()).toHaveLength(1);
+    f.ctl.answer(() => new Response("", { status: 503 }));
+    await f.pass();
+    await f.db.query("UPDATE sessions.session_created_v1_intents SET next_attempt_at = clock_timestamp()");
+    await f.e.close();
+    f.ctl.answer(() => new Response("{}", { status: 200 }));
+    const again = f.edgeOn(path, ENABLED);
+    expect(await again.sender()!.pass()).toMatchObject({ claimed: 1, delivered: 1 });
   });
 
   test("matrix 5: missing commit evidence (no witness) keeps the intent unsent and its envelope unwritten", async () => {
@@ -375,23 +414,48 @@ describe.each(PATHS)("%s admission path", (path) => {
     await f.db.query("DELETE FROM sessions.upload_deletions");
     await f.upload([{ record_id: "y2", session_id: "sess-deselected" }], { batch_id: "b-y2", origin_id: "origin-3" });
     expect((await f.rows()).filter((r) => r.state === "pending")).toHaveLength(0);
-    // Ambiguous creator: another person has uploaded from this origin, so this person is not the sole creator.
+    // A reset of the creator's uploads after minting: the reset deleted the revisions, so the intent never goes out.
+    await f.upload([{ record_id: "r1", session_id: "sess-reset" }], { batch_id: "b-r1", origin_id: "origin-6" });
+    expect((await f.rows()).filter((r) => r.state === "pending")).toHaveLength(1);
+    await f.db.query("INSERT INTO sessions.upload_resets (org_id, workspace_id, user_id, request_id, reset_at, deleted) VALUES ($1, $2, $3, 'reset-after', clock_timestamp(), 1)", [TENANT.orgId, TENANT.workspaceId, TENANT.userId]);
+    await f.pass();
+    expect(f.ctl.sent).toHaveLength(0);
+    expect((await f.rows()).find((r) => r.reason === "erased" && r.state === "suppressed" && r.attempts === 0)).toBeDefined();
+    expect((await f.rows()).filter((r) => r.state === "pending")).toHaveLength(0);
+    await f.db.query("DELETE FROM sessions.upload_resets");
+    const settled = (await f.rows()).length;
+    // A shared origin: another person's pending intent from it is suppressed, and this person's new session there never mints.
     await f.upload([{ record_id: "u2", session_id: "sess-other-user" }], { batch_id: "b-u2", origin_id: "origin-shared" }, { userId: "user-2" });
-    const before = (await f.rows()).length;
-    expect(before).toBe(3);
+    expect((await f.rows()).filter((r) => r.state === "pending").map((r) => r.creator_user_id)).toEqual(["user-2"]);
     await f.upload([{ record_id: "u1", session_id: "sess-sole" }], { batch_id: "b-u1", origin_id: "origin-shared" });
-    expect(await f.rows()).toHaveLength(before);
+    expect(await f.rows()).toHaveLength(settled + 1);
+    expect((await f.rows()).find((r) => r.reason === "shared_origin")).toMatchObject({ state: "suppressed", creator_user_id: null });
+    // An ambiguous creator: a second person uploads an id another person's pending intent names. Both stay private.
+    await f.upload([{ record_id: "c1", session_id: "sess-two-creators" }], { batch_id: "b-c1", origin_id: "origin-10" });
+    const first = (await f.rows()).find((r) => r.canonical_session_id === "sess-two-creators");
+    expect(first?.state).toBe("pending");
+    await f.upload([{ record_id: "c2", session_id: "sess-two-creators" }], { batch_id: "b-c2", origin_id: "origin-11" }, { userId: "user-4" });
+    expect((await f.rows()).find((r) => r.event_id === first!.event_id)).toMatchObject({ state: "suppressed", reason: "ambiguous" });
     // A conflicting tenant: another workspace uploads an id already minted here (and not yet sent). Both stay private.
     await f.upload([{ record_id: "t1", session_id: "sess-tenant" }], { batch_id: "b-t1", origin_id: "origin-4" });
     const tenantRow = (await f.rows()).find((r) => r.canonical_session_id === "sess-tenant");
     expect(tenantRow?.state).toBe("pending");
     await f.upload([{ record_id: "t2", session_id: "sess-tenant" }], { batch_id: "b-t2", origin_id: "origin-5" }, { workspaceId: "ws-b" });
     const after = await f.rows();
-    expect(after.find((r) => r.event_id === tenantRow!.event_id)).toMatchObject({ state: "suppressed", reason: "ambiguous_id", canonical_session_id: null });
-    expect(after.filter((r) => r.state === "pending")).toHaveLength(1); // only sess-other-user (user-2's own, sole creator)
+    expect(after.find((r) => r.event_id === tenantRow!.event_id)).toMatchObject({ state: "suppressed", reason: "ambiguous", canonical_session_id: null });
+    expect(after.filter((r) => r.state === "pending")).toHaveLength(0);
     await f.pass();
-    expect(f.ctl.sent.map((s) => JSON.parse(s.body).canonical_session_id)).toEqual(["sess-other-user"]);
-    expect(f.ctl.sent.map((s) => JSON.parse(s.body).creator_user_id)).toEqual(["user-2"]);
+    expect(f.ctl.sent).toHaveLength(0);
+    // An erase after Control quarantined the event: the retained intent keeps only its digests.
+    await f.upload([{ record_id: "q1", session_id: "sess-quarantined" }], { batch_id: "b-q1", origin_id: "origin-12" });
+    f.ctl.answer(() => new Response("{}", { status: 422 }));
+    await f.pass();
+    const q = (await f.rows()).find((r) => r.canonical_session_id === "sess-quarantined");
+    expect(q).toMatchObject({ state: "quarantined", reason: "malformed" });
+    await f.db.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, 'claude', 'sess-quarantined')", [TENANT.orgId, TENANT.workspaceId]);
+    await f.pass();
+    expect((await f.rows()).find((r) => r.event_id === q!.event_id)).toMatchObject({ state: "quarantined", body: null, org_id: null,
+      canonical_session_id: null, creator_user_id: null, last_code: "erased" });
   });
 });
 
@@ -405,7 +469,8 @@ describe("Control's answers", () => {
     ["202 duplicate", () => new Response(null, { status: 202 }), { state: "delivered", last_status: 202 }],
     ["503", () => new Response("", { status: 503 }), { state: "pending", last_code: "unavailable", last_status: 503 }],
     ["429 Retry-After", () => new Response("", { status: 429, headers: { "retry-after": "120" } }), { state: "pending", last_code: "throttled" }],
-    ["401", () => new Response("", { status: 401 }), { state: "pending", last_code: "http_401" }],
+    ["401", () => new Response("", { status: 401 }), { state: "pending", last_code: "http_401", attempts: 0 }],
+    ["404", () => new Response("", { status: 404 }), { state: "pending", last_code: "http_404", attempts: 0 }],
   ];
   for (const [name, answer, expected] of cases)
     test(`${name}`, async () => {
@@ -418,7 +483,9 @@ describe("Control's answers", () => {
       if (row!.state === "quarantined" || row!.state === "tombstoned") {
         // Never retried: nothing is due again.
         expect(await f.pass()).toMatchObject({ claimed: 0 });
-        expect(String(row!.body)).toBe(f.ctl.sent[0]!.body);
+        // A quarantined intent keeps its exact bytes for reconciliation; a tombstoned one keeps only its digests.
+        if (row!.state === "quarantined") expect(String(row!.body)).toBe(f.ctl.sent[0]!.body);
+        else expect(row).toMatchObject({ body: null, canonical_session_id: null, creator_user_id: null });
       }
       if (name === "429 Retry-After") {
         const due = await f.db.query<{ s: number }>("SELECT extract(epoch FROM next_attempt_at - updated_at)::int AS s FROM sessions.session_created_v1_intents");
@@ -431,11 +498,11 @@ describe("Control's answers", () => {
     const f = await fixture("direct");
     await f.upload([{ record_id: "b1", session_id: "sess-bounded" }]);
     f.ctl.answer(() => new Response("", { status: 500 }));
-    for (let i = 0; i < MAX_ATTEMPTS; i++) {
-      await f.pass();
-      await f.db.query("UPDATE sessions.session_created_v1_intents SET next_attempt_at = clock_timestamp() WHERE state = 'pending'");
-    }
-    expect(f.ctl.sent).toHaveLength(MAX_ATTEMPTS);
+    await f.pass();
+    // The attempts in between, as if they had all failed.
+    await f.db.query("UPDATE sessions.session_created_v1_intents SET attempts = $1, next_attempt_at = clock_timestamp()", [MAX_ATTEMPTS - 1]);
+    await f.pass();
+    expect(f.ctl.sent).toHaveLength(2);
     expect(new Set(f.ctl.sent.map((s) => s.body)).size).toBe(1);
     const [row] = await f.rows();
     expect(row).toMatchObject({ state: "exhausted", attempts: MAX_ATTEMPTS, reason: "unavailable" });
@@ -443,11 +510,22 @@ describe("Control's answers", () => {
     expect(await f.pass()).toMatchObject({ claimed: 0 });
   });
 
-  test("the envelope and identity are immutable once written", async () => {
+  test("a refused credential pauses the pass: the rest are put back unsent, every attempt refunded", async () => {
+    const f = await fixture("direct");
+    for (const n of [1, 2, 3]) await f.upload([{ record_id: `p${n}`, session_id: `sess-paused-${n}` }], { batch_id: `b-p${n}`, origin_id: `origin-p${n}` });
+    f.ctl.answer(() => new Response("", { status: 403 }));
+    expect(await f.pass()).toMatchObject({ claimed: 3, retried: 3 });
+    expect(f.ctl.sent).toHaveLength(1);
+    for (const row of await f.rows()) expect(row).toMatchObject({ state: "pending", attempts: 0, last_code: "http_403", lease_token: null });
+  });
+
+  test("the envelope and identity are immutable once written; a settled intent stays settled", async () => {
     const f = await fixture("direct");
     await f.upload([{ record_id: "i1", session_id: "sess-immutable" }]);
+    f.ctl.answer(() => new Response("{}", { status: 422 }));
     await f.pass();
-    for (const set of ["body = body || ' '", "event_id = gen_random_uuid()", "accepted_at = accepted_at + interval '1 second'", "canonical_session_id = 'other'", "state = 'pending'"])
+    for (const set of ["body = body || ' '", "event_id = gen_random_uuid()", "accepted_at = accepted_at + interval '1 second'", "canonical_session_id = 'other'",
+      "state = 'pending'", "state = 'suppressed'", "origin_digest = repeat('0', 64)"])
       await expect(f.db.query(`UPDATE sessions.session_created_v1_intents SET ${set}`)).rejects.toMatchObject({ code: "55000" });
   });
 });

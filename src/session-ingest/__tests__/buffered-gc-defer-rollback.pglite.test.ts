@@ -31,6 +31,9 @@ const OWNER_ERASE_DOWN = read("supabase/rollbacks/20261211001000_owner_session_e
 // 20261216060000 (share check) sits above it and comes off first.
 const SHARE_CHECK_STEP = "upstream:20261216060000_session_share_check.sql";
 const SHARE_CHECK_DOWN = read("supabase/rollbacks/20261216060000_session_share_check.down.sql");
+// 20261221120000 (session.created.v1) is the tip and comes off before that.
+const CREATED_V1_STEP = "upstream:20261221120000_session_created_v1.sql";
+const CREATED_V1_DOWN = read("supabase/rollbacks/20261221120000_session_created_v1.down.sql");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
 const CLAIM = "sessions.ingest_buffer_gc_claim(jsonb)";
 const PREIMAGE = "897cf68a127dc331dfbf2170aae11a1405d515641349ae5ba30092bdc0fdfcfc";
@@ -85,7 +88,9 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
     { name: EVIDENCE_ACTIVATION_STEP },
     { name: OWNER_ERASE_STEP },
     { name: SHARE_CHECK_STEP },
+    { name: CREATED_V1_STEP },
   ]);
+  await db.exec(CREATED_V1_DOWN);
   await db.exec(SHARE_CHECK_DOWN);
   await db.exec(OWNER_ERASE_DOWN);
   await db.exec(EVIDENCE_ACTIVATION_DOWN);
@@ -141,13 +146,14 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
   expect(await applied()).toBe(true);
   expect((await db.query<{ name: string }>(
     `SELECT name FROM ${ledger} WHERE name=ANY($1::text[]) ORDER BY name`,
-    [[HOSTED_EVIDENCE_STEP, EVIDENCE_CATCH_UP_STEP, EVIDENCE_ACTIVATION_STEP, OWNER_ERASE_STEP, SHARE_CHECK_STEP]],
+    [[HOSTED_EVIDENCE_STEP, EVIDENCE_CATCH_UP_STEP, EVIDENCE_ACTIVATION_STEP, OWNER_ERASE_STEP, SHARE_CHECK_STEP, CREATED_V1_STEP]],
   )).rows).toEqual([
     { name: HOSTED_EVIDENCE_STEP },
     { name: EVIDENCE_CATCH_UP_STEP },
     { name: EVIDENCE_ACTIVATION_STEP },
     { name: OWNER_ERASE_STEP },
     { name: SHARE_CHECK_STEP },
+    { name: CREATED_V1_STEP },
   ]);
 
   async function refuses_after_down() {

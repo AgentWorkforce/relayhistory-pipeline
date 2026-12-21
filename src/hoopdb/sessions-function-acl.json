@@ -1827,7 +1827,10 @@
     "sessions.session_created_v1_cutover()": [
       "<owner>:EXECUTE"
     ],
-    "sessions.session_created_v1_erased(text,text,text,text,text)": [
+    "sessions.session_created_v1_digests(jsonb)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_erased(text,text,text,text,text,timestamp with time zone)": [
       "<owner>:EXECUTE"
     ],
     "sessions.session_created_v1_id_digest(text)": [
@@ -1839,7 +1842,16 @@
     "sessions.session_created_v1_key_digest(text,text,text,text)": [
       "<owner>:EXECUTE"
     ],
+    "sessions.session_created_v1_mark(jsonb)": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.session_created_v1_observe(jsonb,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_record_claim()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_record_deleted()": [
       "<owner>:EXECUTE"
     ],
     "sessions.session_created_v1_record_seen()": [
@@ -1850,6 +1862,9 @@
       "bulls96_session_ingest:EXECUTE"
     ],
     "sessions.session_created_v1_suppress(uuid,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_user_digest(text,text,text)": [
       "<owner>:EXECUTE"
     ],
     "sessions.session_created_v1_witness(xid8)": [

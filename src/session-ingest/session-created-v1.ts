@@ -24,9 +24,12 @@
  *
  * Control's answers: 2xx delivered; 409 key_claimed / event_mismatch (any other 409 too), 400 and 422
  * quarantined, never retried; 409 tombstoned settled as tombstoned; a timeout, a network error, 429 and 5xx
- * retried with bounded exponential backoff and full jitter (at least any Retry-After); other statuses (401, 403,
- * 404, ...) are retried the same way, since Control refused before processing. After MAX_ATTEMPTS: exhausted,
- * retained for reconciliation. Redirects are refused (fetch redirect: "error").
+ * retried with bounded exponential backoff and full jitter (at least any Retry-After); other statuses are retried
+ * the same way. 401, 403 and 404 mean Control refused the credential or the route, not the event: the attempt is
+ * refunded and the rest of the pass is put back, so a bad secret rotation or an undeployed route never exhausts
+ * an intent. After MAX_ATTEMPTS or MAX_INTENT_AGE_S: exhausted, retained for reconciliation. Redirects are
+ * refused (fetch redirect: "error"). A gap of RECONCILE_GAP_S between two claims (every sender off: a disabled
+ * era) retires every pending intent for reconciliation instead of sending it on restart.
  *
  * Fenced off, never minting: the S3 ledger (INGEST_LEDGER=s3: no SQL transaction to bind the intent to; a warning
  * says so) and every hosted path (the Worker's tenant ids are not Control ids; it never imports this file).
@@ -40,19 +43,26 @@ export const SESSION_CREATED_V1_CONTROL_URL_VAR = "SESSION_CREATED_V1_CONTROL_UR
 export const SESSION_CREATED_V1_CONTROL_SECRET_VAR = "SESSION_CREATED_V1_CONTROL_SECRET";
 export const SESSION_CREATED_V1_PATH = "/internal/v1/events/session-created";
 
-/** Attempts per intent before it is exhausted (retained for reconciliation). */
-export const MAX_ATTEMPTS = 16;
+/**
+ * Attempts per intent before it is exhausted (retained for reconciliation). With the 900 s backoff cap this
+ * outlasts MAX_INTENT_AGE_S, so in practice an outage is bounded by age, not by count.
+ */
+export const MAX_ATTEMPTS = 1000;
 /** Backoff: base * 2^(attempt-1), capped, full jitter in [half, whole]; at least Retry-After, at most RETRY_AFTER_MAX_S. */
 export const BACKOFF_BASE_S = 2;
-export const BACKOFF_CAP_S = 300;
+export const BACKOFF_CAP_S = 900;
+/** A refused credential or route (401, 403, 404): the pass pauses this long, the attempt refunded. */
+export const PAUSE_S = 300;
 export const RETRY_AFTER_MAX_S = 3600;
 /** One POST's bound. */
 export const SEND_TIMEOUT_MS = 10_000;
 /** An intent older than this is never sent automatically (exhausted, reason expired): reconcile it by hand. */
 export const MAX_INTENT_AGE_S = 7 * 24 * 3600;
+/** Two claims further apart than this mean no sender ran: pending intents are reconciled, not sent. */
+export const RECONCILE_GAP_S = 900;
 const CLAIM_LIMIT = 10;
-/** Longer than a whole claimed batch's sends (CLAIM_LIMIT * SEND_TIMEOUT_MS), so a lease never lapses mid-send. */
-const LEASE_S = 180;
+/** Far longer than a whole claimed batch's sends and settles (CLAIM_LIMIT * SEND_TIMEOUT_MS), so a lease never lapses mid-send. */
+const LEASE_S = 600;
 const POLL_MS = 5_000;
 const RESPONSE_READ_BYTES = 4096;
 
@@ -101,7 +111,7 @@ export function sessionCreatedV1Settings(env: NodeJS.ProcessEnv, logger: Log = l
 export type SendOutcome =
   | { outcome: "delivered"; status: number; code: null }
   | { outcome: "quarantined" | "tombstoned"; status: number; code: string }
-  | { outcome: "retry"; status: number | null; code: string; retryAfterSeconds: number }
+  | { outcome: "retry"; status: number | null; code: string; retryAfterSeconds: number; refund?: true }
   | { outcome: "exhausted"; status: number | null; code: string };
 
 /** Control's 409 codes, from `{"error":"..."}`, `{"code":"..."}` or `{"error":{"code":"..."}}`. */
@@ -148,6 +158,8 @@ export async function classify(response: Response | undefined, attempt: number, 
   await response.body?.cancel().catch(() => {});
   if (status === 422) return { outcome: "quarantined", status, code: "malformed" };
   if (status === 400) return { outcome: "quarantined", status, code: "bad_request" };
+  if (status === 401 || status === 403 || status === 404)
+    return { outcome: "retry", status, code: `http_${status}`, retryAfterSeconds: PAUSE_S, refund: true };
   if (status === 429) return retry(status, "throttled", retryAfterSeconds(response.headers.get("retry-after"), nowMs));
   if (status >= 500) return retry(status, "unavailable", retryAfterSeconds(response.headers.get("retry-after"), nowMs));
   return retry(status, `http_${status}`);
@@ -248,7 +260,9 @@ export function sessionCreatedV1Sender(opts: SenderOptions): SessionCreatedV1Sen
   async function pass(): Promise<SenderSummary | undefined> {
     const summary: SenderSummary = { claimed: 0, delivered: 0, retried: 0, quarantined: 0, tombstoned: 0, exhausted: 0, witness: "on" };
     try {
-      const claimed = await sqlCall(opts.run, "session_created_v1_claim", { limit: CLAIM_LIMIT, leaseSeconds: LEASE_S, maxAgeSeconds: MAX_INTENT_AGE_S });
+      const claimed = await sqlCall(opts.run, "session_created_v1_claim", { limit: CLAIM_LIMIT, leaseSeconds: LEASE_S, maxAgeSeconds: MAX_INTENT_AGE_S, reconcileGapSeconds: RECONCILE_GAP_S });
+      if (typeof claimed.reconciled === "number" && claimed.reconciled > 0)
+        logger.warn("session.created.v1 found a sender gap: pending intents retired for reconciliation, not sent", { route: "ingest.session_created_v1", state: "reconcile", count: claimed.reconciled });
       if (claimed.witness === "unavailable") {
         summary.witness = "unavailable";
         if (!witnessWarned) {
@@ -259,13 +273,23 @@ export function sessionCreatedV1Sender(opts: SenderOptions): SessionCreatedV1Sen
       }
       const intents = leasedOf(claimed.intents);
       summary.claimed = intents.length;
+      let paused: SendOutcome | undefined;
       for (const intent of intents) {
         const t0 = now();
-        const result = await send(intent);
-        await sqlCall(opts.run, "session_created_v1_settle", {
-          eventId: intent.eventId, leaseToken: intent.leaseToken, outcome: result.outcome, status: result.status, code: result.code,
-          retryAfterSeconds: result.outcome === "retry" ? result.retryAfterSeconds : null,
-        });
+        // Paused (Control refused the credential or route): put the rest back unsent, their attempts refunded.
+        const result = paused ?? await send(intent);
+        if (result.outcome === "retry" && result.refund) paused = result;
+        try {
+          await sqlCall(opts.run, "session_created_v1_settle", {
+            eventId: intent.eventId, leaseToken: intent.leaseToken, outcome: result.outcome, status: result.status, code: result.code,
+            retryAfterSeconds: result.outcome === "retry" ? result.retryAfterSeconds : null,
+            refund: result.outcome === "retry" && result.refund === true,
+          });
+        } catch (error) {
+          // One lost settle never strands the rest of the pass: this intent's lease lapses and it is sent again (same bytes).
+          logger.error("session.created.v1 settle failed", { route: "ingest.session_created_v1", outcome: "settle_failed", attempt: intent.attempt, error_name: (error as { name?: string })?.name === "LedgerUnavailableError" ? "LedgerUnavailableError" : "Error" });
+          continue;
+        }
         if (result.outcome === "delivered") summary.delivered++;
         else if (result.outcome === "retry") summary.retried++;
         else if (result.outcome === "quarantined") summary.quarantined++;
