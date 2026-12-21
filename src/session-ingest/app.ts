@@ -878,7 +878,7 @@ export function createIngestApp(deps: IngestAppDeps) {
       // Capture policy (capture-policy.ts): self-host identities carry the org's policy. Report logs, enforce refuses.
       const violation = uploadPolicyViolation(identity, c.req.header(CAPTURE_POLICY_REVISION_HEADER), batch);
       if (violation) {
-        emit({ ...fields, metric: "capture_policy_upload_violation", outcome: violation, mode: capturePolicyUploads, revision: identity.capturePolicy!.revision });
+        emit({ ...fields, metric: "capture_policy_upload_violation", outcome: violation, capture_policy_mode: capturePolicyUploads, revision: identity.capturePolicy!.revision });
         if (capturePolicyUploads === "enforce") throw uploadPolicyError(violation, identity.capturePolicy!.revision);
       }
       const tenant = { orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId };

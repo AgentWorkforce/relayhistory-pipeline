@@ -10,7 +10,8 @@ import { assertUserDeleteAllowed, uploadPolicyError, uploadPolicyViolation, user
 import { SELFHOST_CAPTURE_POLICY_UPLOADS_VAR, selfhostCapturePolicyUploads } from "../selfhost-config.ts";
 import type { DeliverDeps } from "../deliver.ts";
 import { deliveryAccount } from "../vendor/delivery/prepare.ts";
-import { TENANT } from "./support.ts";
+import { TENANT, batch, record } from "./support.ts";
+import { sanitizeLogField } from "../../shared/log.ts";
 
 const policy = (settings: Record<string, unknown>) => ({ revision: 3, settings });
 
@@ -122,5 +123,29 @@ describe(SELFHOST_CAPTURE_POLICY_UPLOADS_VAR, () => {
     expect(selfhostCapturePolicyUploads({ [SELFHOST_CAPTURE_POLICY_UPLOADS_VAR]: "enforce" })).toBe("enforce");
     for (const raw of ["Enforce", "on", "true"])
       expect(() => selfhostCapturePolicyUploads({ [SELFHOST_CAPTURE_POLICY_UPLOADS_VAR]: raw })).toThrow(SELFHOST_CAPTURE_POLICY_UPLOADS_VAR);
+  });
+});
+
+describe("the capture_policy_upload_violation line survives the production log filter", () => {
+  test("metric, outcome, mode and revision are kept; other metric or mode values are dropped", () => {
+    const line = { metric: "capture_policy_upload_violation", outcome: "stale", capture_policy_mode: "enforce", revision: 7 };
+    for (const [k, v] of Object.entries(line)) expect([k, sanitizeLogField(k, v)]).toEqual([k, v]);
+    expect(sanitizeLogField("metric", "anything_else")).toBeUndefined();
+    expect(sanitizeLogField("capture_policy_mode", "off")).toBeUndefined();
+    // The old field name was never allowed: a line that used it lost the mode.
+    expect(sanitizeLogField("mode", "enforce")).toBeUndefined();
+  });
+
+  test("the edge emits exactly those fields", async () => {
+    const lines: Record<string, unknown>[] = [];
+    const ledger = new Proxy({}, { get: () => () => { throw new Error("stop after the check"); } });
+    const app = createIngestApp({ identify: () => ({ ...TENANT, scopes: ["rth:sync"], role: "member", capturePolicy: { revision: 7, settings: { upload_control: "operator" } } }) as never,
+      deliver: { ledger, acceptanceMode: "canonical", target: {} } as unknown as DeliverDeps, log: (f) => lines.push(f), capturePolicyUploads: "enforce" });
+    const res = await app.request("/v1/delivery/batches", { method: "POST", headers: { "content-type": "application/json", "x-agent-relay-capture-policy-revision": "6" },
+      body: JSON.stringify({ protocolVersion: 1, batch: await batch([record({ record_id: "e1" })]) }) });
+    expect(res.status).toBe(409);
+    const violation = lines.find((l) => l.metric === "capture_policy_upload_violation");
+    expect(violation).toMatchObject({ outcome: "stale", capture_policy_mode: "enforce", revision: 7 });
+    for (const k of ["metric", "outcome", "capture_policy_mode", "revision"]) expect(sanitizeLogField(k, violation![k])).toEqual(violation![k]);
   });
 });

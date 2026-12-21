@@ -353,7 +353,9 @@ the original sketch below in four ways:
   When the policy sets any key, a missing or older revision, or (under
   `sharing_mode: new`) a `session` record whose `first_activity_ms` is before
   the policy's `sharing_mode_since`, is logged with
-  `metric: capture_policy_upload_violation`.
+  `metric: capture_policy_upload_violation`, `outcome` (`missing`, `stale` or
+  `session_predates`), `capture_policy_mode` (`report` or `enforce`) and the
+  policy `revision`. Before this, the log filter dropped `metric` and the mode.
   An All-only policy, optionally accompanied by `user_retroactive_delete`, does
   not require a revision header: it places no restriction on upload content,
   and older clients omit that header. Additional upload settings (including
