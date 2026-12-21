@@ -156,32 +156,82 @@ export const SENTINEL_ROUNDS = 5;
 export const SENTINEL_PUT_ATTEMPTS = 4;
 
 /**
- * Refuse a bucket lifecycle that could remove the sentinel (current-version Expiration), a noncurrent version
- * the eraser relies on being gone or kept (NoncurrentVersionExpiration), or a delete marker (ExpiredObjectDeleteMarker)
- * anywhere under the key root. An unreadable configuration refuses. Rules are matched conservatively: any rule
- * whose prefix filter is absent, empty, or overlaps `${keyRoot}/` counts; tag-only or size filters count too.
+ * One parsed lifecycle rule (lifecycleRules). `prefix` is the rule's single prefix ("" when it has none: the whole
+ * bucket, or a tag/size-only filter); `conditional` is a tag or size condition narrowing it further.
  */
-export function assertNoExpiryUnderRoot(read: LifecycleRead, keyRoot: string): void {
-  if (read.status === "none") return;
+export interface LifecycleRule {
+  enabled: boolean;
+  prefix: string;
+  conditional: boolean;
+  /** An <Expiration> action (Days, Date or ExpiredObjectDeleteMarker): current versions or delete markers. */
+  expiresCurrent: boolean;
+  /** A <NoncurrentVersionExpiration> action. */
+  expiresNoncurrent: boolean;
+  /** Its NoncurrentDays when it is a decimal integer, else null. */
+  noncurrentDays: number | null;
+  /** Its NewerNoncurrentVersions is set: some noncurrent versions are kept indefinitely. */
+  keepsNewerNoncurrent: boolean;
+}
+
+/**
+ * The bucket's lifecycle rules through the hardened parser (review R4): "none" is no rules; an unreadable read or
+ * any malformed document refuses `lifecycle_unreadable`. A rule needs exactly one Status (Enabled or Disabled) and at
+ * most one prefix.
+ */
+export function lifecycleRules(read: LifecycleRead): LifecycleRule[] {
+  if (read.status === "none") return [];
   if (read.status !== "rules") refuse("lifecycle_unreadable");
-  const root = `${keyRoot}/`;
   // Review R4: the WHOLE document is parsed and consumed. One LifecycleConfiguration root; only the S3 lifecycle schema's
   // elements, each in its documented parent; matched open/close tags; text only in leaves; no attributes except the
   // root's xmlns; nothing after the root. Any other structure (a second root, an unknown or unclosed element) fails
   // closed as lifecycle_unreadable, never as "no rules".
   const doc = parseLifecycleXml((read as { xml: string }).xml);
-  for (const rule of doc.children) {
+  return doc.children.map((rule): LifecycleRule => {
     const status = rule.children.filter((c) => c.name === "Status");
     if (status.length !== 1 || (status[0]!.text !== "Enabled" && status[0]!.text !== "Disabled")) refuse("lifecycle_unreadable");
-    if (status[0]!.text === "Disabled") continue;
-    const expires = rule.children.some((c) => c.name === "Expiration" || c.name === "NoncurrentVersionExpiration");
-    if (!expires) continue;
     const prefixes: string[] = [];
-    const collect = (n: XmlNode) => { for (const c of n.children) { if (c.name === "Prefix") prefixes.push(c.text); else collect(c); } };
-    for (const c of rule.children) if (c.name === "Prefix" || c.name === "Filter") c.name === "Prefix" ? prefixes.push(c.text) : collect(c);
-    // No prefix anywhere (whole bucket, or a tag/size-only filter), or an empty one, reaches the key root.
-    const scoped = prefixes.length > 0 && prefixes.every((x) => x !== "" && !root.startsWith(x) && !x.startsWith(root));
-    if (!scoped) refuse("lifecycle_expires_key_root");
+    let conditional = false;
+    const collect = (n: XmlNode) => {
+      for (const c of n.children) {
+        if (c.name === "Prefix") prefixes.push(c.text);
+        else if (c.name === "Tag" || c.name === "ObjectSizeGreaterThan" || c.name === "ObjectSizeLessThan") conditional = true;
+        else collect(c);
+      }
+    };
+    for (const c of rule.children) if (c.name === "Prefix") prefixes.push(c.text); else if (c.name === "Filter") collect(c);
+    if (prefixes.length > 1) refuse("lifecycle_unreadable");
+    const one = (name: string) => rule.children.filter((c) => c.name === name);
+    const ncv = one("NoncurrentVersionExpiration");
+    if (ncv.length > 1 || one("Expiration").length > 1) refuse("lifecycle_unreadable");
+    const days = ncv[0]?.children.filter((c) => c.name === "NoncurrentDays") ?? [];
+    if (days.length > 1) refuse("lifecycle_unreadable");
+    return {
+      enabled: status[0]!.text === "Enabled", prefix: prefixes[0] ?? "", conditional,
+      expiresCurrent: one("Expiration").length === 1, expiresNoncurrent: ncv.length === 1,
+      noncurrentDays: days.length === 1 && /^\d{1,5}$/.test(days[0]!.text) ? Number(days[0]!.text) : null,
+      keepsNewerNoncurrent: (ncv[0]?.children ?? []).some((c) => c.name === "NewerNoncurrentVersions"),
+    };
+  });
+}
+
+/** Whether a rule can reach objects under `${keyRoot}/` (its prefix is empty, contains the root, or lies inside it). */
+export function ruleTouchesKeyRoot(rule: Pick<LifecycleRule, "prefix">, keyRoot: string): boolean {
+  const root = `${keyRoot}/`;
+  return rule.prefix === "" || root.startsWith(rule.prefix) || rule.prefix.startsWith(root);
+}
+
+/**
+ * Refuse a bucket lifecycle that could remove the sentinel (current-version Expiration), a noncurrent version
+ * the eraser relies on being gone or kept (NoncurrentVersionExpiration), or a delete marker (ExpiredObjectDeleteMarker)
+ * anywhere under the key root. An unreadable configuration refuses. Rules are matched conservatively: any rule
+ * whose prefix filter is absent, empty, or overlaps `${keyRoot}/` counts; tag-only or size filters count too.
+ * `exempt` (SESSION_ERASE_STAGES=scoped only) admits exactly the inbox lifecycle rules (inbox-lifecycle.ts
+ * isExactInboxRule): noncurrent-only expiry on the two dot-prefixed inbox namespaces, which hold no session dir.
+ */
+export function assertNoExpiryUnderRoot(read: LifecycleRead, keyRoot: string, opts: { exempt?: (rule: LifecycleRule) => boolean } = {}): void {
+  for (const rule of lifecycleRules(read)) {
+    if (!rule.enabled || !(rule.expiresCurrent || rule.expiresNoncurrent)) continue;
+    if (ruleTouchesKeyRoot(rule, keyRoot) && !opts.exempt?.(rule)) refuse("lifecycle_expires_key_root");
   }
 }
 

@@ -6,8 +6,9 @@ const key = { orgId: "o", workspaceId: "w", source: "claude", sessionId: "s" };
 const identity = { bucket: "b", keyRoot: "root", storeRef: "a".repeat(64) };
 const work: EraseWork = { ...key, ...identity, sessionIds: ["s"] };
 
-function worker(mode: "preexisting" | "worker_transition", opts: { lifecycle?: boolean | "throws" | "absent"; orgAbsent?: boolean; pass?: SweepPass } = {}) {
+function worker(mode: "preexisting" | "worker_transition", opts: { lifecycle?: "covered" | "missing" | "unreadable" | "throws" | "absent"; orgAbsent?: boolean; pass?: SweepPass } = {}) {
   const calls: string[] = [];
+  const logs: Record<string, unknown>[] = [];
   const ledger = {
     admission: async () => mode,
     next: async () => opts.pass ? null : work,
@@ -20,18 +21,18 @@ function worker(mode: "preexisting" | "worker_transition", opts: { lifecycle?: b
     sweepAuthorize: async () => 600_000,
     sweepSettle: async (_p: SweepPass, o: object) => { calls.push(`sweepSettle:${JSON.stringify(o)}`); },
   } as unknown as EraseLedger;
-  const lifecycle = opts.lifecycle ?? true;
+  const lifecycle = opts.lifecycle ?? "covered";
   const w = sessionEraseWorker({
-    ledger, identity,
+    ledger, identity, log: (f) => { logs.push(f); },
     bytes: {
       stagesAbsent: async (_k, _a, o) => { calls.push(`stagesAbsent:${o?.orgOnly ? "org" : "global"}`); return opts.orgAbsent ?? true; },
-      ...(lifecycle === "absent" ? {} : { inboxLifecycle: async () => { calls.push("lifecycle"); if (lifecycle === "throws") throw new Error("lifecycle_unavailable"); return lifecycle; } }),
+      ...(lifecycle === "absent" ? {} : { inboxLifecycle: async (gate?: () => number) => { calls.push(gate ? "lifecycle:gated" : "lifecycle"); if (lifecycle === "throws") throw new Error("lifecycle_unavailable"); return lifecycle; } }),
       erase: async () => { calls.push("bytes"); return { verified: true, transcriptObjects: 1, pointerObjects: 1, versionsDeleted: 2 } as never; },
     },
     search: { erase: async () => { calls.push("search"); } },
     searchLock: async (_w, fn) => fn(),
   });
-  return { w, calls };
+  return { w, calls, logs };
 }
 
 test("scoped: the lifecycle rule is checked, only the org-scoped prefixes are proven absent, and stagedObjects is done with 0", async () => {
@@ -42,13 +43,15 @@ test("scoped: the lifecycle rule is checked, only the org-scoped prefixes are pr
   expect(f.calls).not.toContain("stagedObjects:not_applicable:0");
   expect(f.calls).toContain("bufferedBatches:not_applicable:0");
   expect(f.calls.indexOf("recordUnverified")).toBeGreaterThan(f.calls.indexOf("stagedObjects:done:0"));
+  // The pass log states when copies go: after PROCESSING, not after the erase.
+  expect(f.logs).toContainEqual({ event: "operator_session_erase_pass", outcome: "erased_unverified", staged_copies_expire_after_processing_hours: 48 });
 });
 
-test("scoped: no covering lifecycle rule, or an unreadable one, fails retryably before any byte work", async () => {
-  for (const lifecycle of [false, "throws"] as const) {
+test("scoped: a readable configuration without the exact rule is staged_lifecycle_missing; a failed read is staged_lifecycle_unreadable", async () => {
+  for (const [lifecycle, code] of [["missing", "staged_lifecycle_missing"], ["unreadable", "staged_lifecycle_unreadable"], ["throws", "staged_lifecycle_unreadable"]] as const) {
     const f = worker("worker_transition", { lifecycle });
     await f.w.scan();
-    expect(f.calls).toEqual(["lifecycle", "stagedObjects:failed_retryable:0:staged_lifecycle_missing", "release"]);
+    expect(f.calls).toEqual(["lifecycle", `stagedObjects:failed_retryable:0:${code}`, "release"]);
   }
 });
 
@@ -71,9 +74,20 @@ test("global (no lifecycle port): the original proof over every prefix, stagedOb
   expect(f.calls).toContain("stagedObjects:not_applicable:0");
 });
 
-test("sweep passes are unchanged by scoped stages: no lifecycle read, no staged work", async () => {
+test("sweep passes re-check the rule under the request gate, report a code only, and never fail for it", async () => {
   const pass: SweepPass = { ...work, requestId: "r", passNo: 2, leaseToken: "t", hardStopAt: new Date(Date.now() + 86_400_000).toISOString(), leaseUntil: new Date(Date.now() + 15 * 60_000).toISOString() };
-  const f = worker("worker_transition", { pass });
-  await f.w.scan();
-  expect(f.calls).toEqual(["bytes", "search", 'sweepSettle:{"lateObjects":2}']);
+  const ok = worker("worker_transition", { pass });
+  await ok.w.scan();
+  expect(ok.calls).toEqual(["lifecycle:gated", "bytes", "search", 'sweepSettle:{"lateObjects":2}']);
+  expect(ok.logs.some((l) => l.outcome === "lifecycle_check")).toBe(false);
+  for (const [lifecycle, code] of [["missing", "staged_lifecycle_missing"], ["unreadable", "staged_lifecycle_unreadable"], ["throws", "staged_lifecycle_unreadable"]] as const) {
+    const f = worker("worker_transition", { pass, lifecycle });
+    await f.w.scan();
+    expect(f.calls).toEqual(["lifecycle:gated", "bytes", "search", 'sweepSettle:{"lateObjects":2}']);
+    expect(f.logs).toContainEqual({ event: "operator_session_erase_sweep", outcome: "lifecycle_check", code });
+  }
+  // A global install's sweep reads no lifecycle.
+  const g = worker("worker_transition", { pass, lifecycle: "absent" });
+  await g.w.scan();
+  expect(g.calls).toEqual(["bytes", "search", 'sweepSettle:{"lateObjects":2}']);
 });
