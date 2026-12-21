@@ -262,16 +262,16 @@ export function searchSkipsPartialSessions(env: NodeJS.ProcessEnv, entry: ReadAp
  * being ignored (as searchSkipsPartialSessions does for "skip"). Anything else refuses startup,
  * naming the variable and never its value.
  */
+export function sessionPartialRetryable(env: NodeJS.ProcessEnv, entry: ReadAppEntry): boolean {
+  const on = sessionPartialRetryableFlag(env[READ_API_SESSION_PARTIAL_RETRYABLE]);
+  if (on && entry !== "service") throw new Error(`session read api: ${READ_API_SESSION_PARTIAL_RETRYABLE} is served only by the self-host service`);
+  return on;
+}
+
 /** READ_API_SESSION_OPEN_CANONICAL (config.ts): the self-host service only; on any other entry it fails startup. */
 export function sessionOpenCanonical(env: NodeJS.ProcessEnv, entry: ReadAppEntry): boolean {
   const on = sessionOpenCanonicalFlag(env[READ_API_SESSION_OPEN_CANONICAL]);
   if (on && entry !== "service") throw new Error(`session read api: ${READ_API_SESSION_OPEN_CANONICAL} is served only by the self-host service`);
-  return on;
-}
-
-export function sessionPartialRetryable(env: NodeJS.ProcessEnv, entry: ReadAppEntry): boolean {
-  const on = sessionPartialRetryableFlag(env[READ_API_SESSION_PARTIAL_RETRYABLE]);
-  if (on && entry !== "service") throw new Error(`session read api: ${READ_API_SESSION_PARTIAL_RETRYABLE} is served only by the self-host service`);
   return on;
 }
 
