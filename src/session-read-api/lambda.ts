@@ -272,6 +272,9 @@ export function sessionPartialRetryable(env: NodeJS.ProcessEnv, entry: ReadAppEn
 export function sessionOpenCanonical(env: NodeJS.ProcessEnv, entry: ReadAppEntry): boolean {
   const on = sessionOpenCanonicalFlag(env[READ_API_SESSION_OPEN_CANONICAL]);
   if (on && entry !== "service") throw new Error(`session read api: ${READ_API_SESSION_OPEN_CANONICAL} is served only by the self-host service`);
+  // A covered open never asks the search index, so an open without `source` needs the pointer-row reader to find it.
+  if (on && !exactTrueFlag(env[READ_API_SESSION_SOURCES_ENABLED]))
+    throw new Error(`session read api: ${READ_API_SESSION_OPEN_CANONICAL} needs ${READ_API_SESSION_SOURCES_ENABLED}=true`);
   return on;
 }
 

@@ -67,29 +67,31 @@ test("a canonical cursor follows the session as it grows: no source_generation_c
   expect(f.counts().queries).toBe(0);
 });
 
-test("a first page the objects cannot answer falls back to the index; a cursor page never does", async () => {
+test("a read the objects cannot answer is a retryable 503, first page or cursor page: the index is never asked", async () => {
   for (const reason of ["deadline", "object_missing", "manifest_mismatch"] as const) {
     const f = fixture();
     f.deps.canonicalEvents!.source = async () => { throw new CanonicalReadError(reason); };
     const res = await f.get();
-    // The index is behind too, so the fallback answers its own session_partial; what matters is that it was asked.
-    expect(res.status, reason).toBe(501);
-    expect(JSON.stringify(await res.json())).toContain("session_partial");
-    expect(f.counts().partials, reason).toBeGreaterThan(0);
+    expect(res.status, reason).toBe(503);
+    expect(res.headers.get("Retry-After"), reason).toBe("1");
+    const body = JSON.stringify(await res.json());
+    expect(body, reason).toContain(`events_canonical_${reason}`);
+    expect(f.counts(), reason).toMatchObject({ queries: 0, partials: 0 });
   }
+  // Even when the index could answer, a covered open does not ask it.
   const indexed = fixture();
   indexed.state.partials = async () => ({ sessions: [], overflow: false });
   indexed.deps.canonicalEvents!.source = async () => { throw new CanonicalReadError("deadline"); };
-  expect((await indexed.get()).status).toBe(200);
-  expect(indexed.counts().queries).toBe(1);
+  expect((await indexed.get()).status).toBe(503);
+  expect(indexed.counts()).toMatchObject({ queries: 0, partials: 0 });
 
   const paged = fixture();
   const first = (await (await paged.get("&limit=1")).json()) as any;
   paged.deps.canonicalEvents!.source = async () => { throw new CanonicalReadError("deadline"); };
   const res = await paged.get(`&limit=1&cursor=${encodeURIComponent(first.nextCursor)}`);
-  expect(res.status).toBe(501);
+  expect(res.status).toBe(503);
   expect(JSON.stringify(await res.json())).toContain("events_canonical_deadline");
-  expect(paged.counts().queries).toBe(0);
+  expect(paged.counts()).toMatchObject({ queries: 0, partials: 0 });
 });
 
 test("a tenant mismatch or a foreign row never falls back and never shows content", async () => {
@@ -103,7 +105,7 @@ test("a tenant mismatch or a foreign row never falls back and never shows conten
   expect(f.counts().queries).toBe(0);
 });
 
-test("erasure after the object read wins; no live pointer goes to the index; an index cursor stays on the index", async () => {
+test("erasure after the object read wins; no live pointer is a 404, not the index; an index cursor stays on the index", async () => {
   const erased = fixture();
   erased.liveness.erased = async () => new Set(["claude\u0000new"]);
   const res = await erased.get();
@@ -112,8 +114,10 @@ test("erasure after the object read wins; no live pointer goes to the index; an 
 
   const gone = fixture();
   gone.liveness.sessionStart = async () => ({ pointers: 0, live: 0, createdAtMs: null });
-  await gone.get();
-  expect(gone.counts().reads).toBe(0);
+  const missing = await gone.get();
+  expect(missing.status).toBe(404);
+  expect(JSON.stringify(await missing.json())).toContain("session_source_missing");
+  expect(gone.counts()).toMatchObject({ reads: 0, queries: 0, partials: 0 });
 
   const indexCursor = fixture();
   indexCursor.state.partials = async () => ({ sessions: [], overflow: false });
@@ -131,9 +135,11 @@ test("the flag keeps the allowlist, the service entry and an exact source", asyn
   delete worker.deps.selfhost;
   await worker.get();
   expect(worker.counts().reads).toBe(0);
+  // No sources reader (startup refuses this; a hand-built app answers 503): never the index.
   const noSource = fixture();
-  await createReadApi(noSource.deps).request("/v1/sessions/new/events?workspace=ws-a", { headers: { authorization: "Bearer synthetic" } });
-  expect(noSource.counts().reads).toBe(0);
+  const unconfigured = await createReadApi(noSource.deps).request("/v1/sessions/new/events?workspace=ws-a", { headers: { authorization: "Bearer synthetic" } });
+  expect(unconfigured.status).toBe(503);
+  expect(noSource.counts()).toMatchObject({ reads: 0, queries: 0, partials: 0 });
 });
 
 test("READ_API_SESSION_OPEN_CANONICAL is strict and served by the self-host service only", () => {
@@ -143,7 +149,10 @@ test("READ_API_SESSION_OPEN_CANONICAL is strict and served by the self-host serv
   expect(sessionOpenCanonicalFlag("true")).toBe(true);
   expect(() => sessionOpenCanonicalFlag("1")).toThrow("READ_API_SESSION_OPEN_CANONICAL");
   expect(() => sessionOpenCanonicalFlag("TRUE")).toThrow(/must be unset/);
-  expect(sessionOpenCanonical({ READ_API_SESSION_OPEN_CANONICAL: "true" }, "service")).toBe(true);
+  expect(sessionOpenCanonical({ READ_API_SESSION_OPEN_CANONICAL: "true", READ_API_SESSION_SOURCES_ENABLED: "true" }, "service")).toBe(true);
+  // Sourceless opens need the pointer-row reader: the flag alone refuses startup.
+  expect(() => sessionOpenCanonical({ READ_API_SESSION_OPEN_CANONICAL: "true" }, "service")).toThrow("READ_API_SESSION_SOURCES_ENABLED");
+  expect(() => sessionOpenCanonical({ READ_API_SESSION_OPEN_CANONICAL: "true", READ_API_SESSION_SOURCES_ENABLED: "1" }, "service")).toThrow("READ_API_SESSION_SOURCES_ENABLED");
   expect(() => sessionOpenCanonical({ READ_API_SESSION_OPEN_CANONICAL: "true" }, "lambda")).toThrow("self-host service");
   expect(sessionOpenCanonical({}, "lambda")).toBe(false);
 });
@@ -201,19 +210,46 @@ test("an open without source resolves the one live source and serves its objects
   expect(f.counts()).toEqual({ reads: 1, queries: 0, partials: 0 });
 });
 
-test("an open without source and no single live source is left to the index, as before", async () => {
-  for (const rows of [[], [sourceRow("claude"), sourceRow("codex")]]) {
-    const f = fixture();
-    f.deps.sessionSources = async () => rows as never;
-    const res = await getNoSource(f.deps);
-    expect(f.counts().reads, `${rows.length} sources`).toBe(0);
-    expect(res.status, `${rows.length} sources`).not.toBe(200);
-  }
-  // Without the sources reader the open never resolves anything.
+test("an open without source: none is a 404, several a 409, no reader a 503; the index is never asked", async () => {
+  const none = fixture();
+  none.deps.sessionSources = async () => [] as never;
+  const r1 = await getNoSource(none.deps);
+  expect(r1.status).toBe(404);
+  expect(JSON.stringify(await r1.json())).toContain("session_source_missing");
+  expect(none.counts()).toEqual({ reads: 0, queries: 0, partials: 0 });
+
+  const two = fixture();
+  two.deps.sessionSources = async () => [sourceRow("claude"), sourceRow("codex")] as never;
+  const r2 = await getNoSource(two.deps);
+  expect(r2.status).toBe(409);
+  expect(JSON.stringify(await r2.json())).toContain("session_source_ambiguous");
+  expect(two.counts()).toEqual({ reads: 0, queries: 0, partials: 0 });
+
+  const unwired = fixture();
+  const r3 = await getNoSource(unwired.deps);
+  expect(r3.status).toBe(503);
+  expect(unwired.counts()).toEqual({ reads: 0, queries: 0, partials: 0 });
+});
+
+test("a canonical cursor re-resolves the source: a second source appearing between pages is a 409, never the index", async () => {
   const f = fixture();
-  const res = await getNoSource(f.deps);
-  expect(f.counts().reads).toBe(0);
-  expect(res.status).not.toBe(200);
+  let rows = [sourceRow("claude")];
+  f.deps.sessionSources = async () => rows as never;
+  const api = createReadApi(f.deps);
+  const get = (q: string) => api.request(`/v1/sessions/new/events?workspace=ws-a${q}`, { headers: { authorization: "Bearer synthetic" } });
+  const first = (await (await get("&limit=1")).json()) as any;
+  expect(first.nextCursor.startsWith(CANONICAL_CURSOR_PREFIX)).toBe(true);
+  const readsAfterFirst = f.counts().reads;
+  rows = [sourceRow("claude"), sourceRow("codex")];
+  const res = await get(`&limit=1&cursor=${encodeURIComponent(first.nextCursor)}`);
+  expect(res.status).toBe(409);
+  expect(JSON.stringify(await res.json())).toContain("session_source_ambiguous");
+  expect(f.counts()).toMatchObject({ reads: readsAfterFirst, queries: 0, partials: 0 });
+  // Back to one source: the same cursor continues.
+  rows = [sourceRow("claude")];
+  const next = await get(`&limit=1&cursor=${encodeURIComponent(first.nextCursor)}`);
+  expect(next.status).toBe(200);
+  expect(await ids(next)).toEqual(["e-2"]);
 });
 
 test("a resolved source erased before or during the read answers 404 and no content leaves", async () => {
@@ -233,4 +269,22 @@ test("a resolved source erased before or during the read answers 404 and no cont
   const r2 = await getNoSource(during.deps);
   expect(r2.status).toBe(404);
   expect(JSON.stringify(await r2.json())).not.toContain("live-message");
+});
+
+test("a fence that commits during a failed read is a 404, not a retry, and the index is never asked", async () => {
+  const f = fixture();
+  let fenced = false;
+  f.deps.sessionSources = async () => [sourceRow("claude")] as never;
+  f.deps.operatorErased = async () => fenced;
+  f.deps.canonicalEvents!.source = async () => { fenced = true; throw new CanonicalReadError("deadline"); };
+  const res = await getNoSource(f.deps);
+  expect(res.status).toBe(404);
+  expect(res.headers.get("Retry-After")).toBeNull();
+  expect(f.counts()).toMatchObject({ queries: 0, partials: 0 });
+  // Unfenced, the same failure is the retry.
+  const g = fixture();
+  g.deps.sessionSources = async () => [sourceRow("claude")] as never;
+  g.deps.operatorErased = async () => false;
+  g.deps.canonicalEvents!.source = async () => { throw new CanonicalReadError("deadline"); };
+  expect((await getNoSource(g.deps)).status).toBe(503);
 });
