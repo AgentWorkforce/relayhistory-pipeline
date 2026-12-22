@@ -1,7 +1,7 @@
 /** Pure wire validation shared by the ingest app. Self-host authentication stays outside the hosted worker. */
 import { z } from "zod";
 
-const origin = "relay-events:chatgpt";
+export const SHEPHERD_ORIGIN = "relay-events:chatgpt";
 const one = z.literal(1);
 const session = z.string().regex(/^chatgpt-[a-f0-9]{64}$/);
 const text = z.string().refine(s => !s.includes("\0") && Buffer.byteLength(s) <= 16384);
@@ -22,13 +22,13 @@ const payload = z.union([
 const request = z.strictObject({
   protocolVersion: one,
   batch: z.strictObject({
-    schema_version: one, origin_id: z.literal(origin), generation: one,
+    schema_version: one, origin_id: z.literal(SHEPHERD_ORIGIN), generation: one,
     batch_id: z.string().regex(/^relay-shepherd:[a-f0-9]{64}$/), job_id: z.literal("cloud-history-sync"),
-    destination_id: z.literal("relayhistory"), instance_id: z.literal(origin),
+    destination_id: z.literal("relayhistory"), instance_id: z.literal(SHEPHERD_ORIGIN),
     account_id: z.string().regex(/^relayhistory:[0-9a-f]{64}$/), mapping_version: z.literal("relayhistory-delivery-v1"),
     records: z.tuple([z.strictObject({
       schema_version: one, revision: one, revision_id: z.string(), record_id: z.string(),
-      source: z.literal("chatgpt"), session_id: session, origin_id: z.literal(origin),
+      source: z.literal("chatgpt"), session_id: session, origin_id: z.literal(SHEPHERD_ORIGIN),
       operation: z.literal("upsert"), kind: z.enum(["history","session_event"]), payload,
     })]),
   }),

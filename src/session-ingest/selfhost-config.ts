@@ -640,6 +640,9 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
   try { eraseFence = s3EraseFenceMode(env[S3_ERASE_FENCE_VAR]) === "on"; } catch { throw new Error(`96bulls: ${S3_ERASE_FENCE_VAR} must be off or on`); }
   const ledger = selfhostLedger(env, { sessionSelection, sessionErase, uploadConsent, eraseRuntime, eraseFence });
   const ledgerLogCommit = selfhostLedgerLogCommit(env);
+  // Log admission acknowledges append before a materializer can still refuse the delivery.
+  if (shepherdBatch === "true" && ledgerLogCommit === "on")
+    throw new Error(`RELAYHISTORY_SELFHOST_SHEPHERD_BATCH=true refuses ${INGEST_LEDGER_LOG_COMMIT_VAR}=on`);
   const ledgerLogErase = selfhostLedgerLogErase(env, ledger, ledgerLogCommit);
   const analytics = analyticsConfig(env, "selfhost");
   const claimLockBusy = routingFlag(env[SELFHOST_CLAIM_LOCK_BUSY_VAR]);

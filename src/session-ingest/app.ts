@@ -941,7 +941,7 @@ export function createIngestApp(deps: IngestAppDeps) {
         // grant a separate admission-status read to a batch credential.
         const outcome = async () => {
           const status = await admissionStatus(deps.deliver.target.store, deps.deliver.target.keyRoot,
-            tenant, prepared.originId, prepared.receipt.receiptId);
+            tenant, prepared.originId, prepared.receipt.receiptId, { requireCommit: true });
           // A refusal only settles one attempt. Other witnesses may still admit.
           // Return a retryable result without enqueuing again or claiming success.
           if (status.state === "refused") throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");

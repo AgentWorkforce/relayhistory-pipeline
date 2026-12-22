@@ -3,7 +3,8 @@ import { createHash, randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { MANIFEST_ADVANCED_CHANNEL, MANIFEST_ADVANCED_SQL } from "../../shared/manifest-advance.ts";
 import { objectKey } from "../../shared/vendor.ts";
-import { ADMISSION_HEADER, ADMISSION_QUEUED, receiptDir, writeOutcome } from "../async-admission.ts";
+import { enableLogMode, logKeys } from "../ledger-log.ts";
+import { admissionStatus, ADMISSION_HEADER, ADMISSION_QUEUED, receiptDir, writeOutcome } from "../async-admission.ts";
 import { fenceAuthorityKey } from "../ledger-s3.ts";
 import type { SelfhostAdmissionConsumer } from "../selfhost-admission.ts";
 import { selfhostIngestHttpServer, selfhostIngestRuntime } from "../selfhost-server.ts";
@@ -42,7 +43,7 @@ async function setup(mode: "sync" | "async" | "off") {
   const notifications: unknown[] = [];
   let consumer: SelfhostAdmissionConsumer | undefined;
   const runtime = selfhostIngestRuntime({
-    keyRoot: "96bulls", maxPerUser: 4, maxPerOrg: 32, ledger: "s3",
+    shepherdBatch: mode !== "off", ledgerLogCommit: "off", keyRoot: "96bulls", maxPerUser: 4, maxPerOrg: 32, ledger: "s3",
     ...(mode === "async" ? { admission: {mode, concurrency: 1, scanIntervalMs: 15000, maxAttempts: 3} } : {}),
   }, {
     // A successful commit should emit only the sealed live-index hint.
@@ -192,6 +193,51 @@ describe("single-use shepherd batch grants", () => {
         expect(validShepherdRequest(raw)).toBe(false);
       }
     }
+  });
+
+  test("a mixed-version admitted marker cannot prove a commit", async () => {
+    const s = await setup("async");
+    const { receiptId } = await (await s.post()).json() as { receiptId: string };
+    for (const code of ["accepted", "replay"]) {
+      await writeOutcome(s.store, receiptDir("96bulls", TENANT, origin_id, receiptId),
+        { v: 1, state: "admitted", code, atMs: Date.now() });
+      // Ordinary admission status retains its append semantics.
+      expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId)).toEqual({ receiptId, state: "admitted" });
+      const response = await s.post();
+      expect(response.status).toBe(503);
+      expect(response.headers.get(ADMISSION_HEADER)).toBeNull();
+    }
+    await s.drain();
+    expect((await s.post()).status).toBe(200);
+  });
+
+  test("a mixed log consumer cannot append the shepherd inbox or report success", async () => {
+    const s = await setup("async");
+    const { receiptId } = await (await s.post()).json() as { receiptId: string };
+    const keys = logKeys("96bulls", TENANT, origin_id);
+    await enableLogMode(s.store, keys, null, { writer: "operator" });
+    let consumer: SelfhostAdmissionConsumer | undefined;
+    const settings = { keyRoot: "96bulls", maxPerUser: 4, maxPerOrg: 32, ledger: "s3" as const,
+      ledgerLogCommit: "on" as const, admission: { mode: "drain" as const, concurrency: 1, scanIntervalMs: 15000, maxAttempts: 3 } };
+    const parts = { store: s.store, run: async () => ({ rows: [] }), verify: async () => { throw new Error("unexpected auth"); },
+      ready: async () => true, close: async () => {} };
+    expect(() => selfhostIngestRuntime({ ...settings, shepherdBatch: true }, parts)).toThrow("refuses INGEST_LEDGER_LOG_COMMIT=on");
+    const replica = selfhostIngestRuntime(settings, parts, { startConsumer: false, onConsumer: c => { consumer = c; } });
+    close.push(() => replica.close());
+    await consumer!.scan();
+    await consumer!.settle();
+    await s.drain();
+    expect(await s.store.head(objectKey(keys.entry(1)))).toBeUndefined();
+    expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId)).toEqual({ receiptId, state: "pending" });
+    expect(s.notifications).toEqual([]);
+    expect((await s.post()).status).toBe(202);
+  });
+
+  test("synchronous S3 admission also refuses an already open shepherd log", async () => {
+    const s = await setup("sync");
+    await enableLogMode(s.store, logKeys("96bulls", TENANT, origin_id), null, { writer: "operator" });
+    expect((await s.post()).status).toBe(503);
+    expect(s.notifications).toEqual([]);
   });
 
   test("one attempt refused while another is pending cannot produce a terminal refusal", async () => {

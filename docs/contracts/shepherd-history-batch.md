@@ -51,6 +51,29 @@ without requeuing refused content. Stop after the producer retry budget
 and reconcile unconfirmed deliveries against the authorized reader.
 Admission does not establish search visibility or override later deletion.
 
+## Canonical delivery and upgrades
+
+Use the normal canonical ledger. The S3 path supports synchronous and
+asynchronous admission with `INGEST_LEDGER_LOG_COMMIT=off` (the default).
+Startup rejects the combination of shepherd batches and log commit. An
+append alone is durable, but the log materializer can subsequently refuse
+the delivery after a policy change, deletion or conflict. Never enable log
+mode for the reserved `relay-events:chatgpt` origin.
+
+Update all replicas and consumers sharing the inbox before enabling
+shepherds. A consumer that sees an open log for this origin leaves the item
+for retry. The S3 ledger also checks the stream at claim and commit. If
+there is an existing open log, pause the producer and use the normal
+[log rollback procedure](../design/s3-ledger-log-commit.md) to finish
+materialization and close the stream before resuming.
+
+Only canonical delivery or its committed replay supplies the internal
+commit evidence required for a shepherd HTTP 200. An admitted marker
+from an older or log-mode consumer lacks that evidence, even if its
+outcome code is `accepted` or `replay`. Recovery returns 503 without
+requeueing it. Reconcile such receipts against the authorized reader.
+The ordinary delivery status endpoint retains its existing semantics.
+
 ## Live sessions and session open
 
 A committed manifest follows the same sealed notification path as ordinary

@@ -472,7 +472,7 @@ export class PrivacyControlPending extends Error {
 
 // ---- outcomes ----
 
-export interface AdmissionOutcome { v: 1; state: "admitted" | "refused"; code: string; atMs: number }
+export interface AdmissionOutcome { v: 1; state: "admitted" | "refused"; code: string; atMs: number; committed?: true }
 
 export async function writeOutcome(store: ObjectStore, dir: string, outcome: AdmissionOutcome): Promise<void> {
   await store.put(objectKey(outcomeKey(dir, outcome.state)), encoder.encode(JSON.stringify(outcome)), { contentType: "application/json" });
@@ -489,10 +489,12 @@ async function readOutcome(store: ObjectStore, dir: string, state: "admitted" | 
 }
 
 /** GET /v1/delivery/admission: admitted wins over refused (a later attempt may admit what an earlier one could not). */
-export async function admissionStatus(store: ObjectStore, keyRoot: string, tenant: LedgerTenant, originId: string, receiptId: string) {
+export async function admissionStatus(store: ObjectStore, keyRoot: string, tenant: LedgerTenant, originId: string, receiptId: string, options?: { requireCommit: true }) {
   assertInboxTenant(keyRoot, tenant.orgId);
   const dir = receiptDir(keyRoot, tenant, originId, receiptId);
   const admitted = await readOutcome(store, dir, "admitted");
+  if (admitted && options?.requireCommit && admitted.committed !== true)
+    throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
   if (admitted) return { receiptId, state: "admitted" as const };
   const refused = await readOutcome(store, dir, "refused");
   if (refused) return { receiptId, state: "refused" as const, code: refused.code };

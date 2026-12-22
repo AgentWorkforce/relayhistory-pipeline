@@ -668,6 +668,8 @@ export interface S3LedgerOptions {
    * reads, so it adds a request but no serial round trip. Default false: no extra request, byte-identical to before.
    */
   logModeGuard?: boolean;
+  /** Check this reserved origin at claim and commit even when the general log guard is off. */
+  guardLogOrigin?: string;
   /**
    * true: a reset only BEGINS (records the request id, resets + 1, lastResetAtMs: one fence CAS) and answers at
    * once; it never lists owner stubs. For a caller with a hard subrequest budget (the Worker's fence mirror,
@@ -939,7 +941,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
   const claimCompletesResets = opts.claimCompletesResets ?? true;
   /** logModeGuard: the stream's log mode marker, read beside the first reads; absent when the guard is off. */
   const logModeRead = (tenant: LedgerTenant, originId: string): Promise<boolean> =>
-    opts.logModeGuard
+    opts.logModeGuard || opts.guardLogOrigin === originId
       // Log mode: entry 0 exists and no close marker (an operator rollback hands the stream back to legacy).
       ? Promise.all([store.head(objectKey(logKeys(keyRoot, tenant, originId).entry(0))), store.head(objectKey(logKeys(keyRoot, tenant, originId).closed))])
         .then(([zero, closed]) => zero !== undefined && closed === undefined, () => { throw new LedgerUnavailableError("ledger_log_mode_unreadable"); })

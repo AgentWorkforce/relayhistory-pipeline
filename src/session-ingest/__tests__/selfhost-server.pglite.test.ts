@@ -167,6 +167,18 @@ describe("self-host ingest edge over node:http", () => {
     }
   });
 
+  test("shepherds require canonical admission even with the async S3 ledger", () => {
+    const base = env("https://control.example.test", {
+      INGEST_LEDGER: "s3", SELFHOST_INGEST_ADMISSION: "async",
+      RELAYHISTORY_SELFHOST_SHEPHERD_BATCH: "true", RELAYHISTORY_SELFHOST_SHEPHERD_SECRET: "s".repeat(32),
+    });
+    expect(selfhostIngestConfig(base)).toMatchObject({ ledger: "s3", admission: { mode: "async" }, shepherdBatch: true });
+    const log = { ...base, INGEST_LEDGER_LOG_COMMIT: "on" };
+    expect(() => selfhostIngestConfig(log)).toThrow("refuses INGEST_LEDGER_LOG_COMMIT=on");
+    expect(selfhostIngestConfig({ ...log, RELAYHISTORY_SELFHOST_SHEPHERD_BATCH: "false" }))
+      .toMatchObject({ ledgerLogCommit: "on" });
+  });
+
   test("shepherd and Desktop introspection use separate bearers without fallback on refusal", async () => {
     const rc = await relaycontrol(() => ({ status: 200, body: { active: false } }));
     const secret = "s".repeat(32);

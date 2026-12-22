@@ -10,9 +10,10 @@
  * pending, generation mismatch, slot busy, S3) and for a malformed message or inbox (which
  * then walks to the DLQ for an operator, never silently dropped).
  */
+import { SHEPHERD_ORIGIN } from "./shepherd-request.ts";
 import { checkUploadConsent, UploadConsentRequired, type UploadConsentConfig } from "./upload-consent.ts";
 import { isObjectStoreError, objectKey } from "../shared/vendor.ts";
-import type { DeliverDeps } from "./deliver.ts";
+import type { DeliverDeps, DeliverResult } from "./deliver.ts";
 import { ClaimLockBusy, deliverPrepared, IngestUnavailable, isOrgAdmissionHeld, ORG_ADMISSION_HELD_RETRY_AFTER_SECONDS } from "./deliver.ts";
 import { log } from "../shared/log.ts";
 import { LedgerUnavailableError, ORG_ADMISSION_HELD_CODE, type FrozenWitnessInput, type LedgerTenant } from "./ledger.ts";
@@ -152,17 +153,21 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
   const lagMs = Math.max(0, now - receivedAtMs);
   const dir = receiptDir(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId);
   const read = Date.now() - readStarted;
-  const finish = async (state: "admitted" | "refused", code: string, delivered?: Record<string, number>): Promise<AdmissionAction> => {
+  const finish = async (state: "admitted" | "refused", code: string, delivery?: DeliverResult): Promise<AdmissionAction> => {
     const t = Date.now();
     try {
-      await writeOutcome(store, dir, { v: 1, state, code, atMs: now });
+      // Only the deliverPrepared path supplies this evidence. A log append, old
+      // consumer or frozen receipt can use identical outcome codes without a commit.
+      const proof = prepared.originId === SHEPHERD_ORIGIN && delivery &&
+        delivery.outcome !== "accepted_buffered" && delivery.outcome !== "accepted_staged" ? { committed: true as const } : {};
+      await writeOutcome(store, dir, { v: 1, state, code, atMs: now, ...proof });
       await tombstoneInbox(store, key);
     } catch (error) {
       // Re-running is idempotent (claim replay / the same refusal); the outcome must not be lost.
       return { action: "retry", delaySeconds: backoffSeconds(attempts), code: "outcome_unavailable", error };
     }
     // Per-phase wall time (codes only): the inbox read, deliverPrepared's own phases, and the outcome writes.
-    const timingMs = { read, ...(delivered ?? {}), finish: Date.now() - t };
+    const timingMs = { read, ...(delivery?.stats.timing_ms ?? {}), finish: Date.now() - t };
     return { action: "ack", outcome: state, code, lagMs, timingMs };
   };
   try {
@@ -186,6 +191,9 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
       : undefined;
     // Log mode is decided per stream by its durable marker, never by this message: a legacy stream stays legacy.
     if (deps.logStreams && await deps.logStreams.isLogMode(tenant, prepared.originId)) {
+      // A consumer configured differently from the HTTP replica can pick this inbox
+      // object up. Preserve it for retry rather than append or tombstone it.
+      if (prepared.originId === SHEPHERD_ORIGIN) throw new LedgerUnavailableError("ledger_stream_log_mode");
       const logStreams = deps.logStreams;
       const outcome = await logStreams.admit(tenant, prepared, { journalSeq, ...(consentGate ? { consent: consentGate } : {}), ...(consentCap ? { consentCap } : {}) });
       // A batch the materializer already skipped for good (its skip record): a replay of it answers refused, never
@@ -225,7 +233,7 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
       admissionGate: () => assertNoLaterPrivacyControl(store, keyRoot, tenant, journalSeq, (deps.nowMs ?? Date.now)()),
       ...(consentGate ? { consentGate } : {}),
     }, tenant, prepared);
-    return finish("admitted", result.outcome, result.stats.timing_ms);
+    return finish("admitted", result.outcome, result);
   } catch (error) {
     const c = classify(error, attempts);
     if ("terminal" in c) return finish("refused", c.terminal);
