@@ -800,6 +800,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "function sessions.session_share_check_for",
     sql: "SELECT to_regprocedure('sessions.session_share_check_for(text,text,text,timestamp with time zone)') IS NOT NULL AS applied",
   },
+  "upstream:20261222010000_operator_erase_transition_reclassify.sql": {
+    evidence: "the operator erase install-mode transition counts and the reclassifying worker transition",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.operator_erase_install_mode') AND attname='reclassified_at_transition' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.operator_erase_select_worker_transition_v1(boolean,text,text)') AND prosrc LIKE '%operator_erase_reclassify%') AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",
@@ -808,6 +812,7 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
 
 /** The ALTER-only and replacement steps the CREATE inventory alone can't see. */
 export const NON_CREATE_STEPS = [
+  "upstream:20261222010000_operator_erase_transition_reclassify.sql",
   "upstream:20261208000000_buffered_gc_defer_over_budget.sql",
   "upstream:20261208010000_work_group_hosted_evidence.sql",
   "upstream:20261205000000_buffered_gc_native_key_lookup.sql",

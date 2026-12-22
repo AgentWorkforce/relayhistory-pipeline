@@ -1822,7 +1822,7 @@ describe("the ordered migration lanes: contiguous prefixes, no unledgered footpr
         .filter((n) => n.startsWith("upstream:") || n.startsWith("96bulls:"))
         .sort();
       expect(await schemaRows(db)).toEqual(all);
-      for (const sentinel of [CATCH_UP, ACTIVATION, UNVERIFIED, OWNER_ERASE, SHARE_CHECK, "96bulls:0007_summary_erase_cutover.sql"])
+      for (const sentinel of [CATCH_UP, ACTIVATION, UNVERIFIED, OWNER_ERASE, SHARE_CHECK, "upstream:20261222010000_operator_erase_transition_reclassify.sql", "96bulls:0007_summary_erase_cutover.sql"])
         expect([sentinel, (await db.query<{ applied: boolean }>(MIGRATION_SENTINELS[sentinel]!.sql)).rows[0]?.applied]).toEqual([sentinel, true]);
       expect(await schemaVerdict(await expectedSchema(), transact(db))).toEqual({ ok: true });
       expect(await failure(runMigrations(client(db), { profile: LOCAL }))).toBeNull();
@@ -2895,7 +2895,20 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     const workGroupEvidenceCatchUp = "upstream:20261208011000_work_group_evidence_catch_up.sql";
     const workGroupHostedEvidence = "upstream:20261208010000_work_group_hosted_evidence.sql";
     const GC_DEFER = "upstream:20261208000000_buffered_gc_defer_over_budget.sql";
-    // 20261216060000 (share check) is newest: the owner erase down refuses until it is off; its own down drops one function.
+    // 20261222010000 (operator erase transition reclassify) is newest: the share check and 030000 downs refuse until
+    // it is off; its own down restores 030000's two function bodies and drops the transition count columns.
+    const reclassify = "upstream:20261222010000_operator_erase_transition_reclassify.sql";
+    expect(await names()).toContain(reclassify);
+    expect((await failure(rollback("20261216060000_session_share_check.down.sql")))?.code).toBe("55000");
+    expect((await failure(rollback("20261208030000_operator_erase_unverified_receipts.down.sql")))?.code).toBe("55000");
+    await rollback("20261222010000_operator_erase_transition_reclassify.down.sql");
+    expect(await names()).not.toContain(reclassify);
+    for (const [name, tag, sig] of [["operator_erase_select_worker_transition_v1", "$select_transition$", "sessions.operator_erase_select_worker_transition_v1(boolean,text,text)"],
+      ["operator_erase_receipt_class", "$receipt_class$", "sessions.operator_erase_receipt_class()"]] as const)
+      expect((await procSrc(sig)).s).toBe(bodyOf("20261208030000_operator_erase_unverified_receipts.sql", name, tag));
+    expect(await relation("sessions.operator_erase_install_mode")).toBe("sessions.operator_erase_install_mode");
+    expect((await db.query("SELECT 1 FROM pg_attribute WHERE attrelid='sessions.operator_erase_install_mode'::regclass AND attname='reclassified_at_transition' AND NOT attisdropped")).rows).toEqual([]);
+    // 20261216060000 (share check) is newest now: the owner erase down refuses until it is off; its own down drops one function.
     const shareCheck = "upstream:20261216060000_session_share_check.sql";
     expect(await names()).toContain(shareCheck);
     expect((await failure(rollback("20261211001000_owner_session_erase.down.sql")))?.code).toBe("55000");

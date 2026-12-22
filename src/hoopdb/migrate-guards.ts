@@ -126,7 +126,8 @@ export const MIGRATION_LATE_INSERTIONS = [
   //   ingest_operator_runtime_begin late-bound; 20261216060000 refuses any session with a receipt,
   //   whatever its status. Neither creates, replaces or alters anything 030000 creates or replaces,
   //   so 030000 applied after them yields the same catalog as in file order (pg-proof).
-  // Rollbacks stay name-ordered: on a cut-1 database 012000 and 011000 come off before 030000.
+  // Rollbacks stay name-ordered, newest first: on a cut-1 database 030000 comes off first (its down refuses while any
+  // later step is recorded), then 012000 and 011000, even though they were applied after it.
   {
     migration: "upstream:20261208011000_work_group_evidence_catch_up.sql",
     sha: "d38836560b2e917c2574aedbcdc2d94a329cd9ee519d640898d75dd3a8bdeefd",

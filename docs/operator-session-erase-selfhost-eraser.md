@@ -289,9 +289,11 @@ Design: [operator-erase-summary-workers.md](design/operator-erase-summary-worker
 read). A request already sent can still land after the erase. The in-service worker (`buildSelfhostEraseRuntime`)
 therefore passes `summarySentinels`. The standalone Job and the location-based CLI do not, and are unchanged.
 
-For every session directory in the plan (storage discovery, which counts versions and delete markers, unioned with the
-caller's `knownSessionDirs` from `session_index` manifest keys), before any other deletion, the worker does the
-following, one directory at a time:
+For every session directory in the plan, before any other deletion, the worker does the following, one directory at a
+time. The plan's directories come from storage discovery, which counts versions and delete markers. The eraser also
+accepts `knownSessionDirs` (for example from `session_index` manifest keys) and unions them in, but the in-service
+worker does not pass them yet (`selfhost-runtime.ts`, TODO): the SQL side does not expose the scope's manifest keys, so
+today the fenced set is storage discovery only. A directory with no version left at all is therefore not fenced.
 
 1. Takes Bob's own summary locks for both keys, EXCLUSIVE and in C order, on one dedicated transaction (`summaryLockPort`:
    `pg_advisory_xact_lock(hashtextextended('96bulls:summary:' || key, 0))`, the full object key including the key
@@ -310,6 +312,13 @@ following, one directory at a time:
 
 Verification then accepts exactly the pinned sentinel versions, each still current, and nothing else.
 
+Counts. Each rerun (a retried erase pass, every re-verify sweep pass) installs fresh sentinels and purges the previous
+ones. A replaced sentinel is not a late object: `versionsDeleted` and `transcriptObjects` leave out a version this run
+installed and any version at a summary key whose listed size is exactly the sentinel's constant size (51 bytes; a
+summary envelope is always larger), and report them as `summarySentinelsReplaced`. A sweep pass with no late write
+therefore settles `lateObjects: 0` and does not pull the next pass forward. Size is used only for this count, never as
+proof; a version listed without a size is counted.
+
 A request sent earlier with a fixed condition gets 412 at the store. The sentinel ETag is the MD5 of a nonce body, so
 no writer read it before. Active legacy code is different: it re-HEADs and would If-Match the sentinel's own ETag (the
 negative-control tests). The lock drain and the separate database cutover exist because of that case.
@@ -327,6 +336,31 @@ The eraser identity additionally needs `s3:PutObject` on `<keyRoot>/*/summary/*.
 `s3:GetBucketVersioning`, `s3:GetLifecycleConfiguration` and `s3:GetEncryptionConfiguration`. It needs no
 `GetObject`, because the sentinel is identified by the version id the eraser created. On Azure the same step uses a
 conditional Put Blob (metadata `summary_erased`). Azure lifecycle management policies are not read yet.
+
+### Rolling out 96bulls 0007 (lockstep)
+
+`0007_summary_erase_cutover` removes every direct privilege of the runtime role on `sessions.session_summaries`.
+Every Bob Costas release before it reads that table directly, and every release after it reads
+`session_summaries_runtime` and writes through `summary_publish_v1`, which exist only from `0007` on. So:
+
+1. Apply the migration first, then roll out the services image. Between the two, summaries are down: an old Bob fails
+   before any object request, and its jobs retry. Ingest is unaffected.
+2. There is no image rollback past `0007`: an older image cannot write summaries on a migrated database. Roll forward
+   instead.
+3. Only after every Bob and Referee replica runs the new image may the owner attest it and select the worker
+   transition.
+
+### The worker transition on an install that already has receipts
+
+On a `preexisting` install where summary or status workers have run, every erase begin and retry refuses
+(`RH013`, 503 `unsupported_storage`) until the owner selects the worker transition
+(`supabase/operations/operator_erase_select_worker_transition.sql`). Since `20261222010000` the transition is
+selectable whatever receipts exist: in one transaction it reclassifies every `in_progress` or `failed` `zero_worker`
+receipt as `legacy_unverified` and leaves `completed` receipts as they are (counts on the install mode). A run that was
+in progress at the upgrade waits, fenced, until then; it is never completed as `zero_worker` (its completion is
+withheld), and after the transition (with `SESSION_ERASE_WORKER_TRANSITION=1` and
+`SESSION_ERASE_UNVERIFIED_OUTCOME=1` on ingest) the worker drains it to `erased_unverified`. A reclassified `failed`
+receipt retries on the next DELETE as `legacy_unverified`.
 
 ## Limits
 

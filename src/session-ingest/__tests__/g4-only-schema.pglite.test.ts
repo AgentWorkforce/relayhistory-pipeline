@@ -295,6 +295,7 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       "20261208030000_operator_erase_unverified_receipts.sql",
       "20261211001000_owner_session_erase.sql",
       "20261216060000_session_share_check.sql",
+      "20261222010000_operator_erase_transition_reclassify.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);

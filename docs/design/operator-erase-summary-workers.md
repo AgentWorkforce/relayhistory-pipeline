@@ -1,8 +1,10 @@
 # Operator erase with Bob Costas and Referee running (self-host)
 
-Status: **proposal, revision 5**, base `main` 93f2b2df. Nothing here is
-implemented yet. Source only: no migration application, deploy, flag change,
-IAM or customer data. The chart allowlist stays empty. Owner:
+Status: **revision 7, cut 1 implemented in source** (migrations `20261208030000_operator_erase_unverified_receipts`,
+`20261222010000_operator_erase_transition_reclassify` and 96bulls `0007_summary_erase_cutover`; the summary sentinels in
+`src/session-erase/`). R7.4 (the verified path) is not implemented: `operator_erase_eligible_v1` is a constant false.
+Sections 1 to 7 keep the revision 5 and 6 reasoning as written. Source only: no migration application, deploy, flag change,
+IAM or customer data has been made. The chart allowlist stays empty. Owner:
 `sessions-erase-worker-fence`. Lead: `layered-sessions-pipeline`. Independent
 protocol review: `hard-delete-owner`.
 
@@ -194,6 +196,37 @@ the full rev 6 pass succeeded. `failed → in_progress` by repeat DELETE (unchan
 terminal for status: sweeps never change it, expiry never changes it, and **nothing promotes it**. A late
 object found by a sweep is purged and counted; status unchanged. New CHECKs: `erased_unverified ⇒ NOT
 bytes_erased AND completed_at IS NULL`, and `completed ⇒ verification_class = 'verified'`.
+
+### R7.1a Installs that already have receipts (20261222010000)
+
+`20261208030000` (released in cut 1, so never edited) refused erase begin and retry on a `preexisting` install with
+summary or status worker history, but allowed the worker transition only while no receipt existed at all. An install
+that had ever erased (for example main with owner erase live and Bob running) could then never erase again, and runs in
+progress at the upgrade stayed fenced and were never finished. `20261222010000` changes this forward:
+
+- The transition is selectable whatever receipts exist. In its transaction, under GLOBAL EXCLUSIVE (which every begin
+  and retry takes), every `in_progress` or `failed` `zero_worker` receipt becomes `legacy_unverified` (its
+  `bytes_erased` claim cleared), then the mode changes. `completed` receipts are left as they are: their result was
+  already reported. The install mode records `reclassified_at_transition` and `completed_at_transition`;
+  `receipts_at_transition` stays 0, meaning no receipt that could still complete as `zero_worker` survives.
+- A `zero_worker` receipt completes only while the install is `preexisting` with no worker history at that moment.
+  Otherwise its completion is withheld like a legacy one (`completion_withheld`, status stays `in_progress`).
+- The runtime is unchanged. On a `preexisting` install with history, admission still refuses before `next()`, so an
+  in-flight run waits, fenced, until the owner selects the transition, and is then drained by the worker-transition
+  path to `erased_unverified`. A reclassified `failed` receipt retries as `legacy_unverified`.
+
+The safety property is unchanged: no erase reports `completed` with class `zero_worker` while an unfenced summary
+writer could still write. The transition's attestation (every Bob and Referee replica on the qualified image, 0007
+applied) is what makes summary writers fenced; reclassification only lowers what a receipt may claim.
+
+### R7.1b Known gap: `service_role` on `session_summaries`
+
+`0007` does not revoke the `GRANT ALL ON sessions.session_summaries TO service_role` from `0002`. `0007` is part of
+the released cut-1 schema and is not edited. In Supabase mode the summary writer connects as `service_role` and, after
+`0007`, uses only the definer functions and `session_summaries_runtime`, but whether every other Supabase-mode reader
+of the base table has moved off it is not proven here, so a revoke is deferred to a separately reviewed 96bulls step.
+Until then a `service_role` writer of an old image can still write the base table; the `0007` statement gate and row
+guard still apply to it.
 
 ## R7.2 Consumers (all must render `erased_unverified` as "deleted, residual unverified", never "verified")
 

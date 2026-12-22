@@ -10,7 +10,8 @@ import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { applySupabaseSchema, REPO_ROOT } from "../../session-ingest/__tests__/pglite-schema.ts";
+import { applySupabaseSchema, migrationFiles, REPO_ROOT } from "../../session-ingest/__tests__/pglite-schema.ts";
+import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
 import { erasureReceipt } from "../receipt.ts";
 
 setDefaultTimeout(120_000);
@@ -29,12 +30,21 @@ const ARTIFACTS = ["transcriptObjects", "stagedObjects", "bufferedBatches", "buf
   "directoryRows", "catalogRows", "largeReadJobs", "searchDocuments", "briefDocuments", "summaries", "briefs",
   "replayPublications", "analysisPublications", "historyDerivedObjects"];
 
-async function database(opts: { until?: string } = {}) {
+/**
+ * `skip` leaves those supabase migrations and 96bulls steps out (a main install without the cut-1 steps); the test
+ * applies them later as the upgrade does.
+ */
+async function database(opts: { until?: string; skip?: readonly string[] } = {}) {
   const db = new PGlite({ extensions: { btree_gin, pg_trgm } }); open.push(db);
-  await applySupabaseSchema(db, { until: opts.until ?? null });
+  if (opts.skip?.length) {
+    await db.exec(readFileSync(join(REPO_ROOT, "supabase/tests/supabase_shim.sql"), "utf8"));
+    for (const f of SESSION_BOOTSTRAP_FILES) await db.exec(readFileSync(join(REPO_ROOT, f), "utf8"));
+    for (const f of migrationFiles(REPO_ROOT, opts.until ?? null))
+      if (!opts.skip.includes(f)) await db.exec(readFileSync(join(REPO_ROOT, "supabase/migrations", f), "utf8"));
+  } else await applySupabaseSchema(db, { until: opts.until ?? null });
   await db.exec("GRANT USAGE ON SCHEMA sessions TO search_consumer_runtime,bulls96_read_api");
   for (const f of readdirSync(join(REPO_ROOT, "src/hoopdb/migrations")).sort())
-    await db.exec(readFileSync(join(REPO_ROOT, "src/hoopdb/migrations", f), "utf8"));
+    if (!opts.skip?.includes(f)) await db.exec(readFileSync(join(REPO_ROOT, "src/hoopdb/migrations", f), "utf8"));
   const rpc = async (fn: string, params: unknown[]) => {
     await db.exec("SET ROLE bulls96_session_ingest");
     try { return (await db.query<{ r: any }>(`SELECT sessions.${fn}(${params.map((_, i) => `$${i + 1}`).join(",")}) r`, params)).rows[0]?.r; }
@@ -159,16 +169,38 @@ describe("install mode worker_transition", () => {
     expect(await code(d.db.query("SELECT sessions.operator_erase_select_worker_transition_v1(false,$1,$2)", [ATTEST, ROLE]))).toBe("22023");
   });
 
-  test("the transition is refused once any erasure receipt exists, in any status", async () => {
+  test("the transition is selectable with receipts in any status (20261222010000): in_progress and failed become legacy_unverified, completed stays", async () => {
     for (const status of ["in_progress", "completed", "failed"]) {
       const d = await database();
       await d.pointer("x"); await d.begin("x");
       if (status === "completed") { const { l } = await d.lease(); await d.finishStages("x", l); }
       if (status === "failed") await d.db.exec("UPDATE sessions.session_erasure_receipts SET status='failed',failure='{\"step\":\"fence\",\"code\":\"RH010\",\"retryable\":true}'");
       expect((await d.receipt("x")).status).toBe(status);
-      expect(await code(d.transition())).toBe("55000");
-      expect(await d.rpc("operator_erase_install_mode_v1", [])).toEqual({ mode: "preexisting", eraserRoleArnSha256: null });
+      const before = await d.receipt("x");
+      expect((await d.transition()).rows[0]!.r).toEqual({ mode: "worker_transition", changed: true, receiptsAtTransition: 0,
+        reclassifiedAtTransition: status === "completed" ? 0 : 1, completedAtTransition: status === "completed" ? 1 : 0 });
+      const after = await d.receipt("x");
+      expect(after.status).toBe(status);
+      expect(after.verification_class).toBe(status === "completed" ? "zero_worker" : "legacy_unverified");
+      if (status === "completed") expect(after).toEqual(before);
+      else expect(after.bytes_erased).toBe(false);
+      expect((await d.db.query<any>("SELECT receipts_at_transition, reclassified_at_transition, completed_at_transition FROM sessions.operator_erase_install_mode")).rows[0])
+        .toEqual({ receipts_at_transition: 0, reclassified_at_transition: status === "completed" ? 0 : 1, completed_at_transition: status === "completed" ? 1 : 0 });
     }
+  });
+
+  test("the reclassification is the transition's only: a direct class change stays refused, in either mode", async () => {
+    const d = await database();
+    await d.pointer("x"); await d.begin("x");
+    expect(await code(d.db.query("UPDATE sessions.session_erasure_receipts SET verification_class='legacy_unverified'"))).toBe("55000");
+    // The setting alone (outside the transition) cannot reclassify a completed receipt.
+    const { l } = await d.lease(); await d.finishStages("x", l);
+    expect((await d.receipt("x")).status).toBe("completed");
+    await d.db.exec("BEGIN");
+    await d.db.exec("SELECT set_config('bulls96.operator_erase_reclassify','on',true)");
+    expect(await code(d.db.query("UPDATE sessions.session_erasure_receipts SET verification_class='legacy_unverified'"))).toBe("55000");
+    await d.db.exec("ROLLBACK");
+    expect((await d.receipt("x")).verification_class).toBe("zero_worker");
   });
 
   test("a failed legacy_unverified receipt retries with its class unchanged", async () => {
@@ -263,17 +295,112 @@ describe("install mode worker_transition", () => {
     expect(await code(d.rpc("ingest_operator_runtime_record_unverified", [ORG, WS, SRC, "s-1", l, true]))).not.toBe("ok");
   });
 
-  test("a first insert racing the transition: before it the selection refuses, after it the receipt is born legacy", async () => {
+  test("a first insert racing the transition: before it the receipt is reclassified, after it the receipt is born legacy", async () => {
     const before = await database();
     await before.pointer("before"); await before.begin("before");
-    expect(await code(before.transition())).toBe("55000");
     expect((await before.receipt("before")).verification_class).toBe("zero_worker");
+    expect((await before.transition()).rows[0]!.r).toMatchObject({ changed: true, reclassifiedAtTransition: 1 });
+    expect((await before.receipt("before")).verification_class).toBe("legacy_unverified");
     const d = await database();
     await d.transition();
     await d.pointer("after"); await d.begin("after");
     expect((await d.receipt("after")).verification_class).toBe("legacy_unverified");
     // ON CONFLICT resume: a second begin repeats, class unchanged.
     expect(await d.begin("after")).toMatchObject({ status: "in_progress", verificationClass: "legacy_unverified" });
+  });
+});
+
+const FAILED = '{"step":"fence","code":"RH010","retryable":true}';
+const summaryRow = (session: string) => `INSERT INTO sessions.session_summaries(org_id,workspace_id,harness,session_id,machine_id,kind,trace_id,revision,content_sha256,status)
+  VALUES('${ORG}','${WS}','${SRC}','${session}','machine','short','${trace}',1,'${"c".repeat(64)}','empty')`;
+const RECLASSIFY = "20261222010000_operator_erase_transition_reclassify.sql";
+
+describe("upgrade of an install with summary-worker history (review MAJOR 2, 20261222010000)", () => {
+  /**
+   * A main install with owner erase (20261211001000) and the share check, without the cut-1 steps (030000, 0007,
+   * 20261222010000), that ran Bob (a session_summaries row) and has receipts in_progress, failed and completed. Then
+   * the upgrade applies the missing steps in the migrator's order.
+   */
+  async function upgraded() {
+    const d = await database({ skip: [`${MIGRATION}.sql`, RECLASSIFY, "0007_summary_erase_cutover.sql"] });
+    for (const s of ["p", "f", "c"]) { await d.pointer(s); await d.begin(s); }
+    // Complete `c` (main: no class trigger, zero-worker semantics); hold the others back meanwhile.
+    const c = crypto.randomUUID();
+    await d.db.query("UPDATE sessions.session_erasure_runs SET available_at=now()+interval '1 hour' WHERE session_id<>'c'");
+    expect((await d.rpc("ingest_operator_runtime_next", [c]))?.sessionId).toBe("c");
+    await d.finishStages("c", c);
+    await d.db.query("UPDATE sessions.session_erasure_runs SET available_at=now() - interval '1 second', lease_id=NULL, lease_until=NULL");
+    await d.db.exec(`UPDATE sessions.session_erasure_receipts SET status='failed',failure='${FAILED}' WHERE session_id='f'`);
+    await d.db.exec(summaryRow("other-session"));
+    for (const f of [`supabase/migrations/${MIGRATION}.sql`, `supabase/migrations/${RECLASSIFY}`, "src/hoopdb/migrations/0007_summary_erase_cutover.sql"])
+      await d.db.exec(readFileSync(join(REPO_ROOT, f), "utf8"));
+    return d;
+  }
+
+  test("before the transition: new erases refuse (RH013), and the in-flight run never completes as zero_worker", async () => {
+    const d = await upgraded();
+    expect((await d.receipt("c")).status).toBe("completed");
+    expect(await code(d.rpc("operator_erase_admission_v1", [true]))).toBe("RH013");
+    await d.pointer("n");
+    expect(await code(d.begin("n"))).toBe("RH013");
+    expect(await code(d.begin("f"))).toBe("RH013");
+    // Even if a worker drove the in-flight run's stages (the runtime refuses before next(); this is the DB backstop),
+    // completion is withheld: no verified completion while a summary writer could still write.
+    const { l, w } = await d.lease();
+    expect(w.sessionId).toBe("p");
+    await d.finishStages("p", l);
+    expect(await d.receipt("p")).toMatchObject({ status: "in_progress", verification_class: "zero_worker", bytes_erased: false, completed_at: null });
+    expect(await d.events("p")).toContain("completion_withheld");
+    expect(await d.events("p")).not.toContain("completed");
+  });
+
+  test("the transition is selectable; the in-flight run drains to erased_unverified and the failed one retries as legacy_unverified", async () => {
+    const d = await upgraded();
+    // Before the fix (20261208030000 alone) this refused 55000 because receipts exist.
+    expect((await d.transition()).rows[0]!.r).toEqual({ mode: "worker_transition", changed: true, receiptsAtTransition: 0,
+      reclassifiedAtTransition: 2, completedAtTransition: 1 });
+    expect((await d.receipt("p")).verification_class).toBe("legacy_unverified");
+    expect((await d.receipt("f")).verification_class).toBe("legacy_unverified");
+    expect(await d.receipt("c")).toMatchObject({ status: "completed", verification_class: "zero_worker" });
+    expect(await d.rpc("operator_erase_admission_v1", [true])).toEqual({ mode: "worker_transition" });
+    // The in-flight run drains through the worker-transition path.
+    const { l, w } = await d.lease();
+    expect(w.sessionId).toBe("p");
+    await d.finishStages("p", l);
+    expect((await d.receipt("p")).status).toBe("in_progress");
+    expect(await d.rpc("ingest_operator_runtime_record_unverified", [ORG, WS, SRC, "p", l, true]))
+      .toMatchObject({ status: "erased_unverified", legacyResidual: "unverified", verificationClass: "legacy_unverified", bytesErased: false });
+    expect((await d.db.query("SELECT 1 FROM sessions.session_erasure_sweeps WHERE session_id='p'")).rows.length).toBe(9);
+    // The failed one retries and drains the same way.
+    expect(await d.begin("f")).toMatchObject({ status: "in_progress", verificationClass: "legacy_unverified" });
+    await d.db.query("UPDATE sessions.session_erasure_runs SET available_at=now() - interval '1 second' WHERE session_id='f'");
+    const next = await d.lease();
+    expect(next.w.sessionId).toBe("f");
+    await d.finishStages("f", next.l);
+    expect(await d.rpc("ingest_operator_runtime_record_unverified", [ORG, WS, SRC, "f", next.l, true])).toMatchObject({ status: "erased_unverified" });
+    // New erases begin as legacy_unverified.
+    await d.pointer("n");
+    expect(await d.begin("n")).toMatchObject({ status: "in_progress", verificationClass: "legacy_unverified" });
+  });
+
+  test("the transition's down refuses once a transition was selected under it; without one it restores 20261208030000", async () => {
+    const down = readFileSync(join(REPO_ROOT, `supabase/rollbacks/${RECLASSIFY.replace(".sql", ".down.sql")}`), "utf8");
+    const sha = createHash("sha256").update(readFileSync(join(REPO_ROOT, `supabase/migrations/${RECLASSIFY}`), "utf8")).digest("hex");
+    const ledger = async (d: Db) => {
+      await d.db.exec("CREATE TABLE IF NOT EXISTS sessions.__96bulls_migrations(name text PRIMARY KEY, sha256 text NOT NULL)");
+      await d.db.query("INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,$2) ON CONFLICT (name) DO UPDATE SET sha256=excluded.sha256",
+        [`upstream:${RECLASSIFY}`, sha]);
+    };
+    const selected = await upgraded();
+    await selected.transition();
+    await ledger(selected);
+    expect(await code(selected.db.exec(down))).toBe("55000");
+    await selected.db.exec("ROLLBACK").catch(() => {});
+    const none = await upgraded();
+    await ledger(none);
+    await none.db.exec(down);
+    // 20261208030000's transition again: refused with receipts present.
+    expect(await code(none.transition())).toBe("55000");
   });
 });
 
