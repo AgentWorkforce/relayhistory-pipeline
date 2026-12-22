@@ -92,7 +92,7 @@ import { ClickHouseError, type ClickHouseClient } from "../session-pipeline/vend
 import { SearchIndexError } from "@rhc/search-index/contracts.ts";
 import type { SearchServiceBinding } from "../session-pipeline/search-adapter.ts";
 import { CursorError, decodeBackendCursor, decodeCursor, decodeRelevanceCursor, relevanceFingerprint } from "./cursor.ts";
-import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace, partialSessionsState, readBufferedEventPage, readEventPage, type Liveness } from "./page.ts";
+import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace, partialSessionsState, readBufferedEventPage, readEventPage, type Liveness, DeadlineTimeoutError } from "./page.ts";
 import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
 import { LiveBusy, LiveResync, type LiveTail } from "./live-tail.ts";
@@ -925,7 +925,9 @@ export function createReadApi(deps: ReadApiDeps) {
     const detail = error instanceof SearchIndexError && typeof error.detail === "string" && SEARCH_ERROR_DETAIL.test(error.detail)
       ? error.detail.slice(0, 256)
       : undefined;
-    log({ route: c.req.routePath, reason: "unavailable", error_code: (error as { name?: string })?.name ?? "error", ...(detail ? { error_detail: detail } : {}), status: 503, correlation_id: correlationId });
+    // A read deadline's timeout names the step it guarded (page.ts DeadlineStep), so a 503 says which stalled.
+    const step = error instanceof DeadlineTimeoutError ? error.step : undefined;
+    log({ route: c.req.routePath, reason: "unavailable", error_code: (error as { name?: string })?.name ?? "error", ...(detail ? { error_detail: detail } : {}), ...(step ? { error_step: step } : {}), status: 503, correlation_id: correlationId });
     return c.json({ error: { code: "backend_unavailable", message: "read backend unavailable" }, correlationId }, 503);
   };
 

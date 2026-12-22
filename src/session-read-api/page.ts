@@ -329,7 +329,7 @@ export async function partialSessionsInWorkspace(deps: PageDeps, orgId: string, 
       return { sessions: [...result.sessions], overflow: result.overflow, ...(result.lagging?.length ? { lagging: [...result.lagging] } : {}) };
     }
     if (!deps.ch) throw new Error("read search binding missing");
-    return await deadline(deps, async (signal) => {
+    return await deadline(deps, "partials_scan", async (signal) => {
       const sessions = new Set<string>();
       let after: string | undefined;
       let pages = 0;
@@ -368,12 +368,27 @@ export async function partialSessionsInWorkspace(deps: PageDeps, orgId: string, 
   }
 }
 
-async function deadline<T>(deps: PageDeps, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+/**
+ * Which index-backed step a read deadline guarded, logged as `error_step` beside error_detail "timeout"
+ * (app.ts), so a 503 says whether the coverage check, the partial-session lookup or the index query stalled.
+ * The detail stays "timeout": callers match on it (partialSessionsInWorkspace).
+ */
+export const DEADLINE_STEPS = ["coverage", "partials", "partials_scan", "index"] as const;
+export type DeadlineStep = typeof DEADLINE_STEPS[number];
+
+/** A deadline's timeout: SearchIndexError("unavailable", true, "timeout") carrying the step it guarded. */
+export class DeadlineTimeoutError extends SearchIndexError {
+  constructor(readonly step: DeadlineStep) {
+    super("unavailable", true, "timeout");
+  }
+}
+
+async function deadline<T>(deps: PageDeps, step: DeadlineStep, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([work(controller.signal), new Promise<never>((_, reject) => {
-      timer = setTimeout(() => { controller.abort(); reject(new SearchIndexError("unavailable", true, "timeout")); }, deps.timeoutMs ?? 3000);
+      timer = setTimeout(() => { controller.abort(); reject(new DeadlineTimeoutError(step)); }, deps.timeoutMs ?? 3000);
     })]);
   } finally { clearTimeout(timer); }
 }
@@ -381,7 +396,7 @@ async function deadline<T>(deps: PageDeps, work: (signal: AbortSignal) => Promis
 async function adapterPartials(deps: PageDeps, orgId: string, workspaceId: string, sessionId?: string) {
   await assertCoverage(deps);
   const lagging = deps.laggingMaxAgeMs !== undefined ? { lagging: { maxAgeMs: deps.laggingMaxAgeMs } } : {};
-  const result = await deadline(deps, () => deps.adapter!.state.partials({ orgId, workspaceId }, { sessionId, limit: PARTIAL_SESSIONS_CAP, ...lagging }));
+  const result = await deadline(deps, "partials", () => deps.adapter!.state.partials({ orgId, workspaceId }, { sessionId, limit: PARTIAL_SESSIONS_CAP, ...lagging }));
   if (!result || !Array.isArray(result.sessions) || typeof result.overflow !== "boolean" || result.sessions.some(s => typeof s !== "string" || !s) || result.sessions.length > PARTIAL_SESSIONS_CAP && !result.overflow) throw new SearchIndexError("unavailable", true);
   // Asked for lagging: a state that did not answer it, or answered it malformed, is no answer (never all-partial-free).
   if (deps.laggingMaxAgeMs !== undefined && (!Array.isArray(result.lagging) || result.lagging.some(s => typeof s !== "string" || !s) ||
@@ -407,7 +422,7 @@ async function readAdapterPage(deps: PageDeps, input: EventQuery): Promise<Event
   // An adapter that does not declare the filter may ignore it: refuse rather than
   // answer agent traffic to a human-only search.
   if (input.actorName !== undefined && !deps.adapter!.index.capabilities().filters.includes("actor")) throw new SearchIndexError("unsupported", false, "actor_filter");
-  const page = await deadline(deps, signal => deps.adapter!.index.query({
+  const page = await deadline(deps, "index", signal => deps.adapter!.index.query({
     tenant: { orgId: input.orgId, workspaceId: input.workspaceId }, sessionId: input.sessionId,
     ...(input.excludeSessionIds !== undefined && input.excludeSessionIds.length > 0 ? { excludeSessionIds: input.excludeSessionIds } : {}),
     source: input.source, kind: input.kind, projectId: input.projectId,
@@ -450,7 +465,7 @@ async function readAdapterPage(deps: PageDeps, input: EventQuery): Promise<Event
 }
 
 async function assertCoverage(deps: PageDeps): Promise<void> {
-  const fromMs = await deadline(deps, () => deps.adapter!.state.fromMs(new Date()));
+  const fromMs = await deadline(deps, "coverage", () => deps.adapter!.state.fromMs(new Date()));
   if (!Number.isSafeInteger(fromMs) || fromMs < 0 || fromMs > (deps.completeSinceMs ?? 0)) throw new SearchIndexError("unavailable", true, "coverage_changed");
 }
 

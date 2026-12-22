@@ -118,6 +118,8 @@ export const ALLOWED_LOG_FIELDS = new Set([
   // Search index failures (searchIndexErrorDetail): the adapter's bounded detail code only
   // (e.g. `http_429:bulk_items_812:bulk_bytes_4190000`), never backend text or a reason.
   "error_detail",
+  // ...and, for a read deadline's timeout, which step it guarded (ERROR_STEP_VALUES; anything else dropped).
+  "error_step",
   // Canonical projection reason codes (src/session-read-api/canonical.ts canonicalReasonCodeFields):
   // snake_case codes joined by `,`, never ids, keys or values.
   "reason_codes",
@@ -239,6 +241,8 @@ export const UPLOAD_TS_SOURCE_VALUES: ReadonlySet<string> = new Set(["manifest_u
 export const QUEUE_ORIGIN_VALUES: ReadonlySet<string> = new Set(["s3", "requeue", "sweep"]);
 /** capture-policy-hold.ts CapturePolicyMode (RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS). */
 export const CAPTURE_POLICY_MODE_VALUES: ReadonlySet<string> = new Set(["report", "enforce"]);
+/** `error_step` mirrors session-read-api page.ts DeadlineStep (pinned equal in log.test.ts). */
+export const ERROR_STEP_VALUES: ReadonlySet<string> = new Set(["coverage", "partials", "partials_scan", "index"]);
 const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["store_cause", STORE_CAUSE_VALUES], ["streaming", STREAMING_VALUES],
   ["db_refusal", DB_REFUSAL_VALUES], ["client_kind", CLIENT_KIND_VALUES], ["client_os", CLIENT_OS_VALUES],
@@ -246,7 +250,7 @@ const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["db_error_detail", DB_ERROR_DETAIL_VALUES], ["db_client_phase", DB_CLIENT_PHASE_VALUES],
   ["lock_retry_outcome", LOCK_RETRY_OUTCOME_VALUES], ["queue_origin", QUEUE_ORIGIN_VALUES],
   ["summary_path", SUMMARY_PATH_VALUES], ["upload_ts_source", UPLOAD_TS_SOURCE_VALUES],
-  ["capture_policy_mode", CAPTURE_POLICY_MODE_VALUES],
+  ["capture_policy_mode", CAPTURE_POLICY_MODE_VALUES], ["error_step", ERROR_STEP_VALUES],
 ]);
 /** Shaped fields: emitted only when the string matches its pattern AND the scrubber leaves it unchanged (else
  * dropped). `client_version` is a release version (client-agent.ts CLIENT_VERSION, pinned equal in
