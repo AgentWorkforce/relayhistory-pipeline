@@ -51,6 +51,20 @@ without requeuing refused content. Stop after the producer retry budget
 and reconcile unconfirmed deliveries against the authorized reader.
 Admission does not establish search visibility or override later deletion.
 
+## Pending recovery and privacy
+
+A fresh grant for identical bytes recovers the original receipt. For async
+delivery, conditional creation of `shepherd-witness.json` in that receipt's
+tenant-scoped directory reserves one inbox attempt before its content PUT.
+The reservation holds the original upload time, random suffix, privacy
+journal sequence and optional consent cap. It contains no message text.
+Concurrent retries share one create-only inbox key. A retry never replaces
+a pending attempt or tombstone, including one written before this protocol.
+If reservation succeeds but the content PUT fails, recovery can resume only
+with the same privacy sequence and consent cap. An intervening reset fails
+closed. Keep the reservation for the receipt lifetime. The normal consumer
+rechecks privacy before applying a queued upload.
+
 ## Canonical delivery and upgrades
 
 Use the normal canonical ledger. The S3 path supports synchronous and
@@ -61,11 +75,19 @@ the delivery after a policy change, deletion or conflict. Never enable log
 mode for the reserved `relay-events:chatgpt` origin.
 
 Update all replicas and consumers sharing the inbox before enabling
-shepherds. A consumer that sees an open log for this origin leaves the item
-for retry. The S3 ledger also checks the stream at claim and commit. If
+shepherds. Drain pending deliveries before switching admission modes.
+A consumer that sees an open log for this origin defers only that item
+without consuming the retry budget. It retries automatically after close. The S3 ledger also checks the stream at claim and commit. If
 there is an existing open log, pause the producer and use the normal
 [log rollback procedure](../design/s3-ledger-log-commit.md) to finish
 materialization and close the stream before resuming.
+
+Self-hosted ingest uses canonical inline delivery on both database
+backends. The hosted buffered consumer and staged fan-out are outside
+this path. A misconfigured consumer refuses this origin before a claim.
+The canonical SQL claim refuses buffered publication authority or buffered
+batches for the organization. S3 refuses buffered mode and replays the
+persisted committed batch or records an immediate canonical fast replay.
 
 Only canonical delivery or its committed replay supplies the internal
 commit evidence required for a shepherd HTTP 200. An admitted marker

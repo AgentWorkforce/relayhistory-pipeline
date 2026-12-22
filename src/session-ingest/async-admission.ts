@@ -266,6 +266,50 @@ export interface AsyncAdmissionTarget {
 export interface AdmissionTenantHint { orgId: string; userId: string }
 
 /**
+ * A shepherd grant retry recovers one upload. Reserve its first privacy witness
+ * and attempt key by conditional create before storing content. A failed PUT
+ * can be resumed on a later request without refreshing the privacy witness.
+ * The reservation contains no transcript and is not an admission outcome.
+ */
+export async function enqueueShepherdAdmission(target: AsyncAdmissionTarget, tenant: LedgerTenant, prepared: PreparedDelivery, receivedAtMs: number, journalSeq: number, consentCap?: OperatorSharingCap): Promise<void> {
+  const { keyRoot, store } = target;
+  const dir = receiptDir(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId);
+  const marker = objectKey(dir + "/shepherd-witness.json");
+  // A pre-upgrade attempt lacks a reservation. Never supersede it with a new
+  // witness. Include tombstones: the outcome can race the preceding status read.
+  let cursor: string | undefined;
+  do {
+    const page = await store.list(objectKey(dir), cursor);
+    if (page.items.some(item => String(item.key).startsWith(dir + "/a="))) return;
+    cursor = page.nextCursor;
+  } while (cursor);
+  const nonce = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+  let first = { v: 1, receivedAtMs, journalSeq, nonce, ...(consentCap ? { consentCap } : {}) };
+  try {
+    await store.put(marker, encoder.encode(JSON.stringify(first)), { ifNoneMatch: true, contentType: "application/json" });
+  } catch (error) {
+    if (!isObjectStoreError(error, "precondition_failed") && !isObjectStoreError(error, "already_exists")) throw error;
+    const saved = JSON.parse(decoder.decode(await readAll((await store.getObject(marker)).body)));
+    if (!saved || saved.v !== 1 || !Number.isSafeInteger(saved.receivedAtMs) || saved.receivedAtMs < 0 ||
+        typeof saved.nonce !== "string" || !Number.isSafeInteger(saved.journalSeq) || saved.journalSeq < 0 ||
+        saved.journalSeq !== journalSeq || JSON.stringify(inboxConsentCap(saved.consentCap)) !== JSON.stringify(inboxConsentCap(consentCap)))
+      throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
+    first = saved;
+  }
+  const key = inboxKey(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, first.receivedAtMs, first.nonce);
+  const bytes = encodeInbox(tenant, prepared, first.receivedAtMs, first.journalSeq, first.consentCap);
+  try {
+    await store.put(objectKey(key), bytes, { ifNoneMatch: true, contentType: "application/zstd" });
+  } catch (error) {
+    if (isObjectStoreError(error, "precondition_failed") || isObjectStoreError(error, "already_exists")) return;
+    throw error;
+  }
+  // Self-host notify is only a latency hint. Never tombstone the winning PUT
+  // if notify fails: the independent inbox scanner recovers the same key.
+  await target.enqueue({ v: 1, kind: "ingest-admission", key }, { orgId: tenant.orgId, userId: tenant.userId });
+}
+
+/**
  * The request path: durable inbox PUT, then the queue send. Either failing is a retryable 503
  * (nothing was acknowledged; a retry writes a new attempt object and the claim dedupes).
  */

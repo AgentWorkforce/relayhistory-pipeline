@@ -489,6 +489,14 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
       if (marked.delete(key)) await store.delete(objectKey(deadLetterKey(keyRoot, key))).catch(() => {});
       return;
     }
+    // An open stream is a reversible operator hold. Do not exhaust the
+    // delivery budget or block other streams in this org while it is open.
+    if (r.code === "ledger_stream_log_mode" || r.code === "shepherd_canonical_required") {
+      entry.attempts -= 1;
+      entry.notBefore = now() + AUTHORITY_WAIT_MS;
+      logger.info("session ingest admission", { route: "ingest.admission", ...tags, outcome: "deferred", error_code: r.code, duration_ms: Date.now() - t0, attempt: entry.attempts + 1 });
+      return "deferred";
+    }
     if (opts.deferTenantLimit && r.error instanceof DeliveryBusyError && r.error.lock === "tenant_slots") {
       // At the tenant cap: wait for a slot. Nothing was written past the pending claim, which the retry resumes.
       entry.attempts -= 1;

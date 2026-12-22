@@ -1,17 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
+import { zstdDecompressSync } from "node:zlib";
 import type { AddressInfo } from "node:net";
 import { MANIFEST_ADVANCED_CHANNEL, MANIFEST_ADVANCED_SQL } from "../../shared/manifest-advance.ts";
 import { objectKey } from "../../shared/vendor.ts";
 import { enableLogMode, logKeys } from "../ledger-log.ts";
-import { admissionStatus, ADMISSION_HEADER, ADMISSION_QUEUED, receiptDir, writeOutcome } from "../async-admission.ts";
+import { admitMessage } from "../admission-consumer.ts";
+import { admissionStatus, beginPrivacyControl, settlePrivacyControl, pendingAdmissions, ADMISSION_HEADER, ADMISSION_QUEUED, receiptDir, writeOutcome } from "../async-admission.ts";
 import { fenceAuthorityKey } from "../ledger-s3.ts";
 import type { SelfhostAdmissionConsumer } from "../selfhost-admission.ts";
 import { selfhostIngestHttpServer, selfhostIngestRuntime } from "../selfhost-server.ts";
 import { selfhostIngestConfig } from "../selfhost-config.ts";
 import { shepherdVerifier } from "../shepherd-batch.ts";
 import { validShepherdRequest } from "../shepherd-request.ts";
-import { TENANT, batch, record, scratchStore } from "./support.ts";
+import { MemoryLedger, TENANT, batch, record, scratchStore } from "./support.ts";
 
 const close: Array<() => unknown> = [];
 afterEach(async () => { for (const cleanup of close.splice(0).reverse()) await cleanup(); });
@@ -41,6 +43,7 @@ async function setup(mode: "sync" | "async" | "off") {
     instance_id:origin_id, batch_id:"relay-shepherd:"+digest(JSON.stringify([session,[item]])),
     job_id:"cloud-history-sync", destination_id:"relayhistory" }) });
   const notifications: unknown[] = [];
+  let clock = Date.now();
   let consumer: SelfhostAdmissionConsumer | undefined;
   const runtime = selfhostIngestRuntime({
     shepherdBatch: mode !== "off", ledgerLogCommit: "off", keyRoot: "96bulls", maxPerUser: 4, maxPerOrg: 32, ledger: "s3",
@@ -51,7 +54,7 @@ async function setup(mode: "sync" | "async" | "off") {
     run: async (text, args) => { notifications.push([text, args]); return { rows: [] }; },
     store, verify: async () => { throw new Error("unexpected fallback"); },
     ready: async () => true, close: async () => {},
-  }, {startConsumer: false, onConsumer: c => { consumer = c; }});
+  }, {nowMs: () => clock, startConsumer: false, onConsumer: c => { consumer = c; }});
   close.push(() => runtime.close());
   const used = new Set<string>();
   const verdict = { active: true, sub: TENANT.userId, org: TENANT.orgId, workspace: TENANT.workspaceId, role: "member",
@@ -75,7 +78,7 @@ async function setup(mode: "sync" | "async" | "off") {
     method:"POST", body:text, headers: { authorization:"Bearer "+key, "content-type":"application/json",
       "x-agent-relay-capture-policy-revision":"1", ...headers },
   });
-  return { store, body, post, verdict, used, notifications, drain: async () => { await consumer!.scan(); await consumer!.settle(); } };
+  return { store, body, post, verdict, used, notifications, advance: () => { clock += 120_000; }, status: () => consumer!.status(), drain: async () => { await consumer!.scan(); await consumer!.settle(); } };
 }
 
 describe("single-use shepherd batch grants", () => {
@@ -195,6 +198,73 @@ describe("single-use shepherd batch grants", () => {
     }
   });
 
+  test("concurrent grants reserve one attempt and never refresh its witness after a reset", async () => {
+    const s = await setup("async");
+    const grants = await Promise.all([s.post(), s.post(), s.post()]);
+    expect(grants.map(r => r.status)).toEqual([202, 202, 202]);
+    const { receiptId } = await grants[0]!.json() as { receiptId: string };
+    const dir = receiptDir("96bulls", TENANT, origin_id, receiptId);
+    const attempts = async () => (await s.store.list(objectKey(dir))).items.filter(i => String(i.key).startsWith(dir + "/a="));
+    const before = await attempts();
+    expect(before).toHaveLength(1);
+    const reset = { epoch: "e".repeat(64), version: "1" };
+    const begun = await beginPrivacyControl(s.store, "96bulls", TENANT, reset, Date.now());
+    await settlePrivacyControl(s.store, "96bulls", TENANT, reset, begun, "applied");
+    expect((await s.post()).status).toBe(202);
+    expect(await attempts()).toEqual(before);
+    await s.drain();
+    expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId))
+      .toMatchObject({ state: "refused", code: "delivery_privacy_superseded" });
+    expect((await s.post()).status).toBe(503);
+    expect(s.notifications).toEqual([]);
+  }, 30_000);
+
+  test("interrupted reservation resumes only under the original privacy witness", async () => {
+    for (const reset of [false, true]) {
+      const s = await setup("async");
+      const put = s.store.put.bind(s.store);
+      let blocked = false;
+      s.store.put = async (key, bytes, options) => {
+        if (!blocked && String(key).includes("/a=")) {
+          blocked = true;
+          throw new Error("simulated failure between reservation and content");
+        }
+        return put(key, bytes, options);
+      };
+      expect((await s.post()).status).toBe(503);
+      expect(blocked).toBe(true);
+      if (reset) {
+        const control = { epoch: "e".repeat(64), version: "1" };
+        const begun = await beginPrivacyControl(s.store, "96bulls", TENANT, control, Date.now());
+        await settlePrivacyControl(s.store, "96bulls", TENANT, control, begun, "applied");
+      }
+      expect((await s.post()).status).toBe(reset ? 503 : 202);
+      await s.drain();
+      expect((await s.post()).status).toBe(reset ? 503 : 200);
+      expect(s.notifications).toHaveLength(reset ? 0 : 1);
+    }
+  }, 30_000);
+
+  test("a buffered or staging consumer cannot publish replay evidence", async () => {
+    const s = await setup("async");
+    const { receiptId } = await (await s.post()).json() as { receiptId: string };
+    const { value } = await pendingAdmissions(s.store, "96bulls", { nowMs: Date.now(), olderThanMs: 0 }).next();
+    const ledger = new MemoryLedger();
+    let claims = 0;
+    ledger.claim = async () => { claims++; return { kind: "replay", receiptId }; };
+    for (const mode of [{ acceptanceMode: "buffered" as const }, { acceptanceMode: "canonical" as const, inlineMaxSessions: 1 }]) {
+      const action = await admitMessage({
+        mode: "on", custodySource: "relayhistory", decompress: b => new Uint8Array(zstdDecompressSync(b)),
+        deliver: { ...mode, ledger, target: { store: s.store, keyRoot: "96bulls" } },
+      }, value, 1);
+      expect(action).toMatchObject({ action: "retry", code: "shepherd_canonical_required" });
+    }
+    expect(claims).toBe(0);
+    expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId)).toMatchObject({ state: "pending" });
+    await s.drain();
+    expect((await s.post()).status).toBe(200);
+  }, 30_000);
+
   test("a mixed-version admitted marker cannot prove a commit", async () => {
     const s = await setup("async");
     const { receiptId } = await (await s.post()).json() as { receiptId: string };
@@ -222,16 +292,31 @@ describe("single-use shepherd batch grants", () => {
     const parts = { store: s.store, run: async () => ({ rows: [] }), verify: async () => { throw new Error("unexpected auth"); },
       ready: async () => true, close: async () => {} };
     expect(() => selfhostIngestRuntime({ ...settings, shepherdBatch: true }, parts)).toThrow("refuses INGEST_LEDGER_LOG_COMMIT=on");
-    const replica = selfhostIngestRuntime(settings, parts, { startConsumer: false, onConsumer: c => { consumer = c; } });
+    let clock = Date.now();
+    const replica = selfhostIngestRuntime(settings, parts, { startConsumer: false, nowMs: () => clock, onConsumer: c => { consumer = c; } });
     close.push(() => replica.close());
-    await consumer!.scan();
-    await consumer!.settle();
-    await s.drain();
+    // Both replicas must wait past maxAttempts without burning a retry.
+    for (let i = 0; i < 5; i++) {
+      clock += 120_000;
+      s.advance();
+      await consumer!.scan();
+      await consumer!.settle();
+      await s.drain();
+      expect(consumer!.status()).toMatchObject({ backlog: 1, deadLetters: 0 });
+      expect(s.status()).toMatchObject({ backlog: 1, deadLetters: 0 });
+    }
     expect(await s.store.head(objectKey(keys.entry(1)))).toBeUndefined();
     expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId)).toEqual({ receiptId, state: "pending" });
     expect(s.notifications).toEqual([]);
     expect((await s.post()).status).toBe(202);
-  });
+    // Operator rollback of an empty log. No producer retry or redrive required.
+    await s.store.put(objectKey(keys.closed), new TextEncoder().encode(JSON.stringify({ v: 1, closedAtHead: 0 })),
+      { ifNoneMatch: true, contentType: "application/json" });
+    s.advance();
+    await s.drain();
+    expect(s.status()).toMatchObject({ backlog: 0, deadLetters: 0 });
+    expect((await s.post()).status).toBe(200);
+  }, 30_000);
 
   test("synchronous S3 admission also refuses an already open shepherd log", async () => {
     const s = await setup("sync");

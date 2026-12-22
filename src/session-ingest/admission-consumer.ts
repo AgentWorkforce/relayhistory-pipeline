@@ -148,6 +148,12 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
   }
   if (!decoded) return { action: "ack", outcome: "already_terminal", code: "tombstoned" };
   const { tenant, prepared, receivedAtMs, journalSeq, consentCap } = decoded;
+  // Self-host always uses a canonical ledger and inline writes. A buffered
+  // consumer can replay a buffer receipt before the later fan-out commits it.
+  // Leave the inbox untouched for the canonical consumer, even on a replay.
+  if (prepared.originId === SHEPHERD_ORIGIN && (deps.deliver.acceptanceMode !== "canonical" ||
+      deps.deliver.inlineMaxSessions !== undefined || deps.custodySource !== "relayhistory"))
+    return { action: "retry", delaySeconds: 60, code: "shepherd_canonical_required" };
   if (deps.onTenant) { try { deps.onTenant(tenant); } catch { /* a hint only */ } }
   const now = (deps.nowMs ?? Date.now)();
   const lagMs = Math.max(0, now - receivedAtMs);
