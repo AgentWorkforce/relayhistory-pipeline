@@ -169,7 +169,28 @@ export interface RearmSweepResult {
   failures: Record<string, number>;
   /** Where the next pass continues (null: start over). */
   resume: RearmSweepResume | null;
+  /**
+   * Orgs whose WHOLE key range this invocation listed and processed with no failed and no deferred marker, with the
+   * window in which it did (see "Per-org coverage" below). Holds org ids: never log it.
+   */
+  orgCoverage: RearmOrgCoverage[];
 }
+
+/**
+ * Per-org coverage. Receipts used to carry only the whole pass's window, so with an every-org scope a pass that runs
+ * longer than the marker's freshness limit, or one that resumes across invocations (the marker budget, a deadline),
+ * never proves any org. Markers sit under `<root>/<INBOX_NAMESPACE>/<org>/...`, and the listing is in key order, so
+ * each org's keys are one contiguous range. An org is covered by an invocation when:
+ *   - none of its range lies before where the invocation began listing: the scope was listed from its start, or the
+ *     org is not the first org the invocation saw in it, and its prefix sorts after the resume position;
+ *   - the listing went past its range (a later org's key, or the scope's end) and every marker in it finished;
+ *   - none of its markers failed or was deferred.
+ * `startedAtMs` is when the listing request of the page holding the org's first key was made (every marker of the org
+ * that existed then sorts at or after that page's start, so it was listed); `finishedAtMs` is when the page that left
+ * its range had finished. With an org list (INGEST_REARM_ORGS) each scope is one org, and an empty scope listed from
+ * its start is covered too. rearm-sweeper-main.ts writes each covered org's own receipt (INGEST_REARM_ORG_RECEIPTS).
+ */
+export interface RearmOrgCoverage { org: string; startedAtMs: number; finishedAtMs: number; counts: RearmSweepCounts }
 
 export class RearmSweepRefused extends Error {
   constructor(readonly code: string) {
@@ -195,6 +216,16 @@ export function parseRearmKey(keyRoot: string, key: string): { dir: string; orgI
   if (!m || !SEGMENT.test(m[1]!) || m[1]!.startsWith(".") || !SEGMENT.test(m[2]!) || m[2]!.startsWith(".")) return null;
   return { dir: key.slice(0, key.indexOf("/ledger/rearm/")), orgId: m[1]!, workspaceSegment: m[2]! };
 }
+
+/** The org segment of a key under the admission namespace (`<root>/<ns>/<org>/...`), or null. Not validated. */
+export function rearmOrgSegment(keyRoot: string, key: string): string | null {
+  const ns = `${keyRoot}/${INBOX_NAMESPACE}/`;
+  if (!key.startsWith(ns)) return null;
+  const end = key.indexOf("/", ns.length);
+  return end > ns.length ? key.slice(ns.length, end) : null;
+}
+/** An org id a receipt may be stored under (rearm-sweeper-receipt.ts validOrg). */
+const coverableOrg = (org: string) => SEGMENT.test(org) && !org.startsWith(".");
 
 /** The completion record of a marker whose bytes hash to `digest`. */
 export const rearmDoneKey = (markerKey: string, digest: string) => `${markerKey.slice(0, -".json".length)}.done/${digest}.json`;
@@ -358,7 +389,7 @@ export async function sweepRearmMarkers(deps: { store: ObjectStore; eraser: Page
    * as unstamped: the machine is derived and hash-verified (derivedMachine), never taken from the marker. Any OTHER
    * unreadable stub of the origin could be a colliding live session, so it still fails closed (`layoutCollision`).
    */
-  async function bound(at: { dir: string; orgId: string; workspaceSegment: string }, key: string, digest: string, fence: FenceDoc, m: RearmDoc): Promise<Outcome | null> {
+  async function bound(at: { dir: string; orgId: string; workspaceSegment: string }, key: string, digest: string, fence: FenceDoc, m: RearmDoc, c: RearmSweepCounts): Promise<Outcome | null> {
     const ownKey = ownerKeyIn(at.dir, m.originId, m.source, m.sessionId);
     const stub = await readOwnerLoose(ownKey);
     if (stub === null || (stub !== "invalid" && (stub.originId !== m.originId || stub.source !== m.source || stub.sessionId !== m.sessionId))) return "ownerMissing";
@@ -371,6 +402,7 @@ export async function sweepRearmMarkers(deps: { store: ObjectStore; eraser: Page
         return "emptyUnbound";
       }
       counts.machineDerived++;
+      c.machineDerived++;
     } else if (stub.machineId !== m.machineId) return "machineMismatch";
     const owners = await ownersOf(ownersOriginPrefix(at.dir, m.originId));
     if (owners === "deferred") return "deferred";
@@ -390,7 +422,8 @@ export async function sweepRearmMarkers(deps: { store: ObjectStore; eraser: Page
     }
   }
 
-  async function one(key: string): Promise<Outcome> {
+  /** `c`: the marker's org's counts (per-org coverage); the pass's own `counts` are updated as well. */
+  async function one(key: string, c: RearmSweepCounts): Promise<Outcome> {
     const at = parseRearmKey(opts.keyRoot, key)!;
     let raw: Uint8Array;
     try {
@@ -422,7 +455,7 @@ export async function sweepRearmMarkers(deps: { store: ObjectStore; eraser: Page
       await createOnly(rearmDoneKey(key, digest), { v: 1, outcome: "superseded", marker: digest, atMs: now() } satisfies RearmDoneDoc);
       return "superseded";
     }
-    const refused = await bound(at, key, digest, read.fence, marker);
+    const refused = await bound(at, key, digest, read.fence, marker, c);
     if (refused) return refused;
     const checkedAt = now();
     // Before every page's deletes: the session must still be deleted (a re-enable since stops the erase).
@@ -439,6 +472,7 @@ export async function sweepRearmMarkers(deps: { store: ObjectStore; eraser: Page
       throw error;
     }
     counts.versions += result.versionsDeleted;
+    c.versions += result.versionsDeleted;
     if (dryRun) return "wouldErase";
     if (!result.verified) return "pending";
     await createOnly(rearmDoneKey(key, digest), { v: 1, outcome: "erased", marker: digest, atMs: now() } satisfies RearmDoneDoc);
@@ -448,8 +482,27 @@ export async function sweepRearmMarkers(deps: { store: ObjectStore; eraser: Page
   let erases = 0;
   let fatal: unknown = null;
   const spent = () => erases >= maxMarkers || expired();
+
+  // ---- per-org coverage (see RearmOrgCoverage) ----
+  interface OpenOrg { org: string; startedAtMs: number; counts: RearmSweepCounts; failed: boolean; valid: boolean }
+  const covered: RearmOrgCoverage[] = [];
+  const perOrg = new Map<string, OpenOrg>();
+  let open: OpenOrg | null = null;
+  const close = (finishedAtMs: number) => {
+    if (open && open.valid && !open.failed && coverableOrg(open.org)) {
+      covered.push({ org: open.org, startedAtMs: open.startedAtMs, finishedAtMs: Math.max(finishedAtMs, open.startedAtMs), counts: open.counts });
+    }
+    open = null;
+  };
+  /** Counts for a marker's org: the open org's, or a throwaway for a key outside it (never covered). */
+  const orgCounts = (key: string): OpenOrg | null => {
+    const org = scopeOrg ?? rearmOrgSegment(opts.keyRoot, key);
+    return org === null ? null : perOrg.get(org) ?? null;
+  };
+  let scopeOrg: string | null = null;
+
   const stopAt = (scope: number, cursor: string | undefined, afterKey: string | undefined): RearmSweepResult =>
-    ({ dryRun, complete: false, counts, failures, resume: resumeOf(scope, cursor, afterKey) });
+    ({ dryRun, complete: false, counts, failures, resume: resumeOf(scope, cursor, afterKey), orgCoverage: covered });
   const resumeOf = (scope: number, cursor: string | undefined, afterKey: string | undefined): RearmSweepResume =>
     ({ scope, ...(cursor !== undefined ? { cursor } : {}), ...(afterKey !== undefined ? { afterKey } : {}) });
   const list = async (prefix: string, cursor: string | undefined) => {
@@ -471,8 +524,22 @@ export async function sweepRearmMarkers(deps: { store: ObjectStore; eraser: Page
     const prefix = scopes[scope]!;
     if (afterKey !== undefined && !afterKey.startsWith(`${prefix}/`)) afterKey = undefined; // another scope's key: ignore
     let resumed = cursor !== undefined;
+    // Coverage: where this invocation began listing the scope. Listed from its start, every org in it can be covered;
+    // otherwise only orgs after the first one seen, whose whole prefix sorts after the resume position.
+    const fromScopeStart = cursor === undefined && afterKey === undefined;
+    const startAfter = afterKey;
+    let seenOrg = false;
+    // With an org list, the scope is one org, covered from the scope's first request to its end.
+    scopeOrg = orgs === null ? null : [...new Set(orgs)].sort()[scope]!;
+    perOrg.clear();
+    open = null;
+    if (scopeOrg !== null) {
+      open = { org: scopeOrg, startedAtMs: now(), counts: zero(), failed: false, valid: fromScopeStart };
+      perOrg.set(scopeOrg, open);
+    }
     for (;;) {
       if (spent()) return stopAt(scope, cursor, afterKey);
+      const requestedAtMs = now();
       let page;
       try { page = await list(prefix, cursor); } catch (error) {
         // A stale saved cursor: list the scope again from its start; `afterKey` still skips what was finished.
@@ -482,6 +549,31 @@ export async function sweepRearmMarkers(deps: { store: ObjectStore; eraser: Page
         continue;
       }
       resumed = false;
+      // Every org this page reaches into (any key, not only markers), in key order. Entering a new org closes the
+      // previous one only once this page has finished (below), since its last markers may be on this page.
+      const pageOrgs: string[] = [];
+      if (scopeOrg === null) {
+        for (const item of page.items) {
+          const k = String(item.key);
+          if (!k.startsWith(`${prefix}/`)) continue;
+          const org = rearmOrgSegment(opts.keyRoot, k);
+          if (org === null || pageOrgs[pageOrgs.length - 1] === org) continue;
+          pageOrgs.push(org);
+          if (!perOrg.has(org)) {
+            const valid = (fromScopeStart || seenOrg) && (startAfter === undefined || byteAfter(`${prefix}/${org}/`, startAfter));
+            perOrg.set(org, { org, startedAtMs: requestedAtMs, counts: zero(), failed: false, valid });
+          }
+          seenOrg = true;
+        }
+        // The org left open by the previous full page: if this page starts with another org, its range ended exactly
+        // at that page's end. Every one of its markers finished before this listing request, so it closes here.
+        // Without this, an org whose last key is the last key of a page was never covered.
+        if (open !== null && pageOrgs.length > 0 && pageOrgs[0] !== (open as OpenOrg).org) {
+          const ended = (open as OpenOrg).org;
+          close(requestedAtMs);
+          perOrg.delete(ended);
+        }
+      }
       const markers = page.items.map((i) => String(i.key))
         .filter((k) => k.startsWith(`${prefix}/`) && parseRearmKey(opts.keyRoot, k) !== null && (afterKey === undefined || byteAfter(k, afterKey)));
       // In key order, `concurrency` at once. `frontier`: every marker before it has finished, so it is the position
@@ -493,14 +585,19 @@ export async function sweepRearmMarkers(deps: { store: ObjectStore; eraser: Page
       await Promise.all(Array.from({ length: Math.min(concurrency, markers.length) }, async () => {
         while (next < markers.length && !spent() && fatal === null && !halt) {
           const i = next++;
+          const o = orgCounts(markers[i]!);
+          const oc = o?.counts ?? zero();
           counts.listed++;
+          oc.listed++;
           let outcome: Outcome | null = null;
-          try { outcome = await one(markers[i]!); } catch (error) {
+          try { outcome = await one(markers[i]!, oc); } catch (error) {
             if (isAccessDenied(error)) { fatal ??= error; return; }
             fail(error instanceof SessionEraseRefused || error instanceof LedgerUnavailableError ? error.code : isObjectStoreError(error) ? `store_${error.code}` : safeCode(error));
+            oc.failed++;
+            if (o) o.failed = true;
           }
-          if (outcome === "deferred") { counts.deferred++; halt = true; return; }
-          if (outcome !== null) { counts[outcome]++; if (ERASE_RAN.has(outcome)) erases++; }
+          if (outcome === "deferred") { counts.deferred++; oc.deferred++; if (o) o.failed = true; halt = true; return; }
+          if (outcome !== null) { counts[outcome]++; oc[outcome]++; if (ERASE_RAN.has(outcome)) erases++; }
           finished[i] = true;
           const before = frontier;
           while (frontier < markers.length && finished[frontier]) frontier++;
@@ -510,17 +607,40 @@ export async function sweepRearmMarkers(deps: { store: ObjectStore; eraser: Page
       await saving;
       if (fatal !== null) rethrow(fatal);
       const last = markers[frontier - 1] ?? afterKey;
-      if (frontier < markers.length) return stopAt(scope, pageCursor, last);
+      if (frontier < markers.length) {
+        // Stopped mid-page: an org before the first unfinished marker's org has every marker on this page finished, and
+        // a later org's key on the page shows its range ended. It is covered; the unfinished marker's org is not.
+        if (scopeOrg === null) {
+          const stopOrg = rearmOrgSegment(opts.keyRoot, markers[frontier]!);
+          const doneAt = now();
+          for (const org of pageOrgs) {
+            if (org === stopOrg) break;
+            open = perOrg.get(org) ?? null;
+            close(doneAt);
+            perOrg.delete(org);
+          }
+        }
+        return stopAt(scope, pageCursor, last);
+      }
       if (markers.length > 0) await save(resumeOf(scope, pageCursor, last));
       if (fatal !== null) rethrow(fatal);
+      // The whole page finished: every org it reached into but the last one is behind the listing now.
+      if (scopeOrg === null && pageOrgs.length > 0) {
+        const doneAt = now();
+        for (const org of pageOrgs.slice(0, -1)) { open = perOrg.get(org) ?? null; close(doneAt); perOrg.delete(org); }
+        open = perOrg.get(pageOrgs[pageOrgs.length - 1]!) ?? null;
+      }
       // `afterKey` stays for the rest of the scope: later pages sort after it anyway, and after a stale-cursor restart
       // it keeps skipping every page that was already finished.
       afterKey = last;
       if (!page.nextCursor) break;
       cursor = page.nextCursor;
     }
+    // The scope's end: the org still open is behind the listing too.
+    close(now());
+    perOrg.clear();
   }
-  return { dryRun, complete: true, counts, failures, resume: null };
+  return { dryRun, complete: true, counts, failures, resume: null, orgCoverage: covered };
 }
 
 // ---- the durable position (successive Lambda invocations and loop passes walk the namespace, then wrap around) ----
