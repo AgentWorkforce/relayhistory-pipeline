@@ -99,7 +99,6 @@ import { s3Ledger, serverLedgerParallel, withSqlControlMirror } from "./ledger-s
 import { tenantLimiter, type TenantLimiter } from "./tenant-limiter.ts";
 import type { Ledger, LedgerTenant } from "./ledger.ts";
 import type { SqlRun } from "./ledger-sql.ts";
-import { SHEPHERD_ORIGIN } from "./shepherd-request.ts";
 import { shepherdVerifier } from "./shepherd-batch.ts";
 import { bearerOf, relaycontrolIngestIdentity, selfhostIntrospector } from "./selfhost-auth.ts";
 import { SELFHOST_INGEST_ROLE, defaultAsyncMaxPerOrg, selfhostIngestConfig, selfhostLedgerLogCommit, type SelfhostIngestSettings } from "./selfhost-config.ts";
@@ -241,7 +240,7 @@ export interface SelfhostRuntimeOptions {
  * do. The SQL ledger is built lazily, so only a control reaches SQL.
  */
 export function selfhostS3Ledger(keyRoot: string, parts: Pick<RuntimeParts, "run" | "store" | "ledgerHome">, limiter?: TenantLimiter,
-  opts: { logModeGuard?: boolean; materializer?: boolean; logErase?: boolean; logger?: Pick<typeof log, "error"> } = {}): Ledger {
+  opts: { logModeGuard?: boolean; logErase?: boolean; logger?: Pick<typeof log, "error"> } = {}): Ledger {
   // A failed reset erase is an error line (route ingest.ledger_log_erase, outcome ledger_log_erase_failed): the reset
   // answers 503 and stays in flight until it is retried and the erase succeeds (docs/design/s3-ledger-log-commit.md).
   const eraseLog = (fields: Record<string, unknown>) => (opts.logger ?? log).error("ledger log erase failed", fields);
@@ -255,9 +254,6 @@ export function selfhostS3Ledger(keyRoot: string, parts: Pick<RuntimeParts, "run
     // INGEST_LEDGER_LOG_COMMIT=on: legacy claims and commits refuse a stream in log mode (its log is the only writer).
     s3Ledger(parts.store, keyRoot, { acceptanceMode: "canonical", fenceAuthority: "required", claimCompletesResets: false, parallel: serverLedgerParallel(process.env), ...(limiter ? { tenantLimiter: limiter } : {}),
       ...(guard ? { logModeGuard: true } : {}), ...(parts.ledgerHome ? { ledgerHome: parts.ledgerHome } : {}),
-      // Other replicas sharing this inbox may still have log mode on. The reserved
-      // origin must never write behind an open log, even with this replica's flag off.
-      ...(opts.materializer ? {} : { guardLogOrigin: SHEPHERD_ORIGIN }),
       // INGEST_LEDGER_LOG_ERASE=on: a reset deletes the log payloads it superseded before it completes or answers
       // (ledger-log-erase.ts). The log lives in this ledger's (routed) store, as LogStreams writes it.
       ...(opts.logErase ? { resetLogErase: (tenant: LedgerTenant, resets: number) => eraseSupersededLogPayloads(parts.store, keyRoot, tenant, resets, { log: eraseLog }) } : {}) }),
@@ -414,7 +410,7 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
       ? { logStreams: new LogStreams({ store: parts.store, keyRoot: settings.keyRoot, writer: `w_${randomUUID()}`, ...(options.nowMs ? { nowMs: options.nowMs } : {}),
             budget: (records, receivedAt) => assertWithinBudget(deliver, records, receivedAt) }),
           logMaterializer: new LogMaterializer({ store: parts.store, keyRoot: settings.keyRoot, ...(options.nowMs ? { nowMs: options.nowMs } : {}), ...uploadConsent,
-            deliver: { ...withoutSlots(deliver), ledger: selfhostS3Ledger(settings.keyRoot, parts, undefined, { logModeGuard: false, materializer: true }) },
+            deliver: { ...withoutSlots(deliver), ledger: selfhostS3Ledger(settings.keyRoot, parts, undefined, { logModeGuard: false }) },
             // INGEST_LEDGER_LOG_ERASE=on: a gone payload of a batch a reset superseded answers privacy superseded.
             ...(settings.ledgerLogErase === true ? { logErase: true } : {}),
             log: (fields) => log.info("session ingest", fields) }) }

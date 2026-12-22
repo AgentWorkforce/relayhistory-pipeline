@@ -53,13 +53,23 @@ Admission does not establish search visibility or override later deletion.
 
 ## Pending recovery and privacy
 
+Only the authenticated shepherd request path marks an internal inbox
+header with `shepherd: true`. The consumer requires the corresponding
+`/shepherd/r=<receipt>/` directory under the service-owned machine prefix
+and the ChatGPT origin. Moving an inbox frame between the ordinary and
+shepherd directories invalidates it. A caller-supplied origin or payload
+field cannot select this path. Ordinary hosted and self-hosted deliveries
+still use `/r=<receipt>/`, including deliveries with the same origin and
+byte-identical content. Each path has its own attempts and outcomes.
+The tenant's privacy journal and canonical ledger remain shared.
+
 A fresh grant for identical bytes recovers the original receipt. For async
 delivery, conditional creation of `shepherd-witness.json` in that receipt's
 tenant-scoped directory reserves one inbox attempt before its content PUT.
 The reservation holds the original upload time, random suffix, privacy
 journal sequence and optional consent cap. It contains no message text.
 Concurrent retries share one create-only inbox key. A retry never replaces
-a pending attempt or tombstone, including one written before this protocol.
+a pending attempt or tombstone in the shepherd directory.
 If reservation succeeds but the content PUT fails, recovery can resume only
 with the same privacy sequence and consent cap. An intervening reset fails
 closed. Keep the reservation for the receipt lifetime. The normal consumer
@@ -71,27 +81,31 @@ Use the normal canonical ledger. The S3 path supports synchronous and
 asynchronous admission with `INGEST_LEDGER_LOG_COMMIT=off` (the default).
 Startup rejects the combination of shepherd batches and log commit. An
 append alone is durable, but the log materializer can subsequently refuse
-the delivery after a policy change, deletion or conflict. Never enable log
-mode for the reserved `relay-events:chatgpt` origin.
+the delivery after a policy change, deletion or conflict. Do not enable log
+mode for streams receiving authenticated shepherd batches.
 
 Update all replicas and consumers sharing the inbox before enabling
 shepherds. Drain pending deliveries before switching admission modes.
-A consumer that sees an open log for this origin defers only that item
-without consuming the retry budget. It retries automatically after close. The S3 ledger also checks the stream at claim and commit. If
-there is an existing open log, pause the producer and use the normal
+A consumer that sees an open log for a marked item defers that item
+without consuming the retry budget. It retries automatically after close.
+After five minutes the self-host consumer logs
+`ingest.shepherd_admission_deferred` once per tracked attempt with
+opaque correlation tags and the error code. The S3 ledger checks
+the stream at claim and commit for these deliveries. If there is an
+existing open log, pause the producer and use the normal
 [log rollback procedure](../design/s3-ledger-log-commit.md) to finish
 materialization and close the stream before resuming.
 
 Self-hosted ingest uses canonical inline delivery on both database
 backends. The hosted buffered consumer and staged fan-out are outside
-this path. A misconfigured consumer refuses this origin before a claim.
+this path. A misconfigured consumer defers marked items before a claim.
 The canonical SQL claim refuses buffered publication authority or buffered
 batches for the organization. S3 refuses buffered mode and replays the
 persisted committed batch or records an immediate canonical fast replay.
 
 Only canonical delivery or its committed replay supplies the internal
 commit evidence required for a shepherd HTTP 200. An admitted marker
-from an older or log-mode consumer lacks that evidence, even if its
+in the shepherd directory without that evidence is unconfirmed even if its
 outcome code is `accepted` or `replay`. Recovery returns 503 without
 requeueing it. Reconcile such receipts against the authorized reader.
 The ordinary delivery status endpoint retains its existing semantics.

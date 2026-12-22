@@ -203,10 +203,10 @@ export interface Ledger {
   privacyAuthorityComplete?(input: SourceControlCompleteInput): Promise<{ completed: true; superseded: boolean }>;
   /** Private verified-identity path. Unsupported stores must fail, never fall back. */
   applyOrderedControl?(input:OrderedControlInput):Promise<OrderedControlResult>;
-  claim(input: ClaimInput): Promise<ClaimResult>;
+  claim(input: ClaimInput, guardLog?: true): Promise<ClaimResult>;
   prepareBufferStage?(input: Pick<CommitInput,"tenant"|"originId"|"batchId"|"batchDigest"|"claimToken"> & BufferedStageSpec): Promise<BufferedStageIntent>;
   commitBuffered?(input: Pick<CommitInput,"tenant"|"originId"|"batchId"|"batchDigest"|"claimToken"> & {stageToken:string}): Promise<CurrentCustodyAck|void>;
-  commit(input: CommitInput): Promise<CommitResult>;
+  commit(input: CommitInput, guardLog?: true): Promise<CommitResult>;
   acquireSlot(request: SlotRequest): Promise<SlotResult>;
   releaseSlot(tenant: LedgerTenant, holder: string): Promise<void>;
   setSessionUploads(input: SelectionInput): Promise<void>;

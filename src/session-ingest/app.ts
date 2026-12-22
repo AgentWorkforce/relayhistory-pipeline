@@ -941,7 +941,7 @@ export function createIngestApp(deps: IngestAppDeps) {
         // grant a separate admission-status read to a batch credential.
         const outcome = async () => {
           const status = await admissionStatus(deps.deliver.target.store, deps.deliver.target.keyRoot,
-            tenant, prepared.originId, prepared.receipt.receiptId, { requireCommit: true });
+            tenant, prepared.originId, prepared.receipt.receiptId, { shepherd: true });
           // A refusal only settles one attempt. Other witnesses may still admit.
           // Return a retryable result without enqueuing again or claiming success.
           if (status.state === "refused") throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
@@ -1000,7 +1000,7 @@ export function createIngestApp(deps: IngestAppDeps) {
       const consentGate = (deps.uploadConsent && deps.uploadConsent.enforcement !== "off") || operator
         ? async (dropped: ReadonlySet<string>, phase: "admit" | "commit") => { await checkUploadConsent(deps.uploadConsent, tenant, batch.origin_id, batch.records, { dropped, phase, route, ...(operator ? { operator } : {}) }, (f) => emit({ ...fields, ...f })); }
         : undefined;
-      const result = await deliverBatch({...deps.deliver,...(custody?{custody}:{}),...(consentGate?{consentGate}:{})}, { orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId }, batch);
+      const result = await deliverBatch({...deps.deliver,...(identity.shepherdBatch ? { guardLog: true as const } : {}),...(custody?{custody}:{}),...(consentGate?{consentGate}:{})}, { orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId }, batch);
       emit({ ...fields, outcome: result.outcome, count: result.stats.records, manifests: result.stats.manifests_written, deleted: result.stats.deleted_sessions, state: result.stats.replica, ...lockRetryFieldsOf(result), duration_ms: Date.now() - started, bytes_raw: read.bytes });
       completed({ outcome: result.outcome }, result.stats.records);
       if (identity.shepherdBatch) c.header(ADMISSION_HEADER, SHEPHERD_ADMITTED);

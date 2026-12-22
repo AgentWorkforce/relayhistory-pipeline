@@ -210,7 +210,7 @@ export interface SelfhostAdmissionConsumer {
   learnedUsers(): { directories: number; held: number; groups: number; orgs: number };
 }
 
-interface Entry { attempts: number; notBefore: number; addedAt: number; receivedAtMs: number; spreadRank?: string }
+interface Entry { deferredSince?: number; alerted?: true; attempts: number; notBefore: number; addedAt: number; receivedAtMs: number; spreadRank?: string }
 
 /**
  * Log tags for one admission (log.ts receipt_tag / attempt_tag): the first 8 hex of sha256 of its receipt directory
@@ -491,7 +491,12 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
     }
     // An open stream is a reversible operator hold. Do not exhaust the
     // delivery budget or block other streams in this org while it is open.
-    if (r.code === "ledger_stream_log_mode" || r.code === "shepherd_canonical_required") {
+    if (r.deferShepherd) {
+      entry.deferredSince ??= now();
+      if (!entry.alerted && now() - entry.deferredSince >= 5 * 60_000) {
+        entry.alerted = true;
+        logger.warn("shepherd admission deferred", { route: "ingest.shepherd_admission_deferred", ...tags, error_code: r.code, age_ms: now() - entry.deferredSince });
+      }
       entry.attempts -= 1;
       entry.notBefore = now() + AUTHORITY_WAIT_MS;
       logger.info("session ingest admission", { route: "ingest.admission", ...tags, outcome: "deferred", error_code: r.code, duration_ms: Date.now() - t0, attempt: entry.attempts + 1 });

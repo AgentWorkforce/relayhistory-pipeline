@@ -5,8 +5,9 @@ import type { AddressInfo } from "node:net";
 import { MANIFEST_ADVANCED_CHANNEL, MANIFEST_ADVANCED_SQL } from "../../shared/manifest-advance.ts";
 import { objectKey } from "../../shared/vendor.ts";
 import { enableLogMode, logKeys } from "../ledger-log.ts";
+import { prepareDelivery } from "../vendor/delivery/prepare.ts";
 import { admitMessage } from "../admission-consumer.ts";
-import { admissionStatus, beginPrivacyControl, settlePrivacyControl, pendingAdmissions, ADMISSION_HEADER, ADMISSION_QUEUED, receiptDir, writeOutcome } from "../async-admission.ts";
+import { admissionStatus, enqueueAdmission, readInbox, decodeInbox, beginPrivacyControl, settlePrivacyControl, pendingAdmissions, ADMISSION_HEADER, ADMISSION_QUEUED, receiptDir, writeOutcome } from "../async-admission.ts";
 import { fenceAuthorityKey } from "../ledger-s3.ts";
 import type { SelfhostAdmissionConsumer } from "../selfhost-admission.ts";
 import { selfhostIngestHttpServer, selfhostIngestRuntime } from "../selfhost-server.ts";
@@ -203,7 +204,7 @@ describe("single-use shepherd batch grants", () => {
     const grants = await Promise.all([s.post(), s.post(), s.post()]);
     expect(grants.map(r => r.status)).toEqual([202, 202, 202]);
     const { receiptId } = await grants[0]!.json() as { receiptId: string };
-    const dir = receiptDir("96bulls", TENANT, origin_id, receiptId);
+    const dir = receiptDir("96bulls", TENANT, origin_id, receiptId, true);
     const attempts = async () => (await s.store.list(objectKey(dir))).items.filter(i => String(i.key).startsWith(dir + "/a="));
     const before = await attempts();
     expect(before).toHaveLength(1);
@@ -213,7 +214,7 @@ describe("single-use shepherd batch grants", () => {
     expect((await s.post()).status).toBe(202);
     expect(await attempts()).toEqual(before);
     await s.drain();
-    expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId))
+    expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId, { shepherd: true }))
       .toMatchObject({ state: "refused", code: "delivery_privacy_superseded" });
     expect((await s.post()).status).toBe(503);
     expect(s.notifications).toEqual([]);
@@ -260,19 +261,63 @@ describe("single-use shepherd batch grants", () => {
       expect(action).toMatchObject({ action: "retry", code: "shepherd_canonical_required" });
     }
     expect(claims).toBe(0);
-    expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId)).toMatchObject({ state: "pending" });
+    expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId, { shepherd: true })).toMatchObject({ state: "pending" });
     await s.drain();
     expect((await s.post()).status).toBe(200);
+  }, 30_000);
+
+  test("identical hosted and shepherd uploads have separate witnesses, keys and outcomes", async () => {
+    const s = await setup("async");
+    const prepared = await prepareDelivery(TENANT, JSON.parse(s.body).batch);
+    const { receiptId } = prepared.receipt;
+    const ordinary = receiptDir("96bulls", TENANT, origin_id, receiptId);
+    const grant = receiptDir("96bulls", TENANT, origin_id, receiptId, true);
+    const key = await enqueueAdmission({ store: s.store, keyRoot: "96bulls", enqueue: async () => {} },
+      TENANT, prepared, Date.now(), 0);
+    expect(key.startsWith(ordinary + "/a=")).toBe(true);
+    // Same origin, record type and receipt. Only the internal writer chooses the marker.
+    const decompress = (bytes: Uint8Array) => new Uint8Array(zstdDecompressSync(bytes));
+    const raw = (await readInbox(s.store, key, decompress))!;
+    expect((await decodeInbox("96bulls", key, raw))?.shepherd).toBeUndefined();
+    await expect(decodeInbox("96bulls", key.replace(ordinary, grant), raw)).rejects.toThrow();
+    // A hosted buffered consumer must still be able to settle ordinary work.
+    const ledger = new MemoryLedger();
+    ledger.claim = async () => ({ kind: "replay", receiptId });
+    const action = await admitMessage({ mode: "on", custodySource: "relayhistory", decompress,
+      deliver: { ledger, acceptanceMode: "buffered", target: { store: s.store, keyRoot: "96bulls" } },
+    }, { v: 1, kind: "ingest-admission", key }, 1);
+    expect(action).toMatchObject({ action: "ack", outcome: "admitted", code: "replay" });
+    const status = () => admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId);
+    expect(await status()).toEqual({ receiptId, state: "admitted" });
+    expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId, { shepherd: true }))
+      .toEqual({ receiptId, state: "pending" });
+    // Even an ordinary outcome with a commit bit cannot settle the grant.
+    await writeOutcome(s.store, ordinary, { v: 1, state: "admitted", committed: true, code: "replay", atMs: Date.now() });
+    const response = await s.post();
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({ receiptId, state: "queued" });
+    expect(await s.store.head(objectKey(ordinary + "/shepherd-witness.json"))).toBeUndefined();
+    expect(await s.store.head(objectKey(grant + "/shepherd-witness.json"))).toBeDefined();
+    const item = (await s.store.list(objectKey(grant))).items.find(i => String(i.key).startsWith(grant + "/a="))!;
+    const grantKey = String(item.key);
+    const signed = (await readInbox(s.store, grantKey, decompress))!;
+    expect((await decodeInbox("96bulls", grantKey, signed))?.shepherd).toBe(true);
+    await expect(decodeInbox("96bulls", grantKey.replace(grant, ordinary), signed)).rejects.toThrow();
+    await writeOutcome(s.store, ordinary, { v: 1, state: "refused", code: "another_attempt", atMs: Date.now() });
+    await s.drain();
+    expect((await s.post()).status).toBe(200);
+    expect(s.notifications).toHaveLength(1);
+    expect(await status()).toEqual({ receiptId, state: "admitted" });
   }, 30_000);
 
   test("a mixed-version admitted marker cannot prove a commit", async () => {
     const s = await setup("async");
     const { receiptId } = await (await s.post()).json() as { receiptId: string };
     for (const code of ["accepted", "replay"]) {
-      await writeOutcome(s.store, receiptDir("96bulls", TENANT, origin_id, receiptId),
+      await writeOutcome(s.store, receiptDir("96bulls", TENANT, origin_id, receiptId, true),
         { v: 1, state: "admitted", code, atMs: Date.now() });
-      // Ordinary admission status retains its append semantics.
-      expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId)).toEqual({ receiptId, state: "admitted" });
+      // A shepherd receipt never supplies an ordinary status.
+      expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId)).toEqual({ receiptId, state: "pending" });
       const response = await s.post();
       expect(response.status).toBe(503);
       expect(response.headers.get(ADMISSION_HEADER)).toBeNull();
@@ -293,7 +338,13 @@ describe("single-use shepherd batch grants", () => {
       ready: async () => true, close: async () => {} };
     expect(() => selfhostIngestRuntime({ ...settings, shepherdBatch: true }, parts)).toThrow("refuses INGEST_LEDGER_LOG_COMMIT=on");
     let clock = Date.now();
-    const replica = selfhostIngestRuntime(settings, parts, { startConsumer: false, nowMs: () => clock, onConsumer: c => { consumer = c; } });
+    const alerts: unknown[] = [];
+    const replica = selfhostIngestRuntime(settings, parts, {
+      startConsumer: false, nowMs: () => clock, onConsumer: c => { consumer = c; },
+      log: { info: () => {}, error: () => {}, warn: (message, fields) => {
+        if (message === "shepherd admission deferred") alerts.push(fields);
+      } },
+    });
     close.push(() => replica.close());
     // Both replicas must wait past maxAttempts without burning a retry.
     for (let i = 0; i < 5; i++) {
@@ -305,8 +356,10 @@ describe("single-use shepherd batch grants", () => {
       expect(consumer!.status()).toMatchObject({ backlog: 1, deadLetters: 0 });
       expect(s.status()).toMatchObject({ backlog: 1, deadLetters: 0 });
     }
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({ route: "ingest.shepherd_admission_deferred", error_code: "ledger_stream_log_mode" });
     expect(await s.store.head(objectKey(keys.entry(1)))).toBeUndefined();
-    expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId)).toEqual({ receiptId, state: "pending" });
+    expect(await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId, { shepherd: true })).toEqual({ receiptId, state: "pending" });
     expect(s.notifications).toEqual([]);
     expect((await s.post()).status).toBe(202);
     // Operator rollback of an empty log. No producer retry or redrive required.
@@ -330,7 +383,7 @@ describe("single-use shepherd batch grants", () => {
     const pending = await s.post();
     expect(pending.status).toBe(202);
     const {receiptId} = await pending.json() as {receiptId:string};
-    await writeOutcome(s.store,receiptDir("96bulls",TENANT,origin_id,receiptId),
+    await writeOutcome(s.store,receiptDir("96bulls",TENANT,origin_id,receiptId,true),
       {v:1,state:"refused",code:"privacy",atMs:Date.now()});
     expect((await s.post()).status).toBe(503);
     await s.drain();

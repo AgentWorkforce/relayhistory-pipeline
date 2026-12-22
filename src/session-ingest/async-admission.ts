@@ -22,6 +22,7 @@
  * claim is caught by the existing ACK recheck (original epochs and reset count), and one applied
  * after the ACK erases as today.
  */
+import { SHEPHERD_ORIGIN } from "./shepherd-request.ts";
 import type { OperatorSharingCap } from "./upload-consent.ts";
 import { createHash } from "node:crypto";
 import { rawZstdFrame } from "@rhc/lib/pipeline/raw-chunks.ts";
@@ -113,13 +114,15 @@ const receiptHex = (receiptId: string) => {
   if (!/^rhr_[0-9a-f]{64}$/.test(receiptId)) throw new AdmissionRefused("admission_invalid", "Invalid receipt id");
   return receiptId.slice(4);
 };
-export function receiptDir(keyRoot: string, tenant: LedgerTenant, originId: string, receiptId: string): string {
-  return `${inboxDir(keyRoot, tenant, liveMachineId(tenant.workspaceId, originId, tenant.userId))}/r=${receiptHex(receiptId)}`;
+// These are independent admission outcomes even for byte-identical deliveries.
+// The machine, canonical ledger, and privacy journal remain shared.
+export function receiptDir(keyRoot: string, tenant: LedgerTenant, originId: string, receiptId: string, shepherd = false): string {
+  return `${inboxDir(keyRoot, tenant, liveMachineId(tenant.workspaceId, originId, tenant.userId))}${shepherd ? "/shepherd" : ""}/r=${receiptHex(receiptId)}`;
 }
 /** One object per request attempt: idempotency is the claim's (batch id + digest), never the key's. */
-export function inboxKey(keyRoot: string, tenant: LedgerTenant, originId: string, receiptId: string, receivedAtMs: number, nonce: string): string {
+export function inboxKey(keyRoot: string, tenant: LedgerTenant, originId: string, receiptId: string, receivedAtMs: number, nonce: string, shepherd = false): string {
   if (!/^[0-9a-f]{16}$/.test(nonce) || !Number.isSafeInteger(receivedAtMs) || receivedAtMs < 0) throw new Error("admission_key_invalid");
-  return `${receiptDir(keyRoot, tenant, originId, receiptId)}/a=${String(receivedAtMs).padStart(15, "0")}-${nonce}.ndjson.zst`;
+  return `${receiptDir(keyRoot, tenant, originId, receiptId, shepherd)}/a=${String(receivedAtMs).padStart(15, "0")}-${nonce}.ndjson.zst`;
 }
 /** One origin's inbox directory for a tenant (`…/m=<liveMachineId>`, no trailing slash): every receipt dir under it. */
 export const originInboxDir = (keyRoot: string, tenant: LedgerTenant, originId: string) =>
@@ -138,6 +141,8 @@ export function journalKey(keyRoot: string, tenant: LedgerTenant): string {
 // ---- inbox object ----
 
 interface InboxHeader {
+  /** Set by the grant-authenticated request path only. Never taken from an upload. */
+  shepherd?: true;
   v: 1;
   kind: typeof INBOX_KIND;
   receivedAtMs: number;
@@ -162,9 +167,9 @@ interface InboxHeader {
 }
 
 /** Header line (ids only) + one scrubbed payload line per prepared record, as one zstd frame. */
-export function encodeInbox(tenant: LedgerTenant, prepared: PreparedDelivery, receivedAtMs: number, journalSeq: number, consentCap?: OperatorSharingCap): Uint8Array {
+export function encodeInbox(tenant: LedgerTenant, prepared: PreparedDelivery, receivedAtMs: number, journalSeq: number, consentCap?: OperatorSharingCap, shepherd = false): Uint8Array {
   if (!Number.isSafeInteger(journalSeq) || journalSeq < 0) throw new Error("admission_witness_invalid");
-  const header: InboxHeader = { v: 1, kind: INBOX_KIND, receivedAtMs, journalSeq, ...(consentCap ? { consentCap } : {}), tenant: { orgId: tenant.orgId, workspaceId: tenant.workspaceId, userId: tenant.userId },
+  const header: InboxHeader = { v: 1, kind: INBOX_KIND, ...(shepherd ? { shepherd: true } : {}), receivedAtMs, journalSeq, ...(consentCap ? { consentCap } : {}), tenant: { orgId: tenant.orgId, workspaceId: tenant.workspaceId, userId: tenant.userId },
     originId: prepared.originId, batchId: prepared.batchId, batchDigest: prepared.batchDigest, receipt: prepared.receipt,
     records: prepared.records.map((r) => [r.record_id, r.revision_id, r.revision, r.digest, r.kind, r.source, r.session_id ?? null, r.operation]) };
   // Payloads are already the service form (servicePayload); the pipeline scrubber runs once more so
@@ -198,7 +203,7 @@ function inboxRecord(id: unknown, line: unknown, originId: string): PreparedDeli
   return fitForScrub(record);
 }
 
-export interface DecodedInbox { tenant: LedgerTenant; prepared: PreparedDelivery; receivedAtMs: number; journalSeq: number; consentCap?: OperatorSharingCap }
+export interface DecodedInbox { shepherd?: true; tenant: LedgerTenant; prepared: PreparedDelivery; receivedAtMs: number; journalSeq: number; consentCap?: OperatorSharingCap }
 
 /**
  * A stored cap must be exactly the shape the request path writes; anything else is a malformed object (throws). Also
@@ -234,7 +239,8 @@ export async function decodeInbox(keyRoot: string, key: string, raw: Uint8Array)
   if (receipt.receiptId !== expected || receipt.batchId !== h.batchId || receipt.protocolVersion !== 1 || receipt.acceptanceLevel !== "durable" ||
       !Array.isArray(receipt.acceptedRevisionIds) || !Array.isArray(receipt.unsupportedRevisionIds)) bad();
   // The key names this tenant, origin, receipt and upload time: a message cannot point one tenant's object at another.
-  const dir = receiptDir(keyRoot, tenant, h.originId as string, expected);
+  if (h.shepherd !== undefined && (h.shepherd !== true || h.originId !== SHEPHERD_ORIGIN)) bad();
+  const dir = receiptDir(keyRoot, tenant, h.originId as string, expected, h.shepherd === true);
   const m = key.startsWith(dir + "/a=") ? /^(\d{15})-[0-9a-f]{16}\.ndjson\.zst$/.exec(key.slice(dir.length + 3)) : null;
   if (!m || Number(m[1]) !== h.receivedAtMs) bad();
   const lines = text.slice(newline + 1).split("\n").filter((l) => l.length > 0);
@@ -245,7 +251,7 @@ export async function decodeInbox(keyRoot: string, key: string, raw: Uint8Array)
   const accepted = new Set(receipt.acceptedRevisionIds as unknown[]);
   if (records.some((r) => !accepted.has(r.revision_id))) bad();
   const consentCap = inboxConsentCap(h.consentCap);
-  return { tenant, receivedAtMs: h.receivedAtMs as number, journalSeq: h.journalSeq as number, ...(consentCap ? { consentCap } : {}),
+  return { ...(h.shepherd === true ? { shepherd: true as const } : {}), tenant, receivedAtMs: h.receivedAtMs as number, journalSeq: h.journalSeq as number, ...(consentCap ? { consentCap } : {}),
     prepared: { originId: h.originId as string, batchId: h.batchId as string, batchDigest: h.batchDigest as string, receipt: receipt as unknown as PreparedDelivery["receipt"], records } };
 }
 
@@ -273,16 +279,9 @@ export interface AdmissionTenantHint { orgId: string; userId: string }
  */
 export async function enqueueShepherdAdmission(target: AsyncAdmissionTarget, tenant: LedgerTenant, prepared: PreparedDelivery, receivedAtMs: number, journalSeq: number, consentCap?: OperatorSharingCap): Promise<void> {
   const { keyRoot, store } = target;
-  const dir = receiptDir(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId);
+  if (prepared.originId !== SHEPHERD_ORIGIN) throw new Error("invalid_shepherd_origin");
+  const dir = receiptDir(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, true);
   const marker = objectKey(dir + "/shepherd-witness.json");
-  // A pre-upgrade attempt lacks a reservation. Never supersede it with a new
-  // witness. Include tombstones: the outcome can race the preceding status read.
-  let cursor: string | undefined;
-  do {
-    const page = await store.list(objectKey(dir), cursor);
-    if (page.items.some(item => String(item.key).startsWith(dir + "/a="))) return;
-    cursor = page.nextCursor;
-  } while (cursor);
   const nonce = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
   let first = { v: 1, receivedAtMs, journalSeq, nonce, ...(consentCap ? { consentCap } : {}) };
   try {
@@ -291,13 +290,17 @@ export async function enqueueShepherdAdmission(target: AsyncAdmissionTarget, ten
     if (!isObjectStoreError(error, "precondition_failed") && !isObjectStoreError(error, "already_exists")) throw error;
     const saved = JSON.parse(decoder.decode(await readAll((await store.getObject(marker)).body)));
     if (!saved || saved.v !== 1 || !Number.isSafeInteger(saved.receivedAtMs) || saved.receivedAtMs < 0 ||
-        typeof saved.nonce !== "string" || !Number.isSafeInteger(saved.journalSeq) || saved.journalSeq < 0 ||
-        saved.journalSeq !== journalSeq || JSON.stringify(inboxConsentCap(saved.consentCap)) !== JSON.stringify(inboxConsentCap(consentCap)))
+        typeof saved.nonce !== "string" || !Number.isSafeInteger(saved.journalSeq) || saved.journalSeq < 0)
+      throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
+    // Pending attempts and tombstones remain authoritative across privacy changes.
+    const key = inboxKey(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, saved.receivedAtMs, saved.nonce, true);
+    if (await store.head(objectKey(key))) return;
+    if (saved.journalSeq !== journalSeq || JSON.stringify(inboxConsentCap(saved.consentCap)) !== JSON.stringify(inboxConsentCap(consentCap)))
       throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
     first = saved;
   }
-  const key = inboxKey(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, first.receivedAtMs, first.nonce);
-  const bytes = encodeInbox(tenant, prepared, first.receivedAtMs, first.journalSeq, first.consentCap);
+  const key = inboxKey(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, first.receivedAtMs, first.nonce, true);
+  const bytes = encodeInbox(tenant, prepared, first.receivedAtMs, first.journalSeq, first.consentCap, true);
   try {
     await store.put(objectKey(key), bytes, { ifNoneMatch: true, contentType: "application/zstd" });
   } catch (error) {
@@ -533,11 +536,11 @@ async function readOutcome(store: ObjectStore, dir: string, state: "admitted" | 
 }
 
 /** GET /v1/delivery/admission: admitted wins over refused (a later attempt may admit what an earlier one could not). */
-export async function admissionStatus(store: ObjectStore, keyRoot: string, tenant: LedgerTenant, originId: string, receiptId: string, options?: { requireCommit: true }) {
+export async function admissionStatus(store: ObjectStore, keyRoot: string, tenant: LedgerTenant, originId: string, receiptId: string, options?: { shepherd: true }) {
   assertInboxTenant(keyRoot, tenant.orgId);
-  const dir = receiptDir(keyRoot, tenant, originId, receiptId);
+  const dir = receiptDir(keyRoot, tenant, originId, receiptId, options?.shepherd);
   const admitted = await readOutcome(store, dir, "admitted");
-  if (admitted && options?.requireCommit && admitted.committed !== true)
+  if (admitted && options?.shepherd && admitted.committed !== true)
     throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
   if (admitted) return { receiptId, state: "admitted" as const };
   const refused = await readOutcome(store, dir, "refused");

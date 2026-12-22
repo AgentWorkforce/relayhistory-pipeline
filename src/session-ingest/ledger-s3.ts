@@ -668,8 +668,6 @@ export interface S3LedgerOptions {
    * reads, so it adds a request but no serial round trip. Default false: no extra request, byte-identical to before.
    */
   logModeGuard?: boolean;
-  /** Check this reserved origin at claim and commit even when the general log guard is off. */
-  guardLogOrigin?: string;
   /**
    * true: a reset only BEGINS (records the request id, resets + 1, lastResetAtMs: one fence CAS) and answers at
    * once; it never lists owner stubs. For a caller with a hard subrequest budget (the Worker's fence mirror,
@@ -939,9 +937,10 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
   const { attempts, parallel, backoff, nowMs, keysFor, readFence, editFence, readIndex, mergeIndex, readOwner, registerOwner, writeRearm } = io;
   const newToken = opts.newToken ?? randomUUID;
   const claimCompletesResets = opts.claimCompletesResets ?? true;
-  /** logModeGuard: the stream's log mode marker, read beside the first reads; absent when the guard is off. */
-  const logModeRead = (tenant: LedgerTenant, originId: string): Promise<boolean> =>
-    opts.logModeGuard || opts.guardLogOrigin === originId
+  /** A verified shepherd request must also check at claim and commit on a
+   * replica with log mode off. A caller-supplied origin never sets this guard. */
+  const logModeRead = (tenant: LedgerTenant, originId: string, guardLog?: true): Promise<boolean> =>
+    opts.logModeGuard || guardLog
       // Log mode: entry 0 exists and no close marker (an operator rollback hands the stream back to legacy).
       ? Promise.all([store.head(objectKey(logKeys(keyRoot, tenant, originId).entry(0))), store.head(objectKey(logKeys(keyRoot, tenant, originId).closed))])
         .then(([zero, closed]) => zero !== undefined && closed === undefined, () => { throw new LedgerUnavailableError("ledger_log_mode_unreadable"); })
@@ -1177,7 +1176,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
     registerBabysitterRetention: unsupported("babysitter_retention"),
     babysitterRetentionWritten: unsupported("babysitter_retention"),
 
-    async claim(input: ClaimInput): Promise<ClaimResult> {
+    async claim(input: ClaimInput, guardLog?: true): Promise<ClaimResult> {
       checkClaimInput(input);
       const keys = keysFor(input.tenant);
       await requireFenceAuthority(input.tenant.orgId);
@@ -1189,7 +1188,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         // The index shards (c) are read only after both, and only for records the fence has not deleted: a replay
         // or a batch-id 409 reads no shard, and a deleted session's shard (even a corrupt one) never fails a batch.
         const [storedR, readR, modeR] = await Promise.allSettled([
-          readDoc(store, batchKey, validBatch, "ledger_batch_record_invalid"), readFence(keys.fence), logModeRead(input.tenant, input.originId)]);
+          readDoc(store, batchKey, validBatch, "ledger_batch_record_invalid"), readFence(keys.fence), logModeRead(input.tenant, input.originId, guardLog)]);
         // A stream in log mode is never claimed here (logModeGuard): its log is the only writer.
         refuseLogMode(modeR);
         if (storedR.status === "rejected") throw storedR.reason;
@@ -1253,7 +1252,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       throw new LedgerUnavailableError("ledger_batch_contended");
     },
 
-    async commit(input: CommitInput): Promise<CommitResult> {
+    async commit(input: CommitInput, guardLog?: true): Promise<CommitResult> {
       if (!mapKey(input.originId) || !str(input.batchId) || typeof input.batchDigest !== "string" || !HEX64.test(input.batchDigest)
         || typeof input.claimToken !== "string" || !TOKEN.test(input.claimToken) || typeof input.machineId !== "string" || !/^srv_[0-9a-f]{32}$/.test(input.machineId)
         || !Array.isArray(input.sessions) || !input.sessions.every(pairOk))
@@ -1266,7 +1265,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       // The batch record and the fence read at once. Both reads follow the canonical writes (the caller commits
       // only after them), which is all the fence recheck needs; a batch-record failure is answered first.
       const [storedR, fenceR, modeR] = await Promise.allSettled([readDoc(store, batchKey, validBatch, "ledger_batch_record_invalid"), readFence(keys.fence),
-        logModeRead(input.tenant, input.originId)]);
+        logModeRead(input.tenant, input.originId, guardLog)]);
       // A stream switched to log mode between this claim and its commit never gets a legacy commit (logModeGuard).
       refuseLogMode(modeR);
       if (storedR.status === "rejected") throw storedR.reason;
