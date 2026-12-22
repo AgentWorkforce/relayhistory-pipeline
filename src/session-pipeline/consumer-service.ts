@@ -1235,6 +1235,18 @@ export function lagCertifyIo(
   };
 }
 
+/**
+ * SEARCH_INDEX_LAG_CERTIFY at startup: true when the certify lane and D2 run (the search lanes active, no output
+ * facts). The writer's search state gets the flag whenever it is set (writerSearchEnv, composed before streaming is
+ * settled), so its record() writes the lag-safe columns even while certification is inactive: the schema check runs
+ * whenever the flag is set, active or not, so a missing bootstrap refuses startup instead of failing every pass.
+ */
+export async function lagCertifyStartup(db: Pick<SqlExecutor, "query">, config: { lagCertify: boolean; outputFacts: boolean }, lanes: boolean, schema: string): Promise<boolean> {
+  if (!config.lagCertify) return false;
+  await assertLagCertifySchema(db, schema);
+  return lanes && !config.outputFacts;
+}
+
 /** What composeSearchLanes builds: the manifest-advance lanes, and the search deps and handoff the scheduled tick uses. */
 export interface SearchLanes {
   pointerLane: AdvanceLane;
@@ -1428,8 +1440,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
   // lagComplete) in every pass. Never with output facts: their state is not part of the proof.
   let certify: ((key: string) => Promise<void>) | undefined;
   let lagComplete: SearchIndexDeps["lagComplete"];
-  if (config.lagCertify && lanes && !config.outputFacts) {
-    await assertLagCertifySchema(db, env.SEARCH_INDEX_POSTGRES_SCHEMA || "search_index");
+  if (await lagCertifyStartup(db, config, lanes, env.SEARCH_INDEX_POSTGRES_SCHEMA || "search_index")) {
     const state = binding.state as ReturnType<typeof postgresSearchState>;
     if (typeof state.lastComplete !== "function" || typeof state.certify !== "function" || typeof state.recordLagged !== "function")
       throw new Error("pipeline consumer: SEARCH_INDEX_LAG_CERTIFY needs the Postgres search state");

@@ -7,7 +7,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { CONSUMER_LAG_CERTIFY_VAR, CONSUMER_SEARCH_LANES_VAR, consumerLagCertifyFromEnv, consumerSearchLanesFromEnv } from "../consumer-config.ts";
-import { composeSearchLanes, runConsumerTick, type ConsumerTickIo, type SearchLanes } from "../consumer-service.ts";
+import { composeSearchLanes, lagCertifyStartup, runConsumerTick, type ConsumerTickIo, type SearchLanes } from "../consumer-service.ts";
 import type { ConsumerDeps, QueueRecord } from "../consumer.ts";
 import type { SearchIndexDeps } from "../search-index.ts";
 
@@ -193,5 +193,26 @@ describe("consumerLagCertifyFromEnv", () => {
     let message = "";
     try { consumerLagCertifyFromEnv({ [CONSUMER_LAG_CERTIFY_VAR]: "s3cret" } as NodeJS.ProcessEnv); } catch (e) { message = (e as Error).message; }
     expect(message).toBe(`pipeline consumer: ${CONSUMER_LAG_CERTIFY_VAR} must be true or false`);
+  });
+});
+
+describe("lagCertifyStartup (review m2)", () => {
+  // A database whose search state lacks every lag-safe column (the bootstrap has not run), counting its checks.
+  const bare = () => { let asked = 0; return { db: { query: async () => { asked++; return { rows: [] }; } } as never, asked: () => asked }; };
+  test("the flag set but certification inactive (streaming off, or output facts on) still refuses startup without the columns", async () => {
+    for (const [config, lanes] of [[{ lagCertify: true, outputFacts: false }, false], [{ lagCertify: true, outputFacts: true }, true]] as const) {
+      const b = bare();
+      await expect(lagCertifyStartup(b.db, config, lanes, "search_index")).rejects.toThrow("SEARCH_INDEX_LAG_CERTIFY needs search state column");
+      expect(b.asked()).toBe(1);
+    }
+  });
+  test("active only with the lanes on and no output facts; the flag off asks nothing", async () => {
+    const full = { query: async () => ({ rows: ["last_complete_epoch", "last_complete_at", "last_complete_sources", "lag_safe_epoch", "lag_safe_at"].map((column_name) => ({ column_name })) }) } as never;
+    expect(await lagCertifyStartup(full, { lagCertify: true, outputFacts: false }, true, "search_index")).toBe(true);
+    expect(await lagCertifyStartup(full, { lagCertify: true, outputFacts: false }, false, "search_index")).toBe(false);
+    expect(await lagCertifyStartup(full, { lagCertify: true, outputFacts: true }, true, "search_index")).toBe(false);
+    const b = bare();
+    expect(await lagCertifyStartup(b.db, { lagCertify: false, outputFacts: false }, true, "search_index")).toBe(false);
+    expect(b.asked()).toBe(0);
   });
 });
