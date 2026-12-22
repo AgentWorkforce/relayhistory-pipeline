@@ -56,16 +56,30 @@ activates delivery, applies a migration, or provisions a credential.
     An erased retained intent keeps its state and only its digests. The page is read without locks, and only
     the erased rows in it are locked (`FOR UPDATE SKIP LOCKED`). So the sweep never holds a row a settle or a
     commit waits for, unless it is clearing that row or the row no longer holds ids. A row another transaction
-    holds is skipped without waiting and is reached in a later round.
-    Bound, in claims: with N intents holding ids and the sender's limit of 10, an erasure is acted on within
-    one round of about N / 40 + 1 claims, plus one more round for each pass that finds its row locked (in
-    practice two at most). A due pending intent is also caught sooner, by the send loop's own erasure check. Time per
-    claim is the sender's poll (5 s when idle). There are three exceptions. A pass with sends takes longer before
-    the next poll. During a 401/403/404 pause (300 s) the sender does not claim, so nothing is swept. And with no
-    sender running nothing is swept at all.
+    holds is skipped without waiting and is reached in a later round, once it is free.
+    What is guaranteed, and what is not:
+    - **Never sent once erased.** A claim leases an intent only after rechecking erasure (and ambiguity) for it
+      in the same transaction, and that transaction commits before the POST. An erasure committed before the
+      claim that would lease the intent means it is suppressed, not sent. An erasure that lands between that
+      claim and the POST is Control's to fence (see Delivery); if a sweep suppresses the row meanwhile, the
+      sender's settle is refused and nothing counts as delivered.
+    - **Clearing is eventual, not bounded.** Each claim sweeps at most 40 intents, so one full round over N
+      intents holding ids takes about N / 40 + 1 claims. A row that another transaction holds when the sweep
+      reaches it is skipped (`SKIP LOCKED`) and waits for the next round. Nothing bounds how many rounds that
+      takes: a row that is locked each time its round comes is skipped each time. There is no two-round
+      guarantee.
+    - **The send loop is not a faster path for any particular intent.** It leases at most 10 due intents per
+      claim, oldest `next_attempt_at` first, also with `SKIP LOCKED`. With more due intents than that (a due
+      backlog), or with the row locked, a given due intent can wait many claims, so the send loop's erasure
+      check may reach it after the sweep does, or before. Whichever reaches it first suppresses it. Neither order
+      is guaranteed.
+
+    Time per claim is the sender's poll (5 s when idle). A pass with sends takes longer before the next poll.
+    During a 401/403/404 pause (300 s) the sender does not claim, so nothing is swept. With no sender running
+    nothing is swept at all.
     Erased retained intents used to be scrubbed at the very next claim, because the old scrub evaluated erasure
     over every retained row on each claim (an unbounded scan). They now wait for the round robin like any other
-    intent: a bounded scan in exchange for up to one round of latency.
+    intent: a bounded scan in exchange for a round of latency, or more for a row skipped as locked.
   - `session_created_v1_cutover()`: owner only. It backfills historical keys (stored revisions, claims,
     deselections, erase fences, and the session index with its aliases), then marks history complete. The
     migration's own `CREATE TRIGGER` is the gap-free watermark.
@@ -90,7 +104,12 @@ so an erased intent is cleared even then.
 
 ## Delivery
 
-Delivery is at least once. The sender posts the persisted bytes and never rebuilds them.
+Delivery is at least once and eventual. The sender posts the persisted bytes and never rebuilds them. There is
+no bound on when a given intent is first sent: claims lease at most 10 due intents each, oldest due first, and
+skip rows another transaction holds, so a due backlog or a held row lock delays it, possibly for many claims.
+The only time bounds the code enforces are retirements, not sends: an intent a claim finds older than 7 days is
+retired (`exhausted`, reason `expired`) instead of sent, and a gap of more than 15 minutes between claims retires
+the pending intents of that era (below).
 
 A settle counts only when SQL accepts it. A settle under a lease the sender no longer holds is refused with a
 reason:
@@ -125,6 +144,28 @@ Before the first send the claim also rechecks the sole creator: another user's c
 user's batch on the minting origin, or an alias binding suppresses the intent (`contested`). This closes most of
 a race with another user's commit that was still in flight when the intent was minted. What remains (an erase or
 a second creator landing between the claim and the POST) is Control's to fence, as the RFC says.
+
+## Races, and the test that proves each
+
+Each race below is claimed only as far as its test shows. The Postgres tests (`session-created-v1.postgres.test.ts`,
+opt-in, run by pg-proof) use real concurrent connections. The pglite matrix (`session-created-v1.pglite.test.ts`)
+runs its SQL one statement at a time, so it proves outcomes, not lock behaviour.
+
+| Race | What holds | Proof |
+| --- | --- | --- |
+| One person, many origins, one new session at once | One key, one intent | R1; matrix 1 (queued, not concurrent) |
+| Two people upload one new id at once | Never a verified event: the id is ambiguous and nothing pending | R2 |
+| Minting and plain writers, overlapping sessions, opposite orders | No deadlock: the person's fence first, then seen fences in id order | R3, R4, R5 |
+| One origin's batches of one new session at once, racing on its pointer and manifest (each read, then a conditional PUT: `ifNoneMatch`, then `ifMatch`) | A lost PUT is retried, by the writer's CAS loop or by the client after a refusal; the SQL commit, not the object write, mints, so exactly one intent and no ambiguity | R8 (forces every writer to read before any PUT, and asserts at least one PUT lost) |
+| Concurrent claims (several senders or replicas) | Claims serialize on the state row: a claim waits for one in flight, and no intent is leased twice while its lease (600 s) holds | R7 (a held claim blocks the next; then 8 claims at a time) |
+| Erasure against a sender's stale-lease settle, both orders | Suppressed, or settled first and then cleared; never resurrected, no raw id survives | R6 |
+| The sweep meets a row another transaction holds | Skipped without waiting; reached by a later claim once the row is free | R6b (one locked round; not a bound, see the claim above) |
+| A claim in flight against a live intent's settle | The settle does not wait: the sweep locks only erased rows | R6c |
+
+Not claimed, and not tested here: anything after the claim commits and before the POST (an erasure, or a second
+creator landing then) is Control's to fence. Opt-in admission serialization is not on this base (Admission
+paths). Leases are exclusive only while they hold: an intent whose lease lapses mid-send can be sent again, which
+is the at-least-once in Delivery.
 
 ## Provenance: nothing mints today
 
@@ -183,9 +224,12 @@ first seen in those tests stay private when they later arrive through the stand-
   self-host SQL ledger, on both admission paths. These are the synchronous request path
   (`SELFHOST_INGEST_ADMISSION=sync|drain`) and the async consumer (`async`, including upload-inbox promotion).
   Both commit through the one ledger built in `selfhostIngestRuntime`, so both would mint in the same transaction.
-  The hook is the ledger's commit call, so `deliver.ts` and the admission consumer are unchanged. The optional session
-  serialization (`SELFHOST_ADMISSION_SERIALIZE_SESSIONS`) and the live-sync manifest hints only order or announce
-  work. Neither is a witness, and neither carries an intent or provenance.
+  The hook is the ledger's commit call, so `deliver.ts` and the admission consumer are unchanged. Opt-in session
+  serialization (`SELFHOST_ADMISSION_SERIALIZE_SESSIONS`) and its manifest hints are not on this base: they are on
+  the unlanded `review/admission-session-serialize` branch. Here the variable is ignored, so the pglite matrix runs
+  its `async-serialized` path only where the option exists (a test pins that), and nothing below relies on it.
+  Where it exists it only orders work within one process. It is never a witness, and carries no intent or
+  provenance.
 - **Fenced off (no emission):**
   - `INGEST_LEDGER=s3`: no SQL transaction to bind an intent to. Enabled there, the producer logs `s3_ledger` and
     builds nothing. TODO in `session-created-v1.ts`.
@@ -232,8 +276,10 @@ first. The migration adopts it (`IF NOT EXISTS`) instead of building it under a 
 - The erase sweep's work per claim is bounded, but its latency grows with N, the number of intents that hold
   ids. N grows without bound in both witness modes. Retained intents (quarantined, expired or reconciled) keep
   their ids and stay in the set until erased. Without the witness, pending intents also never leave it. At 1M
-  intents a round takes about 35 hours. Only intents that aren't due yet and retained ones depend on the round;
-  a due pending intent is checked by the send loop first. This is dormant while every admission is `unknown`. A
+  intents a round takes about 35 hours, and a row skipped as locked waits at least one more round. A due
+  pending intent may be reached by the send loop's own check first, but only if it is leased before its round
+  comes; under a due backlog or a held row lock it may not be, so it depends on the round too. In every case it
+  is never sent once erased (see the claim above). This is dormant while every admission is `unknown`. A
   targeted pass over erasures recorded since the last claim would remove the dependence on N.
 - A fence is claimed for every key a batch names, even one the commit stores nothing for (for example an
   invalidated commit). That session then stays private for ever: it fails closed.

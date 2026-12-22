@@ -18,6 +18,11 @@
  *       the sweep can reach) that is locked is skipped, then suppressed. The witness mode follows the server's
  *       track_commit_timestamp; the sweep runs before the witness check either way. R6c: the sweep locks only
  *       erased rows, so a settle of a live, leased row is never held up by a claim in flight.
+ *   R7  concurrent claimers: a claim held open blocks the next on the state row, and claims eight at a time never
+ *       lease one intent twice (witness on); witness off, nothing is leased and no claim fails.
+ *   R8  one origin's concurrent batches of one new session race on its pointer and manifest, each a read and then
+ *       a conditional PUT (forced: every writer reads before any PUT, and at least one PUT must lose): every batch
+ *       lands, after retries, and the session has exactly one intent and is not ambiguous.
  * Each run creates and drops its own database.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -326,5 +331,128 @@ describe.skipIf(!url)("20261221120000 session.created.v1 minting under concurren
     expect(Date.now() - t0).toBeLessThan(3000);
     await c1.end("COMMIT");
     expect(await intents("r6c")).toEqual([{ state: "delivered", reason: null, creator_user_id: null }]);
+  });
+
+  // Last in this file: they leave leased intents behind, which R6's "one page covers them all" must not count.
+  test("R7: concurrent claimers serialize on the state row: a held claim blocks the next, and no intent is leased twice", async () => {
+    const up = edge(ENABLED, scratch.store);
+    const who = { userId: "user-r7" };
+    const sessions = Array.from({ length: 24 }, (_, i) => `r7-${i}`);
+    for (const session of sessions) expect(await up([{ record_id: `${session}-1`, session_id: session }], `${session}-o`, `${session}-b`, who)).toBe(200);
+    const mine = new Set((await pool.query(`SELECT event_id::text FROM sessions.session_created_v1_intents
+      WHERE id_digest = ANY(SELECT sessions.session_created_v1_id_digest(x) FROM unnest($1::text[]) AS x)`, [sessions])).rows.map((r) => r.event_id as string));
+    expect(mine.size).toBe(sessions.length);
+    const input = JSON.stringify({ limit: 10, leaseSeconds: 600, maxAgeSeconds: 604800, reconcileGapSeconds: 900 });
+    const leased = (result: unknown) => {
+      const r = (typeof result === "string" ? JSON.parse(result) : result) as { witness: string; intents: { eventId: string }[] };
+      return { witness: r.witness, ids: r.intents.map((x) => x.eventId) };
+    };
+    // A claim in its own transaction, held open after it ran: its leases, and the end of its transaction.
+    async function heldClaim() {
+      const client = await pool.connect();
+      const pid = (await client.query("SELECT pg_backend_pid() AS pid")).rows[0].pid as number;
+      await client.query("BEGIN;SET LOCAL statement_timeout=20000;SET LOCAL ROLE bulls96_session_ingest");
+      const result = client.query("SELECT sessions.session_created_v1_claim($1::jsonb) AS r", [input]).then((x) => leased(x.rows[0].r));
+      let open = true;
+      const end = async () => { if (!open) return; open = false; try { await client.query("COMMIT"); } finally { client.release(); } };
+      heldOpen.add(async () => { if (!open) return; open = false; try { await client.query("ROLLBACK"); } finally { client.release(); } });
+      return { pid, result, end };
+    }
+    const seenIds: string[] = [];
+    // Held open, a claim keeps the state row; a second claim waits on it (never runs beside it), then leases none of
+    // the first's intents.
+    const c1 = await heldClaim();
+    const first = await c1.result;
+    const c2 = await heldClaim();
+    await waitBlockedBy(c2.pid, c1.pid);
+    await c1.end();
+    const second = await c2.result;
+    await c2.end();
+    seenIds.push(...first.ids, ...second.ids);
+    let witness = first.witness;
+    expect(second.witness).toBe(witness);
+    // Then many senders at once, each its own autocommit claim on the pool, until every one of mine is leased.
+    for (let round = 0; round < 10 && witness === "on"; round++) {
+      if ([...mine].every((id) => seenIds.includes(id))) break;
+      const results = await Promise.all(Array.from({ length: 8 }, () => run("SELECT sessions.session_created_v1_claim($1::jsonb) AS r", [input])));
+      for (const x of results) { const l = leased((x.rows[0] as { r: unknown }).r); witness = l.witness; seenIds.push(...l.ids); }
+    }
+    // No intent leased twice by concurrent claims (each lease lasts 600 s, longer than this test).
+    expect(new Set(seenIds).size).toBe(seenIds.length);
+    if (witness === "on") {
+      for (const id of mine) expect(seenIds.filter((x) => x === id)).toHaveLength(1);
+      expect((await pool.query("SELECT DISTINCT attempts FROM sessions.session_created_v1_intents WHERE event_id = ANY($1::uuid[])", [[...mine]])).rows)
+        .toEqual([{ attempts: 1 }]);
+    } else {
+      // Without the witness nothing is leased by anyone; the claims still serialize and never fail.
+      expect(seenIds).toEqual([]);
+    }
+    expect(errors.filter((e) => e === "40P01" || e === "55P03")).toEqual([]);
+  });
+
+  test("R8: one origin's concurrent batches of one new session race on its pointer and manifest (read, then a conditional PUT): one intent", async () => {
+    // Every reader of this session's pointer or manifest waits until all K have read (or 3 s), so all K see the
+    // same version and race their conditional PUTs (ifNoneMatch, then ifMatch). Lost PUTs are counted.
+    const K = 4;
+    const session = "r8-shared";
+    const waiting = new Map<string, { n: number; release: () => void; gate: Promise<void> }>();
+    let lostPuts = 0;
+    const raced = (key: string) => key.includes(`/s=${session}`) && (key.includes("/live-sessions/v1/") || key.endsWith("manifest.json"));
+    const barrier = (key: string) => {
+      let b = waiting.get(key);
+      if (!b) {
+        let release!: () => void;
+        const gate = new Promise<void>((r) => { release = r; });
+        b = { n: 0, release, gate };
+        waiting.set(key, b);
+        setTimeout(release, 3000).unref?.();
+      }
+      if (++b.n >= K) b.release();
+      return b.gate;
+    };
+    const keyOf = (k: unknown) => typeof k === "string" ? k : String((k as { key?: string })?.key ?? k);
+    const base = scratch.store;
+    const store = new Proxy(base, {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver);
+        if (typeof v !== "function") return v;
+        if (prop === "getObject") return async (k: unknown, ...rest: unknown[]) => {
+          const key = keyOf(k);
+          if (raced(key) && (waiting.get(key)?.n ?? 0) < K) {
+            try { return await (v as (...a: unknown[]) => Promise<unknown>).call(target, k, ...rest); } finally { await barrier(key); }
+          }
+          return (v as (...a: unknown[]) => Promise<unknown>).call(target, k, ...rest);
+        };
+        if (prop === "put") return async (k: unknown, ...rest: unknown[]) => {
+          try { return await (v as (...a: unknown[]) => Promise<unknown>).call(target, k, ...rest); }
+          catch (e) {
+            const code = (e as { code?: string }).code;
+            if (raced(keyOf(k)) && (code === "already_exists" || code === "precondition_failed")) lostPuts++;
+            throw e;
+          }
+        };
+        return v.bind(target);
+      },
+    }) as ObjectStore;
+    const up = edge(ENABLED, store);
+    const who = { userId: "user-r8" };
+    const uploads = Array.from({ length: K }, (_, i) => () => up([{ record_id: `${session}-${i}`, session_id: session }], "r8-origin", `r8-b${i}`, who));
+    const statuses = await Promise.all(uploads.map((u) => u()));
+    // The ingest's own rules may refuse an overlapping claim (409) or a contended manifest; a client retries. Never a
+    // database failure, and every retry lands.
+    for (const [i, s] of statuses.entries()) {
+      expect([200, 409, 429, 503]).toContain(s);
+      if (s !== 200) {
+        let again = s;
+        for (let t = 0; t < 5 && again !== 200; t++) again = await uploads[i]!();
+        expect(again).toBe(200);
+      }
+    }
+    // The race happened: at least one conditional PUT on this session's pointer or manifest lost.
+    expect(lostPuts).toBeGreaterThan(0);
+    // Whatever the interleaving: one key, one intent, never ambiguous (one person, one origin).
+    expect(await intents(session)).toEqual([{ state: "pending", reason: null, creator_user_id: who.userId }]);
+    expect(await seen(session)).toEqual([{ ambiguous: false }]);
+    expect(errors.filter((e) => e === "40P01" || e === "55P03")).toEqual([]);
   });
 });

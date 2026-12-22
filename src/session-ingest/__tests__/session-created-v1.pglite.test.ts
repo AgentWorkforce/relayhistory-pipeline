@@ -48,12 +48,23 @@ const cleanups: (() => unknown)[] = [];
 afterEach(async () => { for (const f of cleanups.splice(0).reverse()) await f(); });
 
 /**
- * `async-serialized` adds SELFHOST_ADMISSION_SERIALIZE_SESSIONS=on (the admission-session-serialize branch's opt-in
- * same-session ordering). Where that option does not exist yet the variable is ignored and it is the async path
- * again; where it does, the matrix also runs under it. Ordering is never the commit witness either way.
+ * `async-serialized` adds SELFHOST_ADMISSION_SERIALIZE_SESSIONS=on (the opt-in same-session ordering of the unlanded
+ * review/admission-session-serialize branch). It runs only where the option exists, detected from the settings
+ * the variable produces: where it does not (this base), the variable is ignored, the path would be the async path
+ * again under another name, and counting it would claim coverage nothing provides, so it is left out (pinned
+ * below). Ordering is never the commit witness either way.
  */
 type Path = "direct" | "async" | "async-serialized";
-const PATHS: readonly Path[] = ["direct", "async", "async-serialized"];
+const SERIALIZE_SESSIONS_EXISTS = (selfhostAdmissionSettings({ SELFHOST_INGEST_ADMISSION: "async", SELFHOST_ADMISSION_SERIALIZE_SESSIONS: "on" }) as
+  Record<string, unknown> | undefined)?.serializeSessions === true;
+const PATHS: readonly Path[] = SERIALIZE_SESSIONS_EXISTS ? ["direct", "async", "async-serialized"] : ["direct", "async"];
+
+test("the matrix counts async-serialized only where SELFHOST_ADMISSION_SERIALIZE_SESSIONS exists", () => {
+  const settings = selfhostAdmissionSettings({ SELFHOST_INGEST_ADMISSION: "async", SELFHOST_ADMISSION_SERIALIZE_SESSIONS: "on" }) as Record<string, unknown> | undefined;
+  expect(PATHS.includes("async-serialized")).toBe(settings?.serializeSessions === true);
+  // On this base the option does not exist: the variable changes nothing, so the serialized path is not run.
+  if (!SERIALIZE_SESSIONS_EXISTS) expect(settings).toEqual(selfhostAdmissionSettings({ SELFHOST_INGEST_ADMISSION: "async" }));
+});
 
 interface Db { db: PGlite; run: SqlRun; texts: string[]; /** The `sessionCreated` sent with each minting call, in order. */ sources: string[]; failNext: (match: string) => void; forceSource: (source: string | undefined) => void }
 
