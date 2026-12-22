@@ -341,13 +341,17 @@ async function redriveShepherd(target: AsyncAdmissionTarget, tenant: LedgerTenan
  * can be resumed on a later request without refreshing the privacy witness.
  * The reservation contains no transcript and is not an admission outcome.
  */
-export async function enqueueShepherdAdmission(target: AsyncAdmissionTarget, tenant: LedgerTenant, prepared: PreparedDelivery, receivedAtMs: number, journalSeq: number, consentCap?: OperatorSharingCap): Promise<void> {
+export async function enqueueShepherdAdmission(target: AsyncAdmissionTarget, tenant: LedgerTenant, prepared: PreparedDelivery, receivedAtMs: number, journalSeq: number, consentCap?: OperatorSharingCap, capturePolicy?: InboxCapturePolicy): Promise<void> {
   const { keyRoot, store } = target;
   if (prepared.originId !== SHEPHERD_ORIGIN) throw new Error("invalid_shepherd_origin");
   const dir = receiptDir(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, true);
   const marker = objectKey(dir + "/shepherd-witness.json");
   const nonce = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
-  let first = { v: 1, receivedAtMs, journalSeq, nonce, ...(consentCap ? { consentCap } : {}) };
+  // The edge's capture policy judgment is reserved with the witness: the FIRST request's verdict is the one the inbox
+  // carries. A retry never replaces it (a retry judged under a since that changed, or with none, cannot relax it), and
+  // a differing verdict is not a refusal (that would stall the upload): the reserved one stands.
+  let first: { v: 1; receivedAtMs: number; journalSeq: number; nonce: string; consentCap?: OperatorSharingCap; capturePolicy?: InboxCapturePolicy } =
+    { v: 1, receivedAtMs, journalSeq, nonce, ...(consentCap ? { consentCap } : {}), ...(capturePolicy ? { capturePolicy } : {}) };
   try {
     await store.put(marker, encoder.encode(JSON.stringify(first)), { ifNoneMatch: true, contentType: "application/json" });
   } catch (error) {
@@ -365,10 +369,14 @@ export async function enqueueShepherdAdmission(target: AsyncAdmissionTarget, ten
     }
     if (saved.journalSeq !== journalSeq || JSON.stringify(inboxConsentCap(saved.consentCap)) !== JSON.stringify(inboxConsentCap(consentCap)))
       throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
-    first = saved;
+    let pinned: InboxCapturePolicy | undefined;
+    try { pinned = inboxCapturePolicy(saved.capturePolicy); }
+    catch { throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed"); }
+    first = { v: 1, receivedAtMs: saved.receivedAtMs, journalSeq: saved.journalSeq, nonce: saved.nonce,
+      ...(saved.consentCap !== undefined ? { consentCap: saved.consentCap } : {}), ...(pinned ? { capturePolicy: pinned } : {}) };
   }
   const key = inboxKey(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, first.receivedAtMs, first.nonce, true);
-  const bytes = encodeInbox(tenant, prepared, first.receivedAtMs, first.journalSeq, first.consentCap, undefined, true);
+  const bytes = encodeInbox(tenant, prepared, first.receivedAtMs, first.journalSeq, first.consentCap, first.capturePolicy, true);
   try {
     await store.put(objectKey(key), bytes, { ifNoneMatch: true, contentType: "application/zstd" });
   } catch (error) {

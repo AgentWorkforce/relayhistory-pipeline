@@ -985,12 +985,13 @@ export function createIngestApp(deps: IngestAppDeps) {
         }
         try {
           // The edge's judgment of the caller's policy travels with the batch (null: no new-session restriction), so the
-          // consumer judges it as this request would have; an inbox without the field (a direct upload, or a shepherd
-          // batch, whose witness-reserved inbox carries no policy) asks Control.
+          // consumer judges it as this request would have and never asks Control over it; an inbox without the field (a
+          // direct upload) asks Control. A shepherd batch reserves the first request's judgment with its witness, so a
+          // retry carries that one.
           const policy = deps.capturePolicyRuntime && identity.capturePolicy ? { sinceMs: capturePolicySince(identity) ?? null } : undefined;
           const target = { store: deps.deliver.target.store, keyRoot: deps.deliver.target.keyRoot, enqueue: deps.asyncAdmission!.enqueue };
           const stage = async (): Promise<void> => {
-            if (identity.shepherdBatch) await enqueueShepherdAdmission(target, tenant, prepared, receivedAtMs, witness.seq, operator);
+            if (identity.shepherdBatch) await enqueueShepherdAdmission(target, tenant, prepared, receivedAtMs, witness.seq, operator, policy);
             else await enqueueAdmission(target, tenant, prepared, receivedAtMs, witness.seq, operator, policy);
           };
           const guard = deps.asyncAdmission!.acceptGuard;

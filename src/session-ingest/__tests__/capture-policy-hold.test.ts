@@ -6,10 +6,12 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { zstdDecompressSync } from "node:zlib";
+import { createHash } from "node:crypto";
 import { objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
 import { sanitizeLogField } from "../../shared/log.ts";
-import { ADMISSION_ACCEPT_VALUE, beginPrivacyControl, decodeInbox, encodeInbox, enqueueAdmission, inboxKey, settlePrivacyControl, type AdmissionMessage } from "../async-admission.ts";
+import { ADMISSION_ACCEPT_VALUE, beginPrivacyControl, decodeInbox, encodeInbox, enqueueAdmission, enqueueShepherdAdmission, inboxKey, settlePrivacyControl, type AdmissionMessage } from "../async-admission.ts";
 import { admitMessage } from "../admission-consumer.ts";
+import { SHEPHERD_ORIGIN } from "../shepherd-request.ts";
 import { createIngestApp, SYNC_SCOPE } from "../app.ts";
 import { CapturePolicyUnresolved, relaycontrolCapturePolicyResolver } from "../capture-policy-resolve.ts";
 import { prepareDelivery } from "../vendor/delivery/prepare.ts";
@@ -426,5 +428,81 @@ describe("the S3 ledger (INGEST_LEDGER=s3): a released hold is a fresh internal 
     const replay = await deliverBatch({ ...deps, capturePolicy: g }, TENANT, early);
     expect(replay.outcome).toMatch(/^replay/);
     expect(await holds(store)).toHaveLength(0);
+  });
+});
+
+describe("a shepherd queued upload carries the edge's verdict, pinned to the first request", () => {
+  const zstd = (b: Uint8Array) => new Uint8Array(zstdDecompressSync(b));
+  const shepherdSession = "chatgpt-" + "1".repeat(64);
+  const shepherdEvent = "relay-note:" + "2".repeat(64);
+  const shepherdRecordId = "chatgpt:" + shepherdSession + ":" + shepherdEvent;
+  /** A verified shepherd grant for exactly these wire bytes (app.ts checks them before parsing). */
+  const shepherdIdentity = (sinceMs: number, body: string) => ({ ...TENANT, scopes: ["shepherd:batch"], admission: ADMISSION_ACCEPT_VALUE, role: "member",
+    shepherdBatch: { sha256: createHash("sha256").update(body).digest("hex"), bytes: Buffer.byteLength(body), exp: Math.floor(Date.now() / 1000) + 60 },
+    capturePolicy: { revision: 7, settings: { sharing_mode: "new" }, sharingModeSinceMs: sinceMs } });
+  /** One valid shepherd event (shepherd-request.ts): it never carries a session start, so "new sessions only" holds it. */
+  const shepherdBatch = async () => {
+    const item = record({ record_id: shepherdRecordId, revision_id: shepherdRecordId + ":1", source: "chatgpt", origin_id: SHEPHERD_ORIGIN, session_id: shepherdSession,
+      payload: { ts_ms: SINCE, source_event_id: shepherdEvent, message_id: shepherdEvent, role: "assistant", envelope_type: "shepherd_handoff",
+        envelope_record_json: JSON.stringify({ connector: "chatgpt", direction: "note" }), text: "shepherd-said" } });
+    return batch([item], { origin_id: SHEPHERD_ORIGIN, instance_id: SHEPHERD_ORIGIN, job_id: "cloud-history-sync", destination_id: "relayhistory",
+      batch_id: "relay-shepherd:" + createHash("sha256").update(shepherdRecordId).digest("hex") });
+  };
+  const consumerDeps = (store: ObjectStore, runtime: CapturePolicyRuntime, capturePolicy: { resolve?: (t: unknown) => Promise<number | undefined> } = {}) =>
+    ({ mode: "on", deliver: { ledger: new MemoryLedger(), acceptanceMode: "canonical", target: { store, keyRoot: "96bulls" } } as never, custodySource: "relayhistory",
+      decompress: zstd, nowMs: () => SINCE + DAY, capturePolicy: { runtime, mode: "enforce" as const, ...capturePolicy } }) as Parameters<typeof admitMessage>[0];
+
+  test("the shepherd inbox carries the verdict and the consumer applies it with no lookup configured (no retry under enforce)", async () => {
+    const { store, runtime } = setup();
+    const sent: AdmissionMessage[] = [];
+    const body = JSON.stringify({ protocolVersion: 1, batch: await shepherdBatch() });
+    const app = createIngestApp({
+      identify: () => shepherdIdentity(SINCE, body) as never, log: () => {}, capturePolicyUploads: "enforce", capturePolicyRuntime: runtime,
+      deliver: { ledger: new MemoryLedger(), acceptanceMode: "canonical", target: { store, keyRoot: "96bulls" } } as never,
+      asyncAdmission: { mode: "on", enqueue: async (m) => void sent.push(m), nowMs: () => SINCE + DAY, selfhost: { identityOf: () => shepherdIdentity(SINCE, body) as never } },
+    });
+    const res = await app.request("/v1/delivery/batches", { method: "POST", headers: { "content-type": "application/json", "x-agent-relay-capture-policy-revision": "7" },
+      body });
+    expect(res.status).toBe(202);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.key).toContain("/shepherd/");
+    const decoded = await decodeInbox("96bulls", sent[0]!.key, zstd(await readAll((await store.getObject(objectKey(sent[0]!.key))).body)));
+    expect(decoded?.shepherd).toBe(true);
+    expect(decoded?.capturePolicy).toEqual({ sinceMs: SINCE });
+    const r = await admitMessage(consumerDeps(store, runtime), sent[0]!, 1);
+    expect(r).toMatchObject({ action: "ack", outcome: "admitted" });
+    expect(await stored(store)).not.toContain("shepherd-said");
+    expect(await holds(store)).toHaveLength(1);
+  });
+
+  test("a retry, or a changed relay-control answer, cannot relax the first request's carried verdict", async () => {
+    const { store, runtime } = setup();
+    const prepared = await prepareDelivery(TENANT, await shepherdBatch());
+    let failInbox = true;
+    // The first request reserves its witness and then loses its inbox PUT: the retry resumes that reservation.
+    const flaky = new Proxy(store, { get: (t, p, r) => p === "put"
+      ? async (key: unknown, ...rest: unknown[]) => {
+          if (failInbox && String(key).endsWith(".ndjson.zst")) { failInbox = false; throw new Error("inbox put lost"); }
+          return (t.put as (...a: unknown[]) => Promise<unknown>).call(t, key, ...rest);
+        }
+      : (() => { const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v; })() }) as ObjectStore;
+    const sent: AdmissionMessage[] = [];
+    const target = { store: flaky, keyRoot: "96bulls", enqueue: async (m: AdmissionMessage) => void sent.push(m) };
+    await expect(enqueueShepherdAdmission(target, TENANT, prepared, SINCE, 0, undefined, { sinceMs: SINCE })).rejects.toThrow("inbox put lost");
+    // The retry is judged as unrestricted (the policy changed, or an override role): it does not replace the first verdict, and is no refusal.
+    await enqueueShepherdAdmission(target, TENANT, prepared, SINCE + 5, 0, undefined, { sinceMs: null });
+    expect(sent).toHaveLength(1);
+    const decoded = await decodeInbox("96bulls", sent[0]!.key, zstd(await readAll((await store.getObject(objectKey(sent[0]!.key))).body)));
+    expect(decoded?.capturePolicy).toEqual({ sinceMs: SINCE });
+    // A later retry with no verdict at all changes nothing either (the inbox exists).
+    await enqueueShepherdAdmission(target, TENANT, prepared, SINCE + 9, 0);
+    expect(sent).toHaveLength(1);
+    // relay-control now answers "no restriction": the carried verdict wins and Control is never asked.
+    let asked = 0;
+    const r = await admitMessage(consumerDeps(store, runtime, { resolve: async () => { asked++; return undefined; } }), sent[0]!, 1);
+    expect(r).toMatchObject({ action: "ack", outcome: "admitted" });
+    expect(asked).toBe(0);
+    expect(await stored(store)).not.toContain("shepherd-said");
+    expect(await holds(store)).toHaveLength(1);
   });
 });
