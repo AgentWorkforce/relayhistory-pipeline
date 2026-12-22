@@ -4,17 +4,18 @@ import type { CommitInput } from "../ledger.ts";
 import { sqlLedger } from "../ledger-sql.ts";
 import {
   BACKOFF_CAP_S, MAX_ATTEMPTS, PAUSE_S, RETRY_AFTER_MAX_S, SESSION_CREATED_V1_PATH, admissionProvenance, backoffSeconds, classify, selfhostSessionCreatedV1,
-  sessionCreatedSource, sessionCreatedV1Sender, sessionCreatedV1Settings, type AdmissionProvenance,
+  sessionCreatedSource, sessionCreatedV1Sender, sessionCreatedV1Settings, type AdmissionProvenance, type SendOutcome,
 } from "../session-created-v1.ts";
+import { SESSION_CREATED_ATTEMPTED_VALUES, logLine, sanitizeLogField, type Level } from "../../shared/log.ts";
 import { TENANT } from "./support.ts";
 
 const SECRET = "staging-session-created-secret-0001";
 const ON = { SESSION_CREATED_V1_ENABLED: "true", SESSION_CREATED_V1_CONTROL_URL: "https://control.staging.test", SESSION_CREATED_V1_CONTROL_SECRET: SECRET };
 
 function logger() {
-  const lines: { message: string; fields: Record<string, unknown> }[] = [];
-  const at = (message: string, fields: Record<string, unknown> = {}) => void lines.push({ message, fields });
-  return { lines, log: { info: at, warn: at, error: at } };
+  const lines: { level: Level; message: string; fields: Record<string, unknown> }[] = [];
+  const at = (level: Level) => (message: string, fields: Record<string, unknown> = {}) => void lines.push({ level, message, fields });
+  return { lines, log: { info: at("info"), warn: at("warn"), error: at("error") } };
 }
 
 describe("SESSION_CREATED_V1_ENABLED", () => {
@@ -214,5 +215,93 @@ describe("Control's answers", () => {
       for (const x of [0, 0.3, 0.999]) expect(backoffSeconds(a, () => x)).toBeLessThanOrEqual(BACKOFF_CAP_S);
     expect(backoffSeconds(1, () => 0, 600)).toBe(600);
     expect(backoffSeconds(1, () => 0, 10 ** 9)).toBe(RETRY_AFTER_MAX_S);
+  });
+});
+
+describe("the sender's serialized log lines (src/shared/log.ts logLine, the one writer)", () => {
+  const EVENT = "00000000-0000-4000-8000-0000000000aa";
+  const LEASE = "11111111-2222-4333-8444-555555555555";
+  // Every value a line must never carry: the bearer, the event id, the lease token, the envelope's ids and Control's text.
+  const PRIVATE = ["sess-private-7f3a", "org-private-7f3a", "ws-private-7f3a", "user-private-7f3a", "control-said-7f3a"];
+  const BODY = JSON.stringify({ type: "session.created.v1", event_id: EVENT, org_id: PRIVATE[1], workspace_id: PRIVATE[2], harness: "claude",
+    canonical_session_id: PRIVATE[0], creator_user_id: PRIVATE[3], attribution: "verified", source: "live", accepted_at: "2026-12-22T00:00:00.000000Z" });
+  const ENVELOPE = ["ts", "level", "service", "deployment", "deployment_id", "message"];
+
+  /** One pass over `count` leased intents; Control answers `respond(n)`, settle answers `settle(n)`. The lines as emitted. */
+  async function serialized(respond: (n: number) => Response, settle: (n: number) => unknown, count = 1) {
+    const l = logger();
+    let posts = 0, settles = 0;
+    const run = async (text: string) => text.includes("session_created_v1_claim")
+      ? { rows: [{ result: { witness: "on", reconciled: 0, intents: Array.from({ length: count }, () => ({ eventId: EVENT, body: BODY, attempt: 3, leaseToken: LEASE })) } }] }
+      : { rows: [{ result: settle(++settles) }] };
+    const s = sessionCreatedV1Sender({ endpoint: "https://control.staging.test" + SESSION_CREATED_V1_PATH, secret: SECRET, run, log: l.log,
+      fetch: async () => respond(++posts), random: () => 0.5 });
+    await s.pass();
+    return l.lines.map((x) => ({ level: x.level, line: logLine(x.level, x.message, x.fields) }));
+  }
+  const parse = (line: string) => JSON.parse(line) as Record<string, unknown>;
+  function safe(lines: { line: string }[]) {
+    expect(lines.length).toBeGreaterThan(0);
+    for (const { line } of lines) for (const v of [SECRET, EVENT, LEASE, BODY, ...PRIVATE]) expect(line).not.toContain(v);
+  }
+
+  test("a refused settle of a sent intent: its reason, what Control answered, sent true, and nothing else", async () => {
+    const lines = await serialized(() => new Response(JSON.stringify({ echo: PRIVATE }), { status: 200 }), () => ({ settled: false, reason: "suppressed" }));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.level).toBe("warn");
+    const out = parse(lines[0]!.line);
+    expect(Object.keys(out).sort()).toEqual([...ENVELOPE, "route", "outcome", "reason", "attempted", "sent", "attempt", "duration_ms"].sort());
+    expect(out).toMatchObject({ route: "ingest.session_created_v1", outcome: "settle_refused", reason: "suppressed", attempted: "delivered", sent: true, attempt: 3 });
+    expect(typeof out.duration_ms).toBe("number");
+    safe(lines);
+  });
+
+  test("a refused settle during a refused-credential pause: attempted paused, sent false", async () => {
+    const lines = await serialized(() => new Response("", { status: 401 }), (n) => (n === 1 ? { settled: true } : { settled: false, reason: "lease_lost" }), 2);
+    const refused = lines.map((x) => parse(x.line)).filter((x) => x.outcome === "settle_refused");
+    expect(refused).toHaveLength(1);
+    expect(Object.keys(refused[0]!).sort()).toEqual([...ENVELOPE, "route", "outcome", "reason", "attempted", "sent", "attempt", "duration_ms"].sort());
+    expect(refused[0]).toMatchObject({ reason: "lease_lost", attempted: "paused", sent: false });
+    safe(lines);
+  });
+
+  test("every refusal reason and every attempted outcome survives serialization", async () => {
+    const answers: [number, string][] = [[200, "delivered"], [503, "retry"], [422, "quarantined"]];
+    for (const reason of ["suppressed", "settled", "lease_lost", "missing"])
+      for (const [status, attempted] of answers) {
+        const lines = await serialized(() => new Response("", { status }), () => ({ settled: false, reason }));
+        expect(parse(lines[0]!.line)).toMatchObject({ outcome: "settle_refused", reason, attempted, sent: true });
+        safe(lines);
+      }
+  });
+
+  test("a delivered send: outcome, status, attempt and duration only (no error_code, no refusal fields)", async () => {
+    const lines = await serialized(() => new Response("{}", { status: 202 }), () => ({ settled: true }));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.level).toBe("info");
+    const out = parse(lines[0]!.line);
+    expect(Object.keys(out).sort()).toEqual([...ENVELOPE, "route", "outcome", "status", "attempt", "duration_ms"].sort());
+    expect(out).toMatchObject({ message: "session.created.v1 send", route: "ingest.session_created_v1", outcome: "delivered", status: 202, attempt: 3 });
+    safe(lines);
+  });
+
+  test("a retried send and a quarantined one carry their fixed error code, never Control's text", async () => {
+    const retry = await serialized(() => new Response(PRIVATE[4], { status: 503 }), () => ({ settled: true }));
+    expect(Object.keys(parse(retry[0]!.line)).sort()).toEqual([...ENVELOPE, "route", "outcome", "status", "error_code", "attempt", "duration_ms"].sort());
+    expect(parse(retry[0]!.line)).toMatchObject({ level: "info", outcome: "retry", status: 503, error_code: "unavailable" });
+    safe(retry);
+    const quarantined = await serialized(() => new Response(JSON.stringify({ error: "key_claimed", detail: PRIVATE[4] }), { status: 409 }), () => ({ settled: true }));
+    expect(parse(quarantined[0]!.line)).toMatchObject({ level: "warn", message: "session.created.v1 send settled without delivery", outcome: "quarantined", status: 409, error_code: "key_claimed" });
+    safe(quarantined);
+  });
+
+  test("attempted is a closed set (the send outcomes and paused) and sent a boolean: anything else is dropped", () => {
+    const outcomes: SendOutcome["outcome"][] = ["delivered", "retry", "quarantined", "tombstoned", "exhausted"];
+    expect([...SESSION_CREATED_ATTEMPTED_VALUES].sort()).toEqual([...outcomes, "paused"].sort());
+    for (const v of SESSION_CREATED_ATTEMPTED_VALUES) expect(sanitizeLogField("attempted", v)).toBe(v);
+    for (const v of [SECRET, EVENT, "settle_refused", "", 1, true, null]) expect(sanitizeLogField("attempted", v)).toBeUndefined();
+    expect(sanitizeLogField("sent", true)).toBe(true);
+    expect(sanitizeLogField("sent", false)).toBe(false);
+    for (const v of ["true", 1, 0, EVENT, null]) expect(sanitizeLogField("sent", v)).toBeUndefined();
   });
 });
