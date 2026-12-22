@@ -276,8 +276,7 @@ Self-host runs without RelayAuth and without relayhistory-cloud, so there is no 
   and erase checks still apply. The writer sends the usual live hint at commit.
   In async mode the edge checks for a prior outcome before enqueueing, then
   waits 300 ms before checking again. Only an admitted receipt gets a 200.
-  A 202 permits retrying identical bytes with a fresh grant. A 422 is final
-  and must never trigger automatic replay of the rejected content.
+  A 202 permits retrying identical bytes with a fresh grant. An attempt refusal returns 503 without requeueing content, since a different attempt can still admit.
 - **Header-spoofing proof.** `x-relay-ingest-identity` and `x-relay-ingest-signature` are never read; they are dropped before the app sees the request. The verified identity reaches the app only through a WeakMap keyed by the exact `Request` object, so the ingress needs no header stripping (`selfhost-server.pglite.test.ts`, the "causal" test).
 - **Startup admission** (`assertIngestRole`, the pattern of the acquisition installer's `assertInstallerLogin`; the rules of `supabase/bootstrap/session_ingest_verify.sql`). The edge refuses to start unless all of these hold:
   - Identity: `session_user` and `current_user` are both `bulls96_session_ingest`, and `current_setting('role')` is `none`. A privileged or member login that runs `SET ROLE bulls96_session_ingest` is refused. A superuser login that runs `SET SESSION AUTHORIZATION bulls96_session_ingest` makes `session_user` and `current_user` the role and leaves `role` at `none`, so this backend's `pg_stat_activity.usename`, which is fixed at authentication, must also be the role. On PG15 that is the only signal. On PostgreSQL 16+ (from `server_version_num`), `system_user` is non-NULL and is `<auth method>:bulls96_session_ingest`.

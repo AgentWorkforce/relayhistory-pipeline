@@ -417,7 +417,7 @@ follows the consumer instead of the database. Desktop uploads use one
 relaycontrol introspection call unless `RELAYHISTORY_SELFHOST_INTROSPECT_POSITIVE_TTL_MS`
 is set. Shepherd grants are never cached and cannot read admission status.
 202 means queued, 200 with a verified admitted receipt confirms admission,
-and 422 is a permanent refusal. Never replay refused content automatically.
+and 503 can mean one attempt was refused. Check the outcome with a fresh grant within the retry budget. The edge does not requeue refused content.
 See `docs/selfhost-async-admission.md`. The original sketch:
 
 1. Listen on its own port. 8090 is suggested, and the port is the router's

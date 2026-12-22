@@ -36,15 +36,22 @@ account and admission checks apply. The batch contains one ChatGPT upsert
 of kind `history` or `session_event`, origin `relay-events:chatgpt` and
 session ID `chatgpt-` followed by 64 lowercase hex characters.
 
+The wire schema rejects unknown fields before normalization. It accepts only
+the Control projection of a received or sent Relay message, a saved handoff
+or decision, or fixed tool metadata with a status and duration. Tool arguments,
+results, conversation envelopes and arbitrary metadata are refused. Message
+and note text is bounded to 16 KiB. Control checks provenance and scrubs
+that prose before minting the grant. Ingest cannot infer provenance from prose.
+
 A 200 with `x-relay-admission: {"version":1,"state":"admitted"}` carries the
 standard delivery receipt. Verify its protocol, batch, durable acceptance,
 receipt ID and exact accepted and unsupported revision sets. An asynchronous
 202 with `x-relay-admission: {"version":1,"state":"queued"}` carries only
 `{receiptId,state:"queued"}`. To recover a pending or uncertain result,
-send identical bytes using a fresh grant. A recorded refusal returns
-422 `admission_refused` and is **permanent** for that receipt. Stop retrying.
-Never automatically replay the rejected content, including under a new
-batch or session ID. A fresh grant cannot undo an erase fence.
+send identical bytes using a fresh grant. A refusal for one attempt returns a retryable
+503 because another attempt may still admit. Recovery reads the outcome
+without requeuing refused content. Control settles ordinary retry failures after 12 attempts and sweeps pending ciphertext older than 24 hours. Stop after that budget
+and reconcile unconfirmed deliveries against the authorized reader.
 Admission does not establish search visibility or override later deletion.
 
 ## Live sessions and session open
