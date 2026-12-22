@@ -6,7 +6,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { createIngestApp, type IngestIdentity } from "../app.ts";
-import { assertUserDeleteAllowed, uploadPolicyError, uploadPolicyViolation, userDeleteForbidden } from "../capture-policy.ts";
+import { assertUserDeleteAllowed, capturePolicySince, uploadPolicyError, uploadPolicyViolation, userDeleteForbidden } from "../capture-policy.ts";
 import { SELFHOST_CAPTURE_POLICY_UPLOADS_VAR, selfhostCapturePolicyUploads } from "../selfhost-config.ts";
 import type { DeliverDeps } from "../deliver.ts";
 import { deliveryAccount } from "../vendor/delivery/prepare.ts";
@@ -60,59 +60,63 @@ describe("reset under a policy that withdraws delete", () => {
 
 describe("uploadPolicyViolation", () => {
   const SINCE = Date.UTC(2026, 10, 1);
-  const session = (first_activity_ms: unknown, over: Record<string, unknown> = {}) =>
-    ({ kind: "session", operation: "upsert", payload: { first_activity_ms }, ...over }) as never;
-  const batch = (...records: never[]) => ({ records });
   const subject = (settings: Record<string, unknown>, sharingModeSinceMs?: number) =>
     ({ role: "owner", capturePolicy: { revision: 4, settings, ...(sharingModeSinceMs !== undefined ? { sharingModeSinceMs } : {}) } });
 
   test("no policy, or one that sets no key, needs no revision", () => {
-    expect(uploadPolicyViolation({}, undefined, batch())).toBeNull();
-    expect(uploadPolicyViolation(subject({}), undefined, batch())).toBeNull();
+    expect(uploadPolicyViolation({}, undefined)).toBeNull();
+    expect(uploadPolicyViolation(subject({}), undefined)).toBeNull();
   });
 
   test("All-only policy accepts legacy headers while other upload restrictions still require a revision", () => {
     for (const header of [undefined, "", "0", "old-client"]) {
-      expect(uploadPolicyViolation(subject({ sharing_mode: "all" }), header, batch(session(0)))).toBeNull();
-      expect(uploadPolicyViolation(subject({ sharing_mode: "all", user_retroactive_delete: false }), header, batch(session(0)))).toBeNull();
+      expect(uploadPolicyViolation(subject({ sharing_mode: "all" }), header)).toBeNull();
+      expect(uploadPolicyViolation(subject({ sharing_mode: "all", user_retroactive_delete: false }), header)).toBeNull();
     }
     for (const restriction of [{ oops_window_seconds: 60 }, { upload_control: "nobody" }, { future_upload_restriction: true }]) {
-      expect(uploadPolicyViolation(subject({ sharing_mode: "all", ...restriction }), undefined, batch())).toBe("missing");
-      expect(uploadPolicyViolation(subject({ sharing_mode: "all", ...restriction }), "3", batch())).toBe("stale");
+      expect(uploadPolicyViolation(subject({ sharing_mode: "all", ...restriction }), undefined)).toBe("missing");
+      expect(uploadPolicyViolation(subject({ sharing_mode: "all", ...restriction }), "3")).toBe("stale");
     }
-    expect(uploadPolicyViolation(subject({ sharing_mode: "new" }), undefined, batch(session(SINCE + 1)))).toBe("missing");
-    expect(uploadPolicyViolation(subject({ sharing_mode: "selected" }), undefined, batch())).toBe("missing");
+    expect(uploadPolicyViolation(subject({ sharing_mode: "new" }), undefined)).toBe("missing");
+    expect(uploadPolicyViolation(subject({ sharing_mode: "selected" }), undefined)).toBe("missing");
   });
 
   test("a set policy needs the current revision (or newer); owners are not exempt", () => {
     const s = subject({ upload_control: "operator" });
-    expect(uploadPolicyViolation(s, undefined, batch())).toBe("missing");
-    expect(uploadPolicyViolation(s, "", batch())).toBe("missing");
-    expect(uploadPolicyViolation(s, "04", batch())).toBe("missing");
-    expect(uploadPolicyViolation(s, "-4", batch())).toBe("missing");
-    expect(uploadPolicyViolation(s, "3", batch())).toBe("stale");
-    expect(uploadPolicyViolation(s, "0", batch())).toBe("stale");
-    expect(uploadPolicyViolation(s, "4", batch())).toBeNull();
-    expect(uploadPolicyViolation(s, " 5 ", batch())).toBeNull();
+    expect(uploadPolicyViolation(s, undefined)).toBe("missing");
+    expect(uploadPolicyViolation(s, "")).toBe("missing");
+    expect(uploadPolicyViolation(s, "04")).toBe("missing");
+    expect(uploadPolicyViolation(s, "-4")).toBe("missing");
+    expect(uploadPolicyViolation(s, "3")).toBe("stale");
+    expect(uploadPolicyViolation(s, "0")).toBe("stale");
+    expect(uploadPolicyViolation(s, "4")).toBeNull();
+    expect(uploadPolicyViolation(s, " 5 ")).toBeNull();
   });
 
-  test("sharing_mode new: a session record whose first activity predates the policy", () => {
+  test("sharing_mode new is not judged per batch any more: a predating session record is no revision violation", () => {
     const s = subject({ sharing_mode: "new" }, SINCE);
-    expect(uploadPolicyViolation(s, "4", batch(session(SINCE + 1)))).toBeNull();
-    expect(uploadPolicyViolation(s, "4", batch(session(SINCE)))).toBeNull();
-    expect(uploadPolicyViolation(s, "4", batch(session(SINCE + 1), session(SINCE - 1)))).toBe("session_predates");
-    // Only upserted session records with a numeric start are read.
-    expect(uploadPolicyViolation(s, "4", batch(session("2020-01-01"), session(SINCE - 1, { kind: "history" }), session(null),
-      ({ kind: "session", operation: "delete", payload: null }) as never))).toBeNull();
-    // Another sharing mode, or no recorded time, reads no records.
-    expect(uploadPolicyViolation(subject({ sharing_mode: "all" }, SINCE), "4", batch(session(0)))).toBeNull();
-    expect(uploadPolicyViolation(subject({ sharing_mode: "new" }), "4", batch(session(0)))).toBeNull();
+    expect(uploadPolicyViolation(s, "4")).toBeNull();
+    expect(uploadPolicyViolation(s, "3")).toBe("stale");
   });
 
-  test("enforce mode's refusals", () => {
+  test("enforce mode's refusal is the revision's 409 only (the per-session verdict replaced the 422)", () => {
     expect(uploadPolicyError("stale", 4)).toMatchObject({ code: "capture_policy_stale", status: 409 });
     expect(uploadPolicyError("missing", 4)).toMatchObject({ code: "capture_policy_stale", status: 409 });
-    expect(uploadPolicyError("session_predates", 4)).toMatchObject({ code: "capture_policy_session_predates_policy", status: 422 });
+  });
+});
+
+describe("capturePolicySince", () => {
+  const SINCE = Date.UTC(2026, 10, 1);
+  const subject = (settings: Record<string, unknown>, sharingModeSinceMs?: number) =>
+    ({ role: "member", capturePolicy: { revision: 4, settings, ...(sharingModeSinceMs !== undefined ? { sharingModeSinceMs } : {}) } });
+  test("the saved new-sessions time, and nothing for any other policy", () => {
+    expect(capturePolicySince(subject({ sharing_mode: "new" }, SINCE))).toBe(SINCE);
+    // A deployment default `new` has no saved time; an override role is served no sharing mode.
+    expect(capturePolicySince(subject({ sharing_mode: "new" }))).toBeUndefined();
+    expect(capturePolicySince(subject({ sharing_mode: "all" }, SINCE))).toBeUndefined();
+    expect(capturePolicySince(subject({ sharing_mode: "selected" }, SINCE))).toBeUndefined();
+    expect(capturePolicySince(subject({ upload_control: "user" }))).toBeUndefined();
+    expect(capturePolicySince({ role: "member" })).toBeUndefined();
   });
 });
 

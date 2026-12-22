@@ -519,6 +519,35 @@ describe("Remaining 1: consent re-checked at apply time", () => {
     expect((await keysUnder(store, logKeys(ROOT, TENANT, ORIGIN).payloads)).length).toBe(1);
   });
 
+  test("capture policy (new sessions only): the payload carries the edge's judgment; the materializer withholds a predating session", async () => {
+    const { prepareDelivery } = await import("../vendor/delivery/prepare.ts");
+    const { LogStreams } = await import("../ledger-log-admit.ts");
+    const { capturePolicyRuntime } = await import("../capture-policy-hold.ts");
+    const store = await fresh();
+    const since = T0 - 1_000;
+    const rows = (id: string, start: number) => [
+      record({ record_id: `row-${id}`, session_id: id, kind: "session", origin_id: ORIGIN, payload: { first_activity_ms: start } }),
+      record({ record_id: `ev-${id}`, session_id: id, origin_id: ORIGIN, payload: { text: `said-${id}`, ts_ms: T0 } }),
+    ];
+    const prepared = await prepareDelivery(TENANT, await batch([...rows("old", since - 1), ...rows("fresh", since + 1)],
+      { batch_id: "b1", origin_id: ORIGIN, account_id: await deliveryAccount(TENANT) }));
+    const streams = new LogStreams({ store, keyRoot: ROOT, writer: "w_test", nowMs: () => T0 });
+    expect(await streams.admit(TENANT, prepared, { journalSeq: 0, capturePolicy: { sinceMs: since } })).toBe("accepted");
+    const [b] = batchesIn(await entries(store));
+    expect((await json(store, b!.payloads[0]!.key)).capturePolicy).toEqual({ sinceMs: since });
+    const { LogMaterializer } = await import("../ledger-log-materialize.ts");
+    const { selfhostS3Ledger } = await import("../selfhost-server.ts");
+    const runtime = capturePolicyRuntime({ store, keyRoot: ROOT, nowMs: () => T0, log: () => {} });
+    runtime.sweptAt.set(TENANT.orgId, Number.MAX_SAFE_INTEGER);
+    const m = new LogMaterializer({ store, keyRoot: ROOT, nowMs: () => T0, capturePolicy: { runtime, mode: "enforce" },
+      deliver: { ledger: selfhostS3Ledger(ROOT, { store, run: (async () => { throw new Error("sql"); }) as never }, undefined, { logModeGuard: false }),
+        acceptanceMode: "canonical", target: { store, keyRoot: ROOT } } });
+    expect((await m.materialize(TENANT, ORIGIN)).outcomes).toEqual(["accepted"]);
+    const side = [...(await readSide(store)).keys()];
+    expect(side.some((k) => k.includes("/s=fresh/manifest.json"))).toBe(true);
+    expect(side.some((k) => k.includes("/s=old/"))).toBe(false);
+  });
+
   test("a consent skip is sticky: a run that crashed before its marker never applies the batch after consent is confirmed", async () => {
     const { MemoryConsentStore } = await import("../upload-consent.ts");
     const store = await fresh();

@@ -153,6 +153,12 @@ interface InboxHeader {
    * path from the verified identity, so the consumer enforces the same cap. Absent: no cap.
    */
   consentCap?: OperatorSharingCap;
+  /**
+   * The request path's capture policy judgment (capture-policy-hold.ts): `sinceMs` the caller's "new sessions only"
+   * time, or null when the caller's policy restricts nothing. Absent (a presigned direct upload, or an older edge): the
+   * consumer reads the policy from relay-control itself.
+   */
+  capturePolicy?: InboxCapturePolicy;
   tenant: LedgerTenant;
   originId: string;
   batchId: string;
@@ -167,9 +173,12 @@ interface InboxHeader {
 }
 
 /** Header line (ids only) + one scrubbed payload line per prepared record, as one zstd frame. */
-export function encodeInbox(tenant: LedgerTenant, prepared: PreparedDelivery, receivedAtMs: number, journalSeq: number, consentCap?: OperatorSharingCap, shepherd = false): Uint8Array {
+/** The capture policy an inbox carries: null `sinceMs` = the caller's policy restricts nothing. */
+export interface InboxCapturePolicy { sinceMs: number | null }
+
+export function encodeInbox(tenant: LedgerTenant, prepared: PreparedDelivery, receivedAtMs: number, journalSeq: number, consentCap?: OperatorSharingCap, capturePolicy?: InboxCapturePolicy, shepherd = false): Uint8Array {
   if (!Number.isSafeInteger(journalSeq) || journalSeq < 0) throw new Error("admission_witness_invalid");
-  const header: InboxHeader = { v: 1, kind: INBOX_KIND, ...(shepherd ? { shepherd: true } : {}), receivedAtMs, journalSeq, ...(consentCap ? { consentCap } : {}), tenant: { orgId: tenant.orgId, workspaceId: tenant.workspaceId, userId: tenant.userId },
+  const header: InboxHeader = { v: 1, kind: INBOX_KIND, ...(shepherd ? { shepherd: true } : {}), receivedAtMs, journalSeq, ...(consentCap ? { consentCap } : {}), ...(capturePolicy ? { capturePolicy } : {}), tenant: { orgId: tenant.orgId, workspaceId: tenant.workspaceId, userId: tenant.userId },
     originId: prepared.originId, batchId: prepared.batchId, batchDigest: prepared.batchDigest, receipt: prepared.receipt,
     records: prepared.records.map((r) => [r.record_id, r.revision_id, r.revision, r.digest, r.kind, r.source, r.session_id ?? null, r.operation]) };
   // Payloads are already the service form (servicePayload); the pipeline scrubber runs once more so
@@ -203,7 +212,15 @@ function inboxRecord(id: unknown, line: unknown, originId: string): PreparedDeli
   return fitForScrub(record);
 }
 
-export interface DecodedInbox { shepherd?: true; tenant: LedgerTenant; prepared: PreparedDelivery; receivedAtMs: number; journalSeq: number; consentCap?: OperatorSharingCap }
+export interface DecodedInbox { shepherd?: true; tenant: LedgerTenant; prepared: PreparedDelivery; receivedAtMs: number; journalSeq: number; consentCap?: OperatorSharingCap; capturePolicy?: InboxCapturePolicy }
+
+/** A stored capture policy must be exactly what the request path writes; anything else is a malformed object (throws). */
+export function inboxCapturePolicy(v: unknown): InboxCapturePolicy | undefined {
+  if (v === undefined) return undefined;
+  if (!isObject(v) || Object.keys(v).length !== 1 || !Object.hasOwn(v, "sinceMs")) return bad();
+  if (v.sinceMs !== null && (!Number.isSafeInteger(v.sinceMs) || (v.sinceMs as number) < 0)) return bad();
+  return { sinceMs: v.sinceMs as number | null };
+}
 
 /**
  * A stored cap must be exactly the shape the request path writes; anything else is a malformed object (throws). Also
@@ -251,7 +268,8 @@ export async function decodeInbox(keyRoot: string, key: string, raw: Uint8Array)
   const accepted = new Set(receipt.acceptedRevisionIds as unknown[]);
   if (records.some((r) => !accepted.has(r.revision_id))) bad();
   const consentCap = inboxConsentCap(h.consentCap);
-  return { ...(h.shepherd === true ? { shepherd: true as const } : {}), tenant, receivedAtMs: h.receivedAtMs as number, journalSeq: h.journalSeq as number, ...(consentCap ? { consentCap } : {}),
+  const capturePolicy = inboxCapturePolicy(h.capturePolicy);
+  return { ...(h.shepherd === true ? { shepherd: true as const } : {}), tenant, receivedAtMs: h.receivedAtMs as number, journalSeq: h.journalSeq as number, ...(consentCap ? { consentCap } : {}), ...(capturePolicy ? { capturePolicy } : {}),
     prepared: { originId: h.originId as string, batchId: h.batchId as string, batchDigest: h.batchDigest as string, receipt: receipt as unknown as PreparedDelivery["receipt"], records } };
 }
 
@@ -323,13 +341,17 @@ async function redriveShepherd(target: AsyncAdmissionTarget, tenant: LedgerTenan
  * can be resumed on a later request without refreshing the privacy witness.
  * The reservation contains no transcript and is not an admission outcome.
  */
-export async function enqueueShepherdAdmission(target: AsyncAdmissionTarget, tenant: LedgerTenant, prepared: PreparedDelivery, receivedAtMs: number, journalSeq: number, consentCap?: OperatorSharingCap): Promise<void> {
+export async function enqueueShepherdAdmission(target: AsyncAdmissionTarget, tenant: LedgerTenant, prepared: PreparedDelivery, receivedAtMs: number, journalSeq: number, consentCap?: OperatorSharingCap, capturePolicy?: InboxCapturePolicy): Promise<void> {
   const { keyRoot, store } = target;
   if (prepared.originId !== SHEPHERD_ORIGIN) throw new Error("invalid_shepherd_origin");
   const dir = receiptDir(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, true);
   const marker = objectKey(dir + "/shepherd-witness.json");
   const nonce = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
-  let first = { v: 1, receivedAtMs, journalSeq, nonce, ...(consentCap ? { consentCap } : {}) };
+  // The edge's capture policy judgment is reserved with the witness: the FIRST request's verdict is the one the inbox
+  // carries. A retry never replaces it (a retry judged under a since that changed, or with none, cannot relax it), and
+  // a differing verdict is not a refusal (that would stall the upload): the reserved one stands.
+  let first: { v: 1; receivedAtMs: number; journalSeq: number; nonce: string; consentCap?: OperatorSharingCap; capturePolicy?: InboxCapturePolicy } =
+    { v: 1, receivedAtMs, journalSeq, nonce, ...(consentCap ? { consentCap } : {}), ...(capturePolicy ? { capturePolicy } : {}) };
   try {
     await store.put(marker, encoder.encode(JSON.stringify(first)), { ifNoneMatch: true, contentType: "application/json" });
   } catch (error) {
@@ -347,10 +369,14 @@ export async function enqueueShepherdAdmission(target: AsyncAdmissionTarget, ten
     }
     if (saved.journalSeq !== journalSeq || JSON.stringify(inboxConsentCap(saved.consentCap)) !== JSON.stringify(inboxConsentCap(consentCap)))
       throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
-    first = saved;
+    let pinned: InboxCapturePolicy | undefined;
+    try { pinned = inboxCapturePolicy(saved.capturePolicy); }
+    catch { throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed"); }
+    first = { v: 1, receivedAtMs: saved.receivedAtMs, journalSeq: saved.journalSeq, nonce: saved.nonce,
+      ...(saved.consentCap !== undefined ? { consentCap: saved.consentCap } : {}), ...(pinned ? { capturePolicy: pinned } : {}) };
   }
   const key = inboxKey(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, first.receivedAtMs, first.nonce, true);
-  const bytes = encodeInbox(tenant, prepared, first.receivedAtMs, first.journalSeq, first.consentCap, true);
+  const bytes = encodeInbox(tenant, prepared, first.receivedAtMs, first.journalSeq, first.consentCap, first.capturePolicy, true);
   try {
     await store.put(objectKey(key), bytes, { ifNoneMatch: true, contentType: "application/zstd" });
   } catch (error) {
@@ -366,11 +392,11 @@ export async function enqueueShepherdAdmission(target: AsyncAdmissionTarget, ten
  * The request path: durable inbox PUT, then the queue send. Either failing is a retryable 503
  * (nothing was acknowledged; a retry writes a new attempt object and the claim dedupes).
  */
-export async function enqueueAdmission(target: AsyncAdmissionTarget, tenant: LedgerTenant, prepared: PreparedDelivery, receivedAtMs: number, journalSeq: number, consentCap?: OperatorSharingCap): Promise<string> {
+export async function enqueueAdmission(target: AsyncAdmissionTarget, tenant: LedgerTenant, prepared: PreparedDelivery, receivedAtMs: number, journalSeq: number, consentCap?: OperatorSharingCap, capturePolicy?: InboxCapturePolicy): Promise<string> {
   assertInboxTenant(target.keyRoot, tenant.orgId);
   const nonce = (target.nonce ?? (() => crypto.randomUUID().replace(/-/g, "").slice(0, 16)))();
   const key = inboxKey(target.keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, receivedAtMs, nonce);
-  await target.store.put(objectKey(key), encodeInbox(tenant, prepared, receivedAtMs, journalSeq, consentCap), { ifNoneMatch: true, contentType: "application/zstd" });
+  await target.store.put(objectKey(key), encodeInbox(tenant, prepared, receivedAtMs, journalSeq, consentCap, capturePolicy), { ifNoneMatch: true, contentType: "application/zstd" });
   try {
     await target.enqueue({ v: 1, kind: "ingest-admission", key }, { orgId: tenant.orgId, userId: tenant.userId });
   } catch (error) {

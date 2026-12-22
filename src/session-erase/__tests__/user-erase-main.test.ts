@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { userSegment } from "../../session-ingest/upload-inbox-contract.ts";
 import { CONFIRMATION, parseUserEraseRequest, RELAYFACTS_USER_ERASE_FUNCTION, RelayfactsEraseFailed, runUserErase, sqlUserEraseRelayfacts, USER_ERASE_LOCK_TIMEOUT_MS, USER_ERASE_STATEMENT_TIMEOUT_MS, userErasePrefixes, UserEraseRefused } from "../user-erase.ts";
 import { errorEvent, exitCodeForError, exitCodeForResult, relayfactsUserEraseEnabled, runUserEraseMain, settleMs, userEraseEnabled } from "../user-erase-main.ts";
 import { liveMachineId } from "../../migration/neon-s3-erasure/live.ts";
@@ -34,10 +35,12 @@ describe("user-erase entry", () => {
     expect(code(() => parseUserEraseRequest("[]"))).toBe("request_invalid");
   });
 
-  test("prefixes: the four layouts per origin, each under the user's own machine id", () => {
+  test("prefixes: the four layouts per origin, each under the user's own machine id, then the user's capture policy dirs", () => {
     const req = { requestId: "r", orgId: "org-a", workspaceId: "ws-a", userId: "user-1" };
     const m = liveMachineId("ws-a", "o1", "user-1");
     const legacy = liveMachineId("ws-a", LEGACY_EXPORT_ORIGIN_ID, "user-1");
+    const u = userSegment("ws-a", "user-1");
+    const policy = [`96bulls/org-a/capture-policy-verdict/v1/ws=ws-a/u=${u}/`, `96bulls/org-a/capture-policy-hold/v1/ws=ws-a/u=${u}/`];
     expect(userErasePrefixes("96bulls", req, ["o1"])).toEqual([
       `96bulls/org-a/buffered-batches/v1/ws=ws-a/m=${m}/`,
       `96bulls/org-a/live-batches/v1/ws=ws-a/m=${m}/`,
@@ -47,14 +50,17 @@ describe("user-erase entry", () => {
       `96bulls/org-a/live-batches/v1/ws=ws-a/m=${legacy}/`,
       `96bulls/org-a/v1/ws=ws-a/m=${legacy}/`,
       `96bulls/org-a/live-sessions/v1/ws=ws-a/m=${legacy}/`,
+      ...policy,
     ]);
     expect(userErasePrefixes("96bulls", req, [])).toEqual([
       `96bulls/org-a/buffered-batches/v1/ws=ws-a/m=${legacy}/`,
       `96bulls/org-a/live-batches/v1/ws=ws-a/m=${legacy}/`,
       `96bulls/org-a/v1/ws=ws-a/m=${legacy}/`,
       `96bulls/org-a/live-sessions/v1/ws=ws-a/m=${legacy}/`,
+      ...policy,
     ]);
     expect(liveMachineId("ws-a", "o1", "user-2")).not.toBe(m);
+    expect(userSegment("ws-a", "user-2")).not.toBe(u);
   });
 
   test("settle and exit codes", () => {
