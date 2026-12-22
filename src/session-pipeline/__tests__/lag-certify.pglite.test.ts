@@ -212,6 +212,27 @@ describe("lag certification against HoopDb", () => {
     await r.hoop.pg.close();
   }, 120_000);
 
+  test("a soft-deleted directory row fails closed: no snapshot sources, no certificate, no lagged record (review m4)", async () => {
+    const r = await rig();
+    await r.state.ensureSchema(r.db);
+    await completeAtPrefix(r, 3);
+    const lastEpoch = (await row(r)).last_complete_epoch as string;
+    const now = await epoch(r);
+    const proved = (await io(r).snapshot(x.keys[0]!))!.sources;
+    expect(Object.keys(proved)).toEqual([x.keys[0]!]);
+    await r.hoop.pg.query("UPDATE sessions.session_directory SET deleted_at=now() WHERE org_id=$1 AND harness=$2", [SCOPE.orgId, SCOPE.harness]);
+    expect(await epoch(r)).toBe(now);
+    // The write guards (postgres-search-state.ts certify, recordLagged), handed the sources proved before the delete.
+    expect(await r.tenant(SCOPE.orgId, SCOPE.workspaceId, (tx) => r.state.certify!(tx, SCOPE, lastEpoch, now, proved))).toBe(false);
+    expect(await r.tenant(SCOPE.orgId, SCOPE.workspaceId, (tx) => r.state.recordLagged!(tx, SCOPE, { revision: 2, rows: 3, at: new Date(), canonicalSessionId: x.canonicalId },
+      { epoch: lastEpoch, sources: proved }, { epoch: now, sources: proved }))).toBe(false);
+    // The snapshot (consumer-service.ts lagSides): no sources, so no proof.
+    expect((await io(r).snapshot(x.keys[0]!))!.sources).toEqual({});
+    expect(await certifyLagSafe(x.keys[0]!, io(r))).toMatchObject({ status: "refused", reason: "siblings_changed" });
+    expect((await row(r)).lag_safe_epoch).toBeNull();
+    await r.hoop.pg.close();
+  }, 120_000);
+
   test("without the flag the writer is byte-identical: no lag-safe column is written", async () => {
     const r = await rig();
     const plain = postgresSearchState({ backendId: BACKEND, fromMs: 0, reader: r.tenant });

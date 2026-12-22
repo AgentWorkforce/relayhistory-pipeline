@@ -1186,19 +1186,20 @@ export function lagCompleteFor(
  * The live pointers of a canonical session and its directory epoch, in ONE statement, so a pointer change shows in
  * both or in neither. Keyed by pointer identity (manifest key, lag-certify.ts PointerSources), never by machine: one
  * machine can hold several live pointers of one canonical session. It fails closed (empty sources, which no proof
- * accepts: siblings_changed) when a pointer has no digest or when two pointers would collapse onto one key.
+ * accepts: siblings_changed) when a pointer has no digest, when two pointers would collapse onto one key, or when
+ * the directory row is missing or soft-deleted (as writeDirectoryEvents' live CTE requires d.deleted_at IS NULL).
  */
 export async function lagSides(q: Pick<SqlExecutor, "query">, scope: { orgId: string; workspaceId: string; harness: string }, canonicalId: string): Promise<{ epoch: string; sources: PointerSources }> {
-  const { rows } = await q.query<{ manifest_key: string; sha: string | null; epoch: string }>(
+  const { rows } = await q.query<{ manifest_key: string; sha: string | null; epoch: string; live: boolean }>(
     `SELECT p.manifest_key, encode(p.content_sha256,'hex') AS sha,
-            coalesce((SELECT d.event_projection_epoch FROM sessions.session_directory d
-               WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id=$4), 0)::text AS epoch
+            coalesce(d.event_projection_epoch, 0)::text AS epoch, (d.session_id IS NOT NULL AND d.deleted_at IS NULL) AS live
        FROM sessions.session_index p
+       LEFT JOIN sessions.session_directory d ON d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id=$4
       WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL`,
     [scope.orgId, scope.workspaceId, scope.harness, canonicalId]);
   const sources: PointerSources = {};
   for (const r of rows) if (r.sha) sources[r.manifest_key] = [r.manifest_key, r.sha];
-  const proved = rows.every((r) => r.sha) && Object.keys(sources).length === rows.length;
+  const proved = rows.every((r) => r.sha && r.live) && Object.keys(sources).length === rows.length;
   return { epoch: rows[0]?.epoch ?? "0", sources: proved ? sources : {} };
 }
 

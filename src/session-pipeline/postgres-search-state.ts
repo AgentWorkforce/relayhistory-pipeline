@@ -253,7 +253,7 @@ export function postgresSearchState(options: { reader?: TenantRunner; backendId:
               AND s.last_complete_sources->>'v' = '${LAG_SOURCES_FORMAT}'
               AND s.canonical_session_id = s.last_complete_sources->>'canonical'
               AND EXISTS(SELECT 1 FROM sessions.session_directory d WHERE d.org_id=$2 AND d.workspace_id=$3 AND d.harness=$4
-                AND d.session_id=s.last_complete_sources->>'canonical' AND d.event_projection_epoch=$7::bigint)
+                AND d.session_id=s.last_complete_sources->>'canonical' AND d.event_projection_epoch=$7::bigint AND d.deleted_at IS NULL)
               AND ${livePointerSources("s.last_complete_sources->>'canonical'")} = $8::jsonb
             RETURNING true AS ok`,
           [backendId, scope.orgId, scope.workspaceId, scope.harness, scope.sessionId, lastEpoch, epoch, JSON.stringify(sources)]);
@@ -271,7 +271,7 @@ export function postgresSearchState(options: { reader?: TenantRunner; backendId:
             SELECT $1,$2,$3,$4,$5,$6,$12::bigint,$7,$8,$9,true,$10::timestamptz,$12::bigint,$10::timestamptz,
                    jsonb_build_object('v',${LAG_SOURCES_FORMAT},'canonical',$6::text,'sources',$13::jsonb),$14::bigint,clock_timestamp()
              WHERE EXISTS(SELECT 1 FROM sessions.session_directory d WHERE d.org_id=$2 AND d.workspace_id=$3 AND d.harness=$4
-                     AND d.session_id=$6 AND d.event_projection_epoch=$14::bigint)
+                     AND d.session_id=$6 AND d.event_projection_epoch=$14::bigint AND d.deleted_at IS NULL)
                AND ${livePointerSources("$6")} = $11::jsonb
             ON CONFLICT(backend_id,org_id,workspace_id,source,session_id) DO UPDATE SET
               canonical_session_id=excluded.canonical_session_id,source_epoch=excluded.source_epoch,
