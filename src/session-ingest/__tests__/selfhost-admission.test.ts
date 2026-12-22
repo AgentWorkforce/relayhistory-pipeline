@@ -7,11 +7,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { ConditionalWriteUnsupported, assertConditionalWrites } from "../../shared/locker.ts";
-import { createGcsStore, createS3Store, type ObjectStore } from "../../shared/vendor.ts";
+import { createGcsStore, createS3Store, objectKey, type ObjectStore } from "../../shared/vendor.ts";
 import { selfhostAdmissionSettings, selfhostIngestConfig } from "../selfhost-config.ts";
 import { admissionStartupGate, conditionalWriteProbeKey } from "../selfhost-server.ts";
 import { DEAD_LETTER_RETENTION_MS, deadLetterKey, selfhostAdmissionConsumer } from "../selfhost-admission.ts";
 import { enqueueAdmission, inboxKey } from "../async-admission.ts";
+import { uploadInboxRoot } from "../upload-admission.ts";
 import { LedgerUnavailableError } from "../ledger.ts";
 import { deliveryAccount, prepareDelivery } from "../vendor/delivery/prepare.ts";
 import { MemoryLedger, TENANT, batch, record, scratchStore } from "./support.ts";
@@ -206,6 +207,36 @@ describe("dead letters", () => {
     expect(() => deadLetterKey("96bulls", "96bulls/org-a/v1/x.ndjson.zst")).toThrow();
     expect(DEAD_LETTER_RETENTION_MS).toBe(1_209_600_000);
   });
+});
+
+test("retained scan keys preserve exact attempt identity, dead letters and upload backoff across listings", async () => {
+  const store = new VersionedMemoryStore();
+  const at = Date.now();
+  const key = (nonce: string) => inboxKey("96bulls", TENANT, "origin-1", "rhr_" + "a".repeat(64), at, nonce);
+  const pending = key("0123456789abcdef"), dead = key("0123456789abcdee"), small = key("0123456789abcded");
+  const upload = uploadInboxRoot("96bulls") + "m=fixture/batch.ndjson.zst";
+  for (const k of [pending, dead, upload]) await store.put(objectKey(k), new Uint8Array(512));
+  for (const k of [deadLetterKey("96bulls", dead), small]) await store.put(objectKey(k), new Uint8Array(50));
+  const reads: string[] = [], promotions: string[] = [];
+  store.getObject = async k => { reads.push(k); throw new Error("mock retry"); };
+  const quiet = () => {};
+  const consumer = selfhostAdmissionConsumer({
+    mode: "on", concurrency: 4, scanIntervalMs: 15_000, maxAttempts: 20, nowMs: () => at,
+    log: { info: quiet, warn: quiet, error: quiet },
+    deliver: { ledger: new MemoryLedger(), acceptanceMode: "canonical", target: { store, keyRoot: "96bulls" } },
+    uploadInbox: { batchSize: 4, promote: async k => { promotions.push(k); return { action: "retry", code: "retry" }; } },
+  });
+  try {
+    for (let pass = 0; pass < 2; pass++) {
+      await consumer.scan();
+      await consumer.settle();
+      expect(consumer.status()).toMatchObject({ healthy: true, backlog: 1, deadLetters: 1, inFlight: 0 });
+      expect(reads).toEqual([pending]);
+      expect(promotions).toEqual([upload]);
+    }
+  } finally {
+    await consumer.stop();
+  }
 });
 
 describe("hosted boundary", () => {
