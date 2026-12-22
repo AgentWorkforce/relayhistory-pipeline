@@ -1,4 +1,5 @@
 /** Self-host only. A single-use grant is never a Desktop or machine credential. */
+import { ingestControlFetch } from "./selfhost-control-transport.ts";
 import { shepherdSecret } from "./shepherd-secret.ts";
 import { z } from "zod";
 import { isWorkspaceId, normalizedAudience, introspectEndpoint, parseCapturePolicy, readCapped, RELAYCONTROL_MAX_RESPONSE_BYTES } from "@rhc/auth/relaycontrol.ts";
@@ -16,7 +17,8 @@ const admission = z.strictObject({
   sha256: z.string().regex(/^[0-9a-f]{64}$/), bytes: z.int().positive().max(MAX_DELIVERY_BYTES),
 });
 
-export function shepherdVerifier(config: SelfhostAuthConfig, env: NodeJS.ProcessEnv, send: typeof fetch = fetch) {
+export function shepherdVerifier(config: SelfhostAuthConfig, env: NodeJS.ProcessEnv, fetcher?: typeof fetch) {
+  const send = ingestControlFetch(config.introspectUrl, env, fetcher);
   const secret = shepherdSecret(env, config.introspectSecret);
   const endpoint = new URL("shepherd-history-introspect", introspectEndpoint(config.introspectUrl)).href;
   assertDestinationUrl("RELAYCONTROL_INTROSPECT_URL", endpoint, destinationPolicy(env));
