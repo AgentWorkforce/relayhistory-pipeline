@@ -326,6 +326,20 @@ setting is needed. The Locker credential must be able to put, get and list under
 including the dot-prefixed `.admission-inbox`, `.admission-dlq` and `.admission-probe` roots, which
 are disjoint from every tenant prefix.
 
+## Memory used by the recovery scan
+
+An S3 listing key can be a substring backed by an entire XML response. One pending upload on
+a page of tombstones could keep that whole page alive until admission. The self-host consumer
+copies the keys it retains for the backlog, the current scan, dead letters and direct upload
+promotion. The list operation still visits every page. Admission limits and retry timing are unchanged.
+
+Run `bun scripts/bench/admission-scan-rss.ts` in a fresh process for an offline comparison. It
+lists 300 synthetic S3 pages of 1,000 objects three times, with 50 pending keys per page, and
+holds four reads open. All three passes must report 15,000 pending and four in flight. In one
+Bun 1.4.2 run on macOS arm64, after collection on the third pass, external memory fell from
+140 MiB to 10 MiB and RSS from 384 MiB to 134 MiB. These measurements isolate listing overhead.
+They vary by allocator and exclude processing batch bodies.
+
 ## Known limits (follow-ups)
 
 - **Scan cost grows with history.** Tombstones and outcome markers stay, as hosted, so each scan lists

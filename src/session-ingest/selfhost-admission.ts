@@ -54,6 +54,7 @@
  * line per scan (backlog, oldest age, dead letters, in flight). Never a key, body, token or header value.
  */
 import type { UploadConsentConfig } from "./upload-consent.ts";
+import { Buffer } from "node:buffer";
 import { zstdDecompressSync } from "node:zlib";
 import { createHash, randomBytes } from "node:crypto";
 import { ADMISSION_PHASE_FIELDS, log as sharedLog } from "../shared/log.ts";
@@ -228,6 +229,13 @@ export function spreadRank(salt: string, group: string): string {
   return createHash("sha256").update(salt).update("\u0000").update(group).digest("hex");
 }
 
+// A key sliced from a ListObjects response can keep its entire XML page live
+// in the scan sets and backlog. Copy only retained keys. UTF-16LE preserves
+// every JS code unit without normalization or trimming.
+function retainedKey(key: string): string {
+  return Buffer.from(key, "utf16le").toString("utf16le");
+}
+
 export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): SelfhostAdmissionConsumer {
   const { store, keyRoot } = opts.deliver.target as { store: ObjectStore; keyRoot: string };
   const now = opts.nowMs ?? Date.now;
@@ -357,8 +365,8 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
         const page = await store.list(objectKey(root.slice(0, -1)), cursor);
         progress();
         for (const item of page.items) {
-          const key = String(item.key);
-          if (!key.startsWith(root)) continue;
+          if (!item.key.startsWith(root)) continue;
+          const key = retainedKey(item.key);
           seen.add(key);
           const back = uploadBackoff.get(key);
           if (back && back.notBefore > at) continue;
@@ -405,7 +413,7 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
         const inbox = inboxKeyOfDeadLetter(keyRoot, String(item.key));
         // CAS-released shepherd markers have no content. Ordinary markers retain their old semantics.
         if (inbox && item.size === 0 && isShepherdAttempt(inbox)) continue;
-        if (inbox && at - item.lastModified.getTime() < DEAD_LETTER_RETENTION_MS) out.set(inbox, item.lastModified.getTime());
+        if (inbox && at - item.lastModified.getTime() < DEAD_LETTER_RETENTION_MS) out.set(retainedKey(inbox), item.lastModified.getTime());
       }
       cursor = page.nextCursor;
     } while (cursor);
@@ -422,9 +430,10 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
       const seen = new Set<string>();
       let live = 0;
       for await (const m of pendingAdmissions(store, keyRoot, { nowMs: scanAt, olderThanMs: Number.NEGATIVE_INFINITY, onPage: scanPage })) {
-        if (dead.has(m.key)) { live++; marked.add(m.key); if (!inflight.has(m.key)) forget(m.key); continue; }
-        seen.add(m.key);
-        if (!entries.has(m.key)) entries.set(m.key, newEntry(m.key, scanAt));
+        const key = retainedKey(m.key);
+        if (dead.has(key)) { live++; marked.add(key); if (!inflight.has(key)) forget(key); continue; }
+        seen.add(key);
+        if (!entries.has(key)) entries.set(key, newEntry(key, scanAt));
       }
       // Terminal (tombstoned) or gone: forget it, unless it is in flight or was notified during this scan.
       for (const [key, e] of entries) if (!seen.has(key) && !inflight.has(key) && e.addedAt < scanAt) forget(key);
