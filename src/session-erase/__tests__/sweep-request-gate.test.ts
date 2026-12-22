@@ -107,7 +107,7 @@ test("review R3 preflight: the S3 bucket reads (versioning, lifecycle, encryptio
   const eraser = s3.eraser({ requestDeadlineMs: 50, signer: (async (a: Parameters<typeof signRequest>[0]) => { await Bun.sleep(80); return signRequest(a); }) as never });
   const deadline = Date.now() + 70; // would fit a 50 ms request, but not after an 80 ms preparation
   const { s3SentinelPreflight } = await import("../selfhost-runtime.ts");
-  const outcome = await s3SentinelPreflight(eraser, "root", false)(() => deadline - Date.now())
+  const outcome = await s3SentinelPreflight(eraser, "root", false, "global")(() => deadline - Date.now())
     .then(() => "passed", (e: { code?: string; notSent?: boolean }) => `${e.code}:${e.notSent}`);
   expect(outcome).toBe("stale_prefix_deadline:true");
   expect(sent).toBe(0);

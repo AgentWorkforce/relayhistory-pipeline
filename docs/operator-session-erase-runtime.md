@@ -59,10 +59,11 @@ separate approval; these are configuration requirements, not instructions to exe
 
 | Setting | Requirement |
 | --- | --- |
-| SESSION_ERASE_FENCE_ENFORCED=1 | Consistent on every ingest, pipeline consumer and service read API replica before enabling the operator API. Ingest refuses async or drain admission. |
+| SESSION_ERASE_FENCE_ENFORCED=1 | Consistent on every ingest, pipeline consumer and service read API replica before enabling the operator API. Ingest refuses async or drain admission and direct upload unless SESSION_ERASE_STAGES=scoped. |
 | SESSION_ERASE_API_ENABLED=1 | Requires enforcement and a dedicated SESSION_ERASE_API_SECRET (32+ non-whitespace characters). Control uses its existing sessionErasureApi URL/secret settings; internal ingress stays private. |
 | SESSION_ERASE_OWNER_API_ENABLED=1 | Optional, default off, read only while SESSION_ERASE_API_ENABLED=1. Adds the owner route (`<erase path>/owners/{callerUserId}`) and makes `GET /internal/v1/session-erase/capabilities` able to answer `session_delete_own: true`. Needs migration 20261211001000 applied; without it the capability is false and an owner request is 503. Same secret and ingress as the operator route. See [operator-session-erase-contract.md](operator-session-erase-contract.md) section 11. |
 | SESSION_ERASE_BYTES_ENABLED=1 | Automatic versioned byte and search deletion. API can remain off while enforcing existing fences. |
+| SESSION_ERASE_STAGES=scoped | Default `global`. See "Direct-to-S3 path" below. Needs SESSION_ERASE_FENCE_ENFORCED=1, INGEST_LEDGER=s3, INGEST_S3_ERASE_FENCE=on and an S3 store; with bytes, SESSION_ERASE_WORKER_TRANSITION=1 and the inbox lifecycle rule. |
 | SESSION_ERASE_S3_BUCKET / REGION / ENDPOINT / KEY_ROOT | Must exactly match LOCKER_BUCKET / REGION / ENDPOINT and INGEST_KEY_ROOT. Root defaults to 96bulls. Only S3-compatible versioned storage is supported. |
 | SESSION_ERASE_S3_ACCESS_KEY_ID / SECRET_ACCESS_KEY | Dedicated eraser credentials injected from the secret system. Existing ListBucketVersions + DeleteObjectVersion permissions; no transcript GET/PUT. Writer credentials are never a fallback. With SESSION_ERASE_S3_AUTH=role (below) none is set, and setting one refuses startup (`s3_auth_ambiguous`). |
 | SESSION_ERASE_S3_AUTH=role / SESSION_ERASE_AWS_ROLE_ARN | Optional (default `static`, the row above). On EKS Pod Identity, the dedicated eraser IAM role assumed through STS; its session signs every eraser S3 request (and OpenSearch with SESSION_ERASE_OPENSEARCH_AUTH=sigv4). The pod's own role (the writer) only calls STS. See "Eraser role on EKS Pod Identity". |
@@ -166,6 +167,127 @@ worker delete the new session. This reservation persists with the erase fence.
 Direct desktop upload must remain off on all writers; existing desktop upload grants
 and outstanding witnesses require a separately approved revoke/drain protocol before
 switching a previously direct-upload deployment to this initial erase runtime.
+
+## Direct-to-S3 path (SESSION_ERASE_STAGES=scoped)
+
+On the S3 upload ledger with async admission and direct desktop upload, the global staged-objects proof can never
+pass. It needs `.admission-inbox/` and `.upload-inbox/` to be empty, but the S3 ledger, the privacy journal and the
+upload fences live there, and queued payloads are normal. Processed payloads also leave their bytes behind as
+noncurrent versions: async consumption overwrites an attempt with a small tombstone frame, and promotion deletes an
+upload object.
+
+With `SESSION_ERASE_STAGES=scoped`, a bucket lifecycle rule expires those processed copies, not the erase worker
+(`src/session-erase/inbox-lifecycle.ts`).
+
+**The rule.**
+- NoncurrentVersionExpiration on exactly the two inbox prefixes, NoncurrentDays 1.
+- It covers every path that stages a copy (late, refused, alias or direct uploads), with no listing.
+- It never touches a current version: the ledger, journal, fences, outcomes and queued attempts stay.
+- It does expire the *noncurrent history* of the content-free objects that share the admission-inbox prefix after
+  a day. With the S3 ledger in the Locker bucket (no `INGEST_LEDGER_BUCKET`), these are all in each per-user
+  admission directory `<keyRoot>/.admission-inbox/<org>/v1/ws=<ws>/m=srv_<32 hex>/` (async-admission.ts
+  `admissionUserDir`):
+  - the S3 ledger's `ledger/{batches,revisions,owners,rearm}/…` (ledger-store.ts `ledgerKeyMatcher`);
+  - `privacy-journal.json` (`journalKey`) and `upload-fences.json`;
+  - the uploads' status objects (`u=<sha256>.json`, upload-admission.ts).
+
+  Also under the admission-inbox prefix, but in each origin's machine directory
+  `…/ws=<ws>/m=<live machine id>/r=<64 hex>/`: the attempts' `outcome-*.json` (async-admission.ts `outcomeKey`).
+
+  Nothing reads that history:
+  - the object-store client never sends a version id (packages/object-store/src/s3.ts only reads
+    `x-amz-version-id` from responses);
+  - ledger compare-and-swap and every reader use the current object by key.
+
+  It does remove rollback and forensic history under those prefixes. With `INGEST_LEDGER_BUCKET` the ledger lives
+  in its own bucket, which the rule does not touch.
+- Any other rule that expires anything under the key root must be **removed, not merged**. For example, the
+  object-storage module's bucket-wide `expire-noncurrent-versions` (set `noncurrent_version_expiration_days = 0`).
+
+**The check.** The eraser reads the configuration through its own lifecycle read (1 MiB cap, strict UTF-8) and the
+same hardened parser the summary-sentinel preflight uses. The check passes only with exactly this scope:
+- each inbox prefix has an Enabled rule whose plain prefix filter is exactly that prefix, with
+  NoncurrentVersionExpiration NoncurrentDays 1, no NewerNoncurrentVersions and no `Expiration` (current versions or
+  delete markers);
+- no other enabled rule that can touch the key root expires anything, current or noncurrent. A tag-only or
+  size-only filter counts as touching it. Rules elsewhere in the bucket, transitions and abort-multipart cleanups
+  do not matter.
+
+The sentinel preflight (`assertNoExpiryUnderRoot`) still refuses every expiring rule under the key root, except
+exactly these two on a scoped install.
+
+**When processed copies are gone.** About two days after each copy is *processed*, that is, after it becomes
+noncurrent at consumption or promotion. This is not two days after the erase, and it is store-dependent:
+- S3 rounds eligibility up to the next midnight UTC, then runs lifecycle asynchronously.
+- S3-compatible stores (MinIO's scanner, Ceph RGW's lifecycle window) can take longer.
+- The receipt does not carry this. The pass log line carries `staged_copies_expire_after_processing_hours: 48`.
+
+**What the rule does not cover (residual).** A copy that stays *current* never expires under a noncurrent rule:
+- an attempt queued at erase time that is dead-lettered (`admission_invalid`, or waiting on its marker);
+- an upload never promoted (`history_upload_direct_excluded`, a missing witness key);
+- uploads left in the prefix after direct upload is switched off.
+
+The `erased_unverified` pass log line reports `dead_lettered_attempts_in_workspace`, an upper bound: the current
+dead-letter markers (`<keyRoot>/.admission-dlq/<org>/v1/ws=<ws>/`) in the erased session's workspace (`unavailable` if the
+listing failed). It is not attributed to the session, since that would mean reading payloads. Upload objects that
+were never promoted are not counted (follow-up).
+
+**Runbook, after an erase whose log line shows `dead_lettered_attempts_in_workspace` > 0:** list those markers,
+redrive each attempt (the consumer refuses an erased session 409, and its copy becomes noncurrent and expires),
+and delete manually any that fail again (`admission_invalid`).
+
+This release does not erase them. To remove one, either:
+- **redrive it:** the consumer refuses the session 409, and the copy becomes noncurrent and expires (not for a
+  malformed `admission_invalid` attempt, which fails again on every redrive); or
+- **delete it manually**, every version (the only remedy for `admission_invalid`).
+
+The receipt stays `erased_unverified` (residual unverified).
+
+**The pass.**
+1. It requires a worker-transition install. A preexisting install refuses with `staged_scope_requires_transition`.
+2. It checks the lifecycle configuration:
+   - **`staged_lifecycle_missing`** (retryable): the configuration is readable but not exactly this scope. Apply
+     the rule and remove other expiring rules under the key root, then repeat the DELETE.
+   - **`staged_lifecycle_unreadable`** (retryable): the read failed (permission, timeout, a store error, a
+     malformed document). Fix the read, not the rule.
+3. It still proves the org-scoped `live-batches` and `buffered-batches` prefixes empty
+   (`staged_objects_require_drain`), then erases as before.
+4. **`stagedObjects` done, count 0** means: this pass deleted no staged copy, and it verified that the exact inbox
+   rule is in force. It does not mean every staged copy is already gone (see above).
+5. The outcome is `erased_unverified`.
+
+**Sweeps.** Sweep passes re-check the rule. When it is not exactly in force or not readable, they log
+`operator_session_erase_sweep` / `lifecycle_check` with the code, and continue the canonical sweep.
+
+**The fence.**
+- The writer drain is unchanged: the async consumer and upload promotion deliver through the same SQL write
+  obligations and S3 tombstones as synchronous admission.
+- Async accept also refuses an erased session 409 before staging it:
+  - it uses the same session identity as delivery, with every record counted;
+  - at most 64 tombstone reads are in flight.
+
+**Startup.** Scoped is refused unless all of these hold:
+- `SESSION_ERASE_BYTES_ENABLED=1`;
+- `SESSION_ERASE_WORKER_TRANSITION=1`;
+- `INGEST_LEDGER=s3`;
+- `INGEST_S3_ERASE_FENCE=on`;
+- an S3 store.
+
+**Applying it.** `aws s3api put-bucket-lifecycle-configuration --bucket <bucket> --lifecycle-configuration
+file://rule.json` replaces the whole configuration. Keep the rules that touch nothing under the key root, and
+remove every other expiring rule under it:
+
+```json
+{"Rules": [
+  {"ID": "erase-inbox-noncurrent", "Status": "Enabled", "Filter": {"Prefix": "<keyRoot>/.admission-inbox/"},
+   "NoncurrentVersionExpiration": {"NoncurrentDays": 1}},
+  {"ID": "erase-upload-inbox-noncurrent", "Status": "Enabled", "Filter": {"Prefix": "<keyRoot>/.upload-inbox/"},
+   "NoncurrentVersionExpiration": {"NoncurrentDays": 1}}
+]}
+```
+
+The eraser needs no new permission. The standard eraser policy's bucket statement (GetBucketVersioning,
+GetLifecycleConfiguration, GetEncryptionConfiguration) already allows the read.
 
 ## Failed writes and operator recovery
 
