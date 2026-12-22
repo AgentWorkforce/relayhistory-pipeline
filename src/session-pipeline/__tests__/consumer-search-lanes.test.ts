@@ -6,8 +6,8 @@
  * the tick completing (the high-water mark moving) with stale sessions left. Synthetic keys only.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { CONSUMER_SEARCH_LANES_VAR, consumerSearchLanesFromEnv } from "../consumer-config.ts";
-import { composeSearchLanes, runConsumerTick, type ConsumerTickIo, type SearchLanes } from "../consumer-service.ts";
+import { CONSUMER_LAG_CERTIFY_VAR, CONSUMER_SEARCH_LANES_VAR, consumerLagCertifyFromEnv, consumerSearchLanesFromEnv } from "../consumer-config.ts";
+import { composeSearchLanes, lagCertifyStartup, runConsumerTick, type ConsumerTickIo, type SearchLanes } from "../consumer-service.ts";
 import type { ConsumerDeps, QueueRecord } from "../consumer.ts";
 import type { SearchIndexDeps } from "../search-index.ts";
 
@@ -22,7 +22,7 @@ const until = async (check: () => boolean, ms = 10_000) => {
 
 const open: SearchLanes[] = [];
 afterEach(async () => {
-  for (const l of open.splice(0)) await Promise.all([l.pointerLane.close(), l.searchLane.close(), l.largeLane?.close()]);
+  for (const l of open.splice(0)) await Promise.all([l.pointerLane.close(), l.searchLane.close(), l.largeLane?.close(), l.certifyLane?.close()]);
 });
 
 /**
@@ -109,6 +109,34 @@ describe("composeSearchLanes", () => {
   });
 });
 
+describe("composeSearchLanes with lag certification", () => {
+  test("a scope handed to the large lane is certified in its own lane, without waiting for the large pass", async () => {
+    const certified: string[] = [];
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const composed = composeSearchLanes({
+      pointer: {} as never, search: { stream: { maxReadBytes: 1, maxReadEvents: 1 } } as SearchIndexDeps, lanes: true,
+      certify: async (key) => { certified.push(key); },
+    }, (async (records: readonly QueueRecord[], deps: ConsumerDeps) => {
+      if (!deps.search) return { batchItemFailures: [] };
+      if (deps.search.streamSlot?.used) { deps.largeHandoff!(keyOf(records)); return { batchItemFailures: [] }; }
+      await held; // the large pass runs long
+      return { batchItemFailures: [] };
+    }) as never);
+    open.push(composed);
+    expect(composed.certifyLane).toBeDefined();
+    composed.searchLane.hint("big");
+    await until(() => certified.includes("big"));
+    release();
+  }, 20_000);
+
+  test("lanes off: no certify lane even with a certifier", () => {
+    const composed = composeSearchLanes({ pointer: {} as never, search: {} as SearchIndexDeps, lanes: false, certify: async () => {} }, (async () => ({ batchItemFailures: [] })) as never);
+    open.push(composed);
+    expect(composed.certifyLane).toBeUndefined();
+  });
+});
+
 describe("runConsumerTick staleDoesNotBlock", () => {
   const io = (stale: number, extra: Partial<ConsumerTickIo> = {}): ConsumerTickIo => ({
     pending: [],
@@ -153,5 +181,38 @@ describe("consumerSearchLanesFromEnv", () => {
       try { consumerSearchLanesFromEnv(env(v)); } catch (e) { message = (e as Error).message; }
       expect(message).toBe(`pipeline consumer: ${CONSUMER_SEARCH_LANES_VAR} must be true or false`);
     }
+  });
+});
+
+describe("consumerLagCertifyFromEnv", () => {
+  test("off by default; exactly true needs CONSUMER_SEARCH_LANES=true; anything else refuses without echoing", () => {
+    expect(consumerLagCertifyFromEnv({} as NodeJS.ProcessEnv)).toBe(false);
+    expect(consumerLagCertifyFromEnv({ [CONSUMER_LAG_CERTIFY_VAR]: "false" } as NodeJS.ProcessEnv)).toBe(false);
+    expect(consumerLagCertifyFromEnv({ [CONSUMER_LAG_CERTIFY_VAR]: "true", [CONSUMER_SEARCH_LANES_VAR]: "true" } as NodeJS.ProcessEnv)).toBe(true);
+    expect(() => consumerLagCertifyFromEnv({ [CONSUMER_LAG_CERTIFY_VAR]: "true" } as NodeJS.ProcessEnv)).toThrow(`${CONSUMER_LAG_CERTIFY_VAR}=true needs ${CONSUMER_SEARCH_LANES_VAR}=true`);
+    let message = "";
+    try { consumerLagCertifyFromEnv({ [CONSUMER_LAG_CERTIFY_VAR]: "s3cret" } as NodeJS.ProcessEnv); } catch (e) { message = (e as Error).message; }
+    expect(message).toBe(`pipeline consumer: ${CONSUMER_LAG_CERTIFY_VAR} must be true or false`);
+  });
+});
+
+describe("lagCertifyStartup (review m2)", () => {
+  // A database whose search state lacks every lag-safe column (the bootstrap has not run), counting its checks.
+  const bare = () => { let asked = 0; return { db: { query: async () => { asked++; return { rows: [] }; } } as never, asked: () => asked }; };
+  test("the flag set but certification inactive (streaming off, or output facts on) still refuses startup without the columns", async () => {
+    for (const [config, lanes] of [[{ lagCertify: true, outputFacts: false }, false], [{ lagCertify: true, outputFacts: true }, true]] as const) {
+      const b = bare();
+      await expect(lagCertifyStartup(b.db, config, lanes, "search_index")).rejects.toThrow("SEARCH_INDEX_LAG_CERTIFY needs search state column");
+      expect(b.asked()).toBe(1);
+    }
+  });
+  test("active only with the lanes on and no output facts; the flag off asks nothing", async () => {
+    const full = { query: async () => ({ rows: ["last_complete_epoch", "last_complete_at", "last_complete_sources", "lag_safe_epoch", "lag_safe_at"].map((column_name) => ({ column_name })) }) } as never;
+    expect(await lagCertifyStartup(full, { lagCertify: true, outputFacts: false }, true, "search_index")).toBe(true);
+    expect(await lagCertifyStartup(full, { lagCertify: true, outputFacts: false }, false, "search_index")).toBe(false);
+    expect(await lagCertifyStartup(full, { lagCertify: true, outputFacts: true }, true, "search_index")).toBe(false);
+    const b = bare();
+    expect(await lagCertifyStartup(b.db, { lagCertify: false, outputFacts: false }, true, "search_index")).toBe(false);
+    expect(b.asked()).toBe(0);
   });
 });

@@ -146,6 +146,40 @@ The flag changes two other things:
   read again on each re-send. The deadline is never cached. Any new upload changes the stamp, so a session that
   grows or is rewritten is judged again, as is every session after a restart.
 
+With `SEARCH_INDEX_LAG_CERTIFY=true` too, a session handed to the large-scope lane is first certified in a
+lane of its own. This takes seconds even for a large session, because it reads only the chunks added since the
+session's last complete search pass. It proves that the newer revisions only appended plain inserts:
+
+- the same canonical id, and the same live pointers, compared by manifest key (one machine can hold several live
+  pointers of one canonical session, so pointers are never compared by machine);
+- every manifest's `content_sha256` chain passes through the digest that pass recorded;
+- every new record is a first-revision upsert, with a payload, of a kind that never contends across origins.
+
+The certificate is written for that directory epoch and those exact pointers. Any later revision, move, tombstone
+or canonical change outruns it, and a complete pass clears it. The read API may then serve the last complete pass's
+rows as lagging (`READ_API_LAGGING_AS_COMPLETE`, off by default) instead of leaving the session out.
+
+Anything not proved leaves the session partial, as before. Unproved changes are the ones that can remove content
+without an erase:
+
+- a pointer move;
+- an export rewritten at the same key;
+- a canonical change;
+- a newer revision, a delete, or a delivery record in the appended chunks.
+
+The same flag lets a large session that keeps being written to finish.
+
+- **Before:** each upload moved the directory epoch under the pass. The pass's directory write then failed
+  (`directory_event_sources_changed`), and such a session never completed.
+- **Now:** when that happens, the pass proves in its own transaction that the pointers since only appended plain
+  inserts. If they did, it records itself complete at the epoch and digests it read, certified for the current
+  epoch, and the session reads as lagging.
+- **Paths covered:** the whole read and the in-transaction streamed reconcile.
+- **Not yet covered:** the staged reconcile, which abandons such a run earlier and restarts it as before.
+
+The search state keeps the newest complete pass (`last_complete_*`) and the certificate (`lag_safe_*`) in nullable
+columns the consumer bootstrap adds. The consumer refuses to start the flag before the bootstrap has run.
+
 The message is a hint and holds only a sealed manifest key. The indexer reads the manifest itself, under the
 session's lock, so a lost, repeated or forged message cannot change what is indexed. The scheduled
 scan stays the authority, with its retries and dead letters, and covers a dropped listener and

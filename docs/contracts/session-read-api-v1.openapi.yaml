@@ -374,6 +374,17 @@ paths:
                   sessionId: {type: string}
                   events: {type: array, items: {$ref: "#/components/schemas/Event"}}
                   nextCursor: {type: [string, "null"]}
+                  incomplete:
+                    type: object
+                    description: >-
+                      Self-host `READ_API_LAGGING_AS_COMPLETE` only (default off), on the first page of an index-backed
+                      read (no cursor): reason `lagging`, the session was answered from its newest complete index pass,
+                      certified to be missing only newer appended events. The page also carries
+                      `X-Sessions-Read-Incomplete: lagging`. A read answered from the canonical objects never carries it.
+                    required: [reason]
+                    properties:
+                      reason: {type: string, enum: [lagging]}
+                      sessions: {type: array, maxItems: 1000, items: {type: string}}
                   correlationId: {type: string}
         "503": {$ref: "#/components/responses/Unavailable"}
         default: {$ref: "#/components/responses/Error"}
@@ -404,6 +415,9 @@ paths:
         on the self-host service with `READ_API_SESSION_PARTIAL_RETRYABLE=true`
         it is 503 `backend_unavailable`, reason `session_partial`, with
         `Retry-After` (see the 503 response). A workspace search keeps its 501.
+        With `session` and `READ_API_LAGGING_AS_COMPLETE`, a lagging session's
+        first page carries `X-Sessions-Read-Incomplete: lagging` and an
+        `incomplete` object with reason `lagging`.
       parameters:
         - $ref: "#/components/parameters/workspace"
         - {name: q, in: query, description: Search text. Required without session., schema: {type: string, maxLength: 500}}
@@ -451,11 +465,19 @@ paths:
                       originFilter: {type: string, enum: [not_applied], description: "An `origin=` page: the backend the rest is handed to does not apply the filter."}
                   incomplete:
                     type: object
-                    description: Self-host `READ_API_SEARCH_PARTIAL_SESSIONS=skip`, on every search page, checked again per page. The page holds no row of the listed `sessions`. `sessions` is absent for `session_partial_unbounded`, which excludes nothing, so stale rows may remain.
+                    description: >-
+                      Self-host `READ_API_SEARCH_PARTIAL_SESSIONS=skip`, on every search page, checked again per page.
+                      The page holds no row of the listed `sessions`. `sessions` is absent for
+                      `session_partial_unbounded`, which excludes nothing, so stale rows may remain. With
+                      `READ_API_LAGGING_AS_COMPLETE` (self-host, default off): reason `lagging` means nothing was left
+                      out, and `sessions` were answered from their newest complete index pass, certified to be missing
+                      only newer appended events. Beside `session_partial`, `lagging` lists such sessions; they were not
+                      left out. In refuse mode, a first page with only lagging sessions answers 200 with reason `lagging`.
                     required: [reason]
                     properties:
-                      reason: {type: string, enum: [session_partial, session_partial_unbounded]}
+                      reason: {type: string, enum: [session_partial, session_partial_unbounded, lagging]}
                       sessions: {type: array, maxItems: 1000, items: {type: string}}
+                      lagging: {type: array, maxItems: 1000, items: {type: string}}
                   correlationId: {type: string}
         "503": {$ref: "#/components/responses/Unavailable"}
         default: {$ref: "#/components/responses/Error"}

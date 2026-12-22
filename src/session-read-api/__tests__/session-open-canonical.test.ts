@@ -44,6 +44,19 @@ test("a new session on a non-postgres backend opens from its objects while the i
   expect(f.counts()).toEqual({ reads: 1, queries: 0, partials: 0 });
 });
 
+test("with READ_API_LAGGING_AS_COMPLETE on too, a canonical-covered open never asks partials and carries no lagging marker", async () => {
+  const f = fixture();
+  f.deps.laggingMaxAgeMs = 900_000;
+  f.state.partials = async () => { throw new Error("a covered open must not ask the index state"); };
+  const res = await f.get();
+  expect(res.status).toBe(200);
+  expect(res.headers.get("X-Sessions-Read-Incomplete")).toBeNull();
+  const body = (await res.json()) as any;
+  expect(body.incomplete).toBeUndefined();
+  expect(body.events.map((e: any) => e.eventId)).toEqual(["e-1", "e-2"]);
+  expect(f.counts()).toMatchObject({ reads: 1, queries: 0 });
+});
+
 test("without the flag the same session is still refused as session_partial, unchanged", async () => {
   const f = fixture({ flag: false });
   const res = await f.get();

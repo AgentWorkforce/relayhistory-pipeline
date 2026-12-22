@@ -154,6 +154,11 @@ export interface PageDeps {
   completeSinceMs?: number;
   liveness: Liveness;
   timeoutMs?: number;
+  /**
+   * READ_API_LAGGING_AS_COMPLETE (self-host service only): the max age in ms of a certified lag-safe complete pass
+   * the index may answer for (SearchProjectionState.partials `lagging`). Such a session is not partial here.
+   */
+  laggingMaxAgeMs?: number;
   /** READ_API_BUFFERED_SEARCH_GATE on: every buffered-origin row passes the R2 privacy gate (ClickHouse binding only). */
   bufferedGate?: BufferedSearchGate;
 }
@@ -248,12 +253,20 @@ async function finishPage(deps: PageDeps, input: EventQuery, { candidates, rows 
  * the one session when `sessionId` is given, else any of the org's, capped.
  */
 export async function partialSessions(deps: PageDeps, orgId: string, sessionId?: string, workspaceId?: string): Promise<string[]> {
+  return (await partialSessionsState(deps, orgId, sessionId, workspaceId)).sessions;
+}
+
+/**
+ * partialSessions, plus (READ_API_LAGGING_AS_COMPLETE, the adapter only) the sessions answered from a certified
+ * lag-safe complete pass: not partial, but the answer must say so (session reads carry the `lagging` marker).
+ */
+export async function partialSessionsState(deps: PageDeps, orgId: string, sessionId?: string, workspaceId?: string): Promise<{ sessions: string[]; lagging: string[] }> {
   if (deps.adapter) {
     if (!workspaceId) throw new Error("verified workspace required");
     const result = await adapterPartials(deps, orgId, workspaceId, sessionId);
     // A truncated check can never admit a session as complete.
     if (result.overflow) throw new SearchIndexError("unavailable", true);
-    return [...result.sessions];
+    return { sessions: [...result.sessions], lagging: [...(result.lagging ?? [])] };
   }
   if (!deps.ch) throw new Error("read search binding missing");
   const q = buildPartialSessionsQuery(deps.ch.database, orgId, sessionId);
@@ -262,7 +275,7 @@ export async function partialSessions(deps: PageDeps, orgId: string, sessionId?:
     timeoutMs: deps.timeoutMs ?? 3_000,
     params: q.params,
   });
-  return rows.map((r) => r.session_id);
+  return { sessions: rows.map((r) => r.session_id), lagging: [] };
 }
 
 export interface WorkspacePartials {
@@ -270,6 +283,8 @@ export interface WorkspacePartials {
   sessions: string[];
   /** The workspace has more partial sessions than one check lists: not decided. */
   overflow: boolean;
+  /** READ_API_LAGGING_AS_COMPLETE only: sessions served from a certified lag-safe complete pass (not partial). */
+  lagging?: string[];
 }
 
 export type WorkspacePartialMode = "refuse" | "skip";
@@ -311,7 +326,7 @@ export async function partialSessionsInWorkspace(deps: PageDeps, orgId: string, 
   try {
     if (deps.adapter) {
       const result = await adapterPartials(deps, orgId, workspaceId);
-      return { sessions: [...result.sessions], overflow: result.overflow };
+      return { sessions: [...result.sessions], overflow: result.overflow, ...(result.lagging?.length ? { lagging: [...result.lagging] } : {}) };
     }
     if (!deps.ch) throw new Error("read search binding missing");
     return await deadline(deps, async (signal) => {
@@ -365,8 +380,12 @@ async function deadline<T>(deps: PageDeps, work: (signal: AbortSignal) => Promis
 
 async function adapterPartials(deps: PageDeps, orgId: string, workspaceId: string, sessionId?: string) {
   await assertCoverage(deps);
-  const result = await deadline(deps, () => deps.adapter!.state.partials({ orgId, workspaceId }, { sessionId, limit: PARTIAL_SESSIONS_CAP }));
+  const lagging = deps.laggingMaxAgeMs !== undefined ? { lagging: { maxAgeMs: deps.laggingMaxAgeMs } } : {};
+  const result = await deadline(deps, () => deps.adapter!.state.partials({ orgId, workspaceId }, { sessionId, limit: PARTIAL_SESSIONS_CAP, ...lagging }));
   if (!result || !Array.isArray(result.sessions) || typeof result.overflow !== "boolean" || result.sessions.some(s => typeof s !== "string" || !s) || result.sessions.length > PARTIAL_SESSIONS_CAP && !result.overflow) throw new SearchIndexError("unavailable", true);
+  // Asked for lagging: a state that did not answer it, or answered it malformed, is no answer (never all-partial-free).
+  if (deps.laggingMaxAgeMs !== undefined && (!Array.isArray(result.lagging) || result.lagging.some(s => typeof s !== "string" || !s) ||
+      result.sessions.length + result.lagging.length > PARTIAL_SESSIONS_CAP && !result.overflow)) throw new SearchIndexError("unavailable", true, "lagging_unanswered");
   return result;
 }
 

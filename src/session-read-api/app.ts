@@ -92,7 +92,7 @@ import { ClickHouseError, type ClickHouseClient } from "../session-pipeline/vend
 import { SearchIndexError } from "@rhc/search-index/contracts.ts";
 import type { SearchServiceBinding } from "../session-pipeline/search-adapter.ts";
 import { CursorError, decodeBackendCursor, decodeCursor, decodeRelevanceCursor, relevanceFingerprint } from "./cursor.ts";
-import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace, readBufferedEventPage, readEventPage, type Liveness } from "./page.ts";
+import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace, partialSessionsState, readBufferedEventPage, readEventPage, type Liveness } from "./page.ts";
 import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
 import { LiveBusy, LiveResync, type LiveTail } from "./live-tail.ts";
@@ -244,6 +244,11 @@ export interface ReadApiDeps {
    */
   analytics?: AnalyticsPort;
   timeoutMs?: number;
+  /**
+   * READ_API_LAGGING_AS_COMPLETE (self-host service only, lambda.ts laggingAsComplete): the max age in ms of a
+   * certified lag-safe complete pass that may answer for a session whose pointers moved since (page.ts PageDeps).
+   */
+  laggingMaxAgeMs?: number;
   /** The Supabase directory (list, activity); absent = those routes answer 501. */
   directory?: Directory;
   /** READ_API_DIRECTORY_WORKSPACES: workspaces the directory routes serve; "*" = all. Absent/empty = none. */
@@ -603,8 +608,11 @@ export interface Continuation {
  * again and carries it; the response also has `X-Sessions-Read-Incomplete: <reason>`.
  */
 export interface SearchIncomplete {
-  reason: "session_partial" | "session_partial_unbounded";
+  /** `lagging` (READ_API_LAGGING_AS_COMPLETE): nothing was left out; `sessions` were answered from a certified older pass. */
+  reason: "session_partial" | "session_partial_unbounded" | "lagging";
   sessions?: string[];
+  /** READ_API_LAGGING_AS_COMPLETE, beside `session_partial`: sessions answered from a certified older pass (not left out). */
+  lagging?: string[];
 }
 
 /** One microsecond below `floorMs`, as an ISO timestamp relayhistory accepts (six fractional digits). */
@@ -833,7 +841,7 @@ export function createReadApi(deps: ReadApiDeps) {
       c.header("Vary", "Origin");
       if (allowed) {
         c.header("Access-Control-Allow-Origin", origin);
-        c.header("Access-Control-Expose-Headers", `X-Correlation-Id, X-Relayhistory-Workspace-Id, X-Sessions-Read-Continuation${deps.searchSkipsPartialSessions === true ? ", X-Sessions-Read-Incomplete" : ""}${deps.messageOrigin === true ? ", X-Sessions-Read-Origin" : ""}${deps.listReadiness === true ? `, ${READY_ONLY_HEADER}` : ""}${deps.sessionPartialRetryable === true ? ", Retry-After" : ""}`);
+        c.header("Access-Control-Expose-Headers", `X-Correlation-Id, X-Relayhistory-Workspace-Id, X-Sessions-Read-Continuation${deps.searchSkipsPartialSessions === true || deps.laggingMaxAgeMs !== undefined ? ", X-Sessions-Read-Incomplete" : ""}${deps.messageOrigin === true ? ", X-Sessions-Read-Origin" : ""}${deps.listReadiness === true ? `, ${READY_ONLY_HEADER}` : ""}${deps.sessionPartialRetryable === true ? ", Retry-After" : ""}`);
       }
       if (c.req.method === "OPTIONS") {
         if (allowed) {
@@ -921,7 +929,8 @@ export function createReadApi(deps: ReadApiDeps) {
     return c.json({ error: { code: "backend_unavailable", message: "read backend unavailable" }, correlationId }, 503);
   };
 
-  const pageDeps = () => ({ ch: deps.ch, adapter: deps.adapter, completeSinceMs: deps.completeSinceMs, liveness: deps.liveness, timeoutMs: deps.timeoutMs, bufferedGate: deps.bufferedSearchGate });
+  const pageDeps = () => ({ ch: deps.ch, adapter: deps.adapter, completeSinceMs: deps.completeSinceMs, liveness: deps.liveness, timeoutMs: deps.timeoutMs, bufferedGate: deps.bufferedSearchGate,
+    ...(deps.laggingMaxAgeMs !== undefined ? { laggingMaxAgeMs: deps.laggingMaxAgeMs } : {}) });
 
   if (deps.operatorErased) app.use("/v1/sessions/:sessionId/*", async (c, next) => {
     // The workspace-wide summary search is a literal sub-path, not a session: never treat "summaries" as a
@@ -964,20 +973,24 @@ export function createReadApi(deps: ReadApiDeps) {
    * Session reads: erased → empty page; history older than the floor → 501;
    * a partial session (`needs_full = 1`) → 501 `session_partial` when
    * pagination starts (no cursor), so the caller reads it from relayhistory.
+   * READ_API_LAGGING_AS_COMPLETE: a session the state lists as lagging is served, and the gate returns the
+   * `incomplete` marker its answer must carry (with X-Sessions-Read-Incomplete), as workspace search does.
    */
   async function sessionGate(
     identity: VerifiedIdentity, sessionId: string, source: string | undefined, continuing: boolean,
     /** The same sessionStart answer when the owner-buffered events branch already asked it (one call per request). */
     known?: Awaited<ReturnType<Liveness["sessionStart"]>>,
-  ): Promise<"empty" | "ok"> {
+  ): Promise<"empty" | "ok" | { incomplete: SearchIncomplete }> {
     const start = known ?? (await deps.liveness.sessionStart(identity.orgId, identity.workspaceId, sessionId, source));
     if (start.pointers > 0 && start.live === 0) return "empty";
     if (deps.completeSinceMs > 0) {
       if (start.createdAtMs === null) throw unsupported("history_floor_unknown_session");
       if (start.createdAtMs < deps.completeSinceMs) throw unsupported("history_floor");
     }
-    if (!continuing && (await partialSessions(pageDeps(), identity.orgId, sessionId, identity.workspaceId)).length > 0) throw unsupported("session_partial");
-    return "ok";
+    if (continuing) return "ok";
+    const partials = await partialSessionsState(pageDeps(), identity.orgId, sessionId, identity.workspaceId);
+    if (partials.sessions.length > 0) throw unsupported("session_partial");
+    return partials.lagging.length > 0 ? { incomplete: { reason: "lagging", sessions: partials.lagging } } : "ok";
   }
 
   /**
@@ -1342,13 +1355,18 @@ export function createReadApi(deps: ReadApiDeps) {
         if (objectCursor) throw cursorTransition();
       }
       if (objectCursor) throw unsupported("canonical_cursor_scope");
-      if ((await sessionGate(identity, sessionId, source, cursor !== undefined, start)) === "empty")
+      const gate = await sessionGate(identity, sessionId, source, cursor !== undefined, start);
+      if (gate === "empty")
         return c.json({ sessionId, events: [], nextCursor: null, correlationId: c.get("correlationId") });
       const page = await gatedPage(
         c,
         { orgId: identity.orgId, workspaceId: identity.workspaceId, sessionId, source, order, limit, maxContent, cursor },
       );
       const events = includeMessageId ? await withMessageIds(identity, sessionId, source, page.events) : page.events;
+      if (gate !== "ok") {
+        skippedPartials(c, gate.incomplete);
+        return c.json({ sessionId, events, nextCursor: page.nextCursor, incomplete: gate.incomplete, correlationId: c.get("correlationId") });
+      }
       return c.json({ sessionId, events, nextCursor: page.nextCursor, correlationId: c.get("correlationId") });
     } catch (error) {
       if (error instanceof CanonicalReadError) return fail(c, unsupported(`message_id_canonical_${error.reason}`, error.details));
@@ -1484,9 +1502,14 @@ export function createReadApi(deps: ReadApiDeps) {
 
       if (sessionId !== undefined) {
         base.limit = clampLimit(single(c, "limit"), EVENTS_DEFAULT_LIMIT, EVENTS_MAX_LIMIT);
-        if ((await sessionGate(identity, sessionId, source, cursor !== undefined && mode === "exact")) === "empty")
+        const gate = await sessionGate(identity, sessionId, source, cursor !== undefined && mode === "exact");
+        if (gate === "empty")
           return c.json({ events: [], nextCursor: null, correlationId: c.get("correlationId") });
         const page = await gatedPage(c, base);
+        if (gate !== "ok") {
+          skippedPartials(c, gate.incomplete);
+          return c.json({ events: page.events, nextCursor: page.nextCursor, incomplete: gate.incomplete, correlationId: c.get("correlationId") });
+        }
         return c.json({ events: page.events, nextCursor: page.nextCursor, correlationId: c.get("correlationId") });
       }
 
@@ -1525,13 +1548,15 @@ export function createReadApi(deps: ReadApiDeps) {
           incomplete = { reason: "session_partial_unbounded" };
         }
         else if (partials.sessions.length > 0) {
-          incomplete = { reason: "session_partial", sessions: partials.sessions };
+          incomplete = { reason: "session_partial", sessions: partials.sessions, ...(partials.lagging ? { lagging: partials.lagging } : {}) };
           base.excludeSessionIds = partials.sessions;
         }
+        else if (partials.lagging) incomplete = { reason: "lagging", sessions: partials.lagging };
       } else if (cursor === undefined || mode === "relevance") {
         const partials = await partialSessionsInWorkspace(pageDeps(), identity.orgId, identity.workspaceId, "refuse");
         if (partials.overflow) throw unsupported("session_partial_unbounded");
         if (partials.sessions.length > 0) throw unsupported("session_partial");
+        if (partials.lagging) incomplete = { reason: "lagging", sessions: partials.lagging };
       }
       const page = await gatedPage(c, base);
       if (belowFloor && page.nextCursor === null) {
@@ -1565,7 +1590,11 @@ export function createReadApi(deps: ReadApiDeps) {
    * check (history floor, backend) carries neither. Counts only, never the session ids.
    */
   function skippedPartials(c: Context, incomplete: SearchIncomplete): void {
-    log({ route: c.req.routePath, reason: `${incomplete.reason}_skipped`, status: 200, ...(incomplete.sessions ? { partial_sessions: incomplete.sessions.length } : {}), excluded_sessions: incomplete.sessions?.length ?? 0, correlation_id: c.get("correlationId") });
+    if (incomplete.reason === "lagging")
+      log({ route: c.req.routePath, reason: "lagging_served", status: 200, lagging_sessions: incomplete.sessions?.length ?? 0, excluded_sessions: 0, correlation_id: c.get("correlationId") });
+    else
+      log({ route: c.req.routePath, reason: `${incomplete.reason}_skipped`, status: 200, ...(incomplete.sessions ? { partial_sessions: incomplete.sessions.length } : {}), excluded_sessions: incomplete.sessions?.length ?? 0,
+        ...(incomplete.lagging ? { lagging_sessions: incomplete.lagging.length } : {}), correlation_id: c.get("correlationId") });
     c.header("X-Sessions-Read-Incomplete", incomplete.reason);
   }
 

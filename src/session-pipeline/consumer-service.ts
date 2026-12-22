@@ -69,8 +69,11 @@ import {
 import { processBatch, type ConsumerDeps, type QueueRecord } from "./consumer.ts";
 import { RECONCILE_BODY_KEY, requeueBody } from "./s3-events.ts";
 import { assertStagedOutputFactsSchema, postgresOutputFactsStore } from "./output-facts-store.ts";
-import { searchIndexLimitsFromEnv, searchIndexStagedForIndex, searchIndexStagedStartup, searchIndexStreamStartup, type SearchIndexDeps } from "./search-index.ts";
+import { defaultDecompress, searchIndexLimitsFromEnv, searchIndexStagedForIndex, searchIndexStagedStartup, searchIndexStreamStartup, type SearchIndexDeps } from "./search-index.ts";
 import { assertStagedReconcileSchema } from "./staged-reconcile.ts";
+import { certifyLagSafe, proveAppend, readSources, type AppendProof, type LagCertifyIo, type LagScope, type PointerSources } from "./lag-certify.ts";
+import { assertLagCertifySchema, type postgresSearchState } from "./postgres-search-state.ts";
+import { streamManifestRecords } from "../session-read-api/canonical-projection.ts";
 import {
   ingestLoginIdentity,
   type IngestLoginIdentityRefusal,
@@ -98,6 +101,8 @@ export type WriterProjectionState = SearchProjectionState & { ensureSchema(owner
  * backs off from 10 s, doubling, to 6 h; the tick's re-send cannot shorten that (a hint never moves a rest earlier).
  */
 export const LARGE_LANE_PACE = { gapMs: 5_000, duty: 1, restMs: 300_000, failureRestMs: 6 * 3_600_000 } as const;
+/** SEARCH_INDEX_LAG_CERTIFY: the certify lane's pacing; a certificate reads only appended chunks. */
+export const CERTIFY_LANE_PACE = { gapMs: 1_000, duty: 2, restMs: 30_000, failureRestMs: 3_600_000 } as const;
 
 /** Attempts past this mark the pending row dead (dead-letter state) instead of retrying it. */
 export const MAX_ATTEMPTS = 24;
@@ -379,8 +384,8 @@ export function writerComposition(backendId: string, fromMs: number, backend: Co
 }
 
 /** The env handed to the search registry: exactly the selection, plus the OpenSearch settings when selected. */
-export function writerSearchEnv(config: { searchBackend: ConsumerSearchBackend; backendId: string }, env: NodeJS.ProcessEnv): Record<string, string | undefined> {
-  const selection = { SEARCH_INDEX_BACKEND: config.searchBackend, [CONSUMER_BACKEND_ID_VAR]: config.backendId };
+export function writerSearchEnv(config: { searchBackend: ConsumerSearchBackend; backendId: string; lagCertify?: boolean }, env: NodeJS.ProcessEnv): Record<string, string | undefined> {
+  const selection = { SEARCH_INDEX_BACKEND: config.searchBackend, [CONSUMER_BACKEND_ID_VAR]: config.backendId, ...(config.lagCertify ? { SEARCH_INDEX_LAG_CERTIFY: "true" } : {}) };
   if (config.searchBackend !== "opensearch") return selection;
   return { ...selection, ...Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith("SEARCH_INDEX_OPENSEARCH_"))) };
 }
@@ -1143,12 +1148,114 @@ export const CONSUMER_WORKER: Pick<WorkerOptions, "service" | "searchBackends" |
   ownLocker: true,
 };
 
+/**
+ * D2 (search-index.ts SearchIndexDeps.lagComplete): the pointers moved under a pass that completed for what it read.
+ * Proves, in the pass's transaction, that they only appended plain inserts since (lag-certify.ts proveAppend), then
+ * records the pass complete at the read epoch and certified for the current one (postgres-search-state.ts
+ * recordLagged, guarded on the epoch and pointers it proved). Anything else: false, and the pass is incomplete as before.
+ */
+/** D2's proof read budget, inside the pass's transaction (the certify lane, outside any, has LAG_CERTIFY_MAX_READ_MS). */
+export const LAG_COMPLETE_MAX_READ_MS = 10_000;
+
+export function lagCompleteFor(
+  recordLagged: NonNullable<ReturnType<typeof postgresSearchState>["recordLagged"]>,
+  io: Pick<LagCertifyIo, "manifest" | "records" | "maxNewBytes" | "maxReadMs" | "now">,
+): NonNullable<SearchIndexDeps["lagComplete"]> {
+  return async (tx, pass) => {
+    // In the pass's transaction: the proof itself never throws (proveAppend fails closed); the reads around it are SQL
+    // on this transaction, whose failure is the pass's own.
+    const now = await lagSides(tx, pass.scope, pass.canonicalId);
+    if (!(BigInt(now.epoch) > BigInt(pass.readEpoch))) return false;
+    // Two reads collapsing onto one pointer key is no map of what the pass read: no proof (siblings_changed).
+    const read = readSources(pass.read);
+    const proof: AppendProof = read ? await proveAppend(pass.scope, { canonicalId: pass.canonicalId, sources: read }, { canonicalId: pass.canonicalId, sources: now.sources }, io)
+      : { ok: false, reason: "siblings_changed" };
+    // Ids and codes only.
+    const ids = { org_id: pass.scope.orgId, workspace_id: pass.scope.workspaceId, harness: pass.scope.harness, session_id: pass.scope.sessionId };
+    if (!proof.ok) { log.info("search index lag complete refused", { stage: "search-index", ...ids, reason: proof.reason }); return false; }
+    if (!read) return false;
+    const written = await recordLagged(tx, pass.scope, { revision: pass.revision, rows: pass.rows, at: pass.at, canonicalSessionId: pass.canonicalId },
+      { epoch: pass.readEpoch, sources: read }, { epoch: now.epoch, sources: now.sources });
+    log.info(written ? "search index lag complete" : "search index lag complete refused",
+      { stage: "search-index", ...ids, epoch: now.epoch, ...(written ? { chunk_count: proof.newChunks, count: proof.records } : { reason: "epoch_moved" }) });
+    return written;
+  };
+}
+
+/**
+ * The live pointers of a canonical session and its directory epoch, in ONE statement, so a pointer change shows in
+ * both or in neither. Keyed by pointer identity (manifest key, lag-certify.ts PointerSources), never by machine: one
+ * machine can hold several live pointers of one canonical session. It fails closed (empty sources, which no proof
+ * accepts: siblings_changed) when a pointer has no digest, when two pointers would collapse onto one key, or when
+ * the directory row is missing or soft-deleted (as writeDirectoryEvents' live CTE requires d.deleted_at IS NULL).
+ */
+export async function lagSides(q: Pick<SqlExecutor, "query">, scope: { orgId: string; workspaceId: string; harness: string }, canonicalId: string): Promise<{ epoch: string; sources: PointerSources }> {
+  const { rows } = await q.query<{ manifest_key: string; sha: string | null; epoch: string; live: boolean }>(
+    `SELECT p.manifest_key, encode(p.content_sha256,'hex') AS sha,
+            coalesce(d.event_projection_epoch, 0)::text AS epoch, (d.session_id IS NOT NULL AND d.deleted_at IS NULL) AS live
+       FROM sessions.session_index p
+       LEFT JOIN sessions.session_directory d ON d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id=$4
+      WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL`,
+    [scope.orgId, scope.workspaceId, scope.harness, canonicalId]);
+  const sources: PointerSources = {};
+  for (const r of rows) if (r.sha) sources[r.manifest_key] = [r.manifest_key, r.sha];
+  const proved = rows.every((r) => r.sha && r.live) && Object.keys(sources).length === rows.length;
+  return { epoch: rows[0]?.epoch ?? "0", sources: proved ? sources : {} };
+}
+
+/**
+ * SEARCH_INDEX_LAG_CERTIFY: lag-certify.ts's reads and write against HoopDb and the object store. The snapshot reads
+ * the live pointers and the directory epoch in ONE statement, so a pointer change either shows in both or in neither;
+ * the certificate's UPDATE then lands only while that epoch is current.
+ */
+export function lagCertifyIo(
+  db: SqlExecutor,
+  state: Required<Pick<ReturnType<typeof postgresSearchState>, "lastComplete" | "certify">>,
+  tenant: TenantRunner,
+  deps: { reader: SearchIndexDeps["reader"]; store: SearchIndexDeps["store"]; prefixFor: (orgId: string) => string; maximum?: number; maxNewBytes?: number },
+): LagCertifyIo {
+  return {
+    async snapshot(manifestKey) {
+      const head = await db.query<{ org_id: string; workspace_id: string; harness: string; session_id: string; canonical: string }>(
+        `SELECT org_id, workspace_id, harness, session_id, coalesce(canonical_session_id, session_id) AS canonical
+           FROM sessions.session_index WHERE manifest_key=$1 AND deleted_at IS NULL LIMIT 1`, [manifestKey]);
+      const h = head.rows[0];
+      if (!h) return null;
+      const scope: LagScope = { orgId: h.org_id, workspaceId: h.workspace_id, harness: h.harness, sessionId: h.session_id };
+      const now = await lagSides(db, scope, h.canonical);
+      const last = await tenant(h.org_id, h.workspace_id, (tx) => state.lastComplete(tx, scope));
+      return { scope, canonicalId: h.canonical, epoch: now.epoch, sources: now.sources, last };
+    },
+    async manifest(key) { return (await deps.reader.read(key))?.manifest ?? null; },
+    records(manifest, chunks, scope) {
+      return streamManifestRecords({ ...manifest, raw: { ...manifest.raw, chunks } }, deps.store, deps.prefixFor(scope.orgId), defaultDecompress,
+        Number.POSITIVE_INFINITY, deps.maximum);
+    },
+    certify: (scope, lastEpoch, epoch, sources) => tenant(scope.orgId, scope.workspaceId, (tx) => state.certify(tx, scope, lastEpoch, epoch, sources)),
+    ...(deps.maxNewBytes !== undefined ? { maxNewBytes: deps.maxNewBytes } : {}),
+  };
+}
+
+/**
+ * SEARCH_INDEX_LAG_CERTIFY at startup: true when the certify lane and D2 run (the search lanes active, no output
+ * facts). The writer's search state gets the flag whenever it is set (writerSearchEnv, composed before streaming is
+ * settled), so its record() writes the lag-safe columns even while certification is inactive: the schema check runs
+ * whenever the flag is set, active or not, so a missing bootstrap refuses startup instead of failing every pass.
+ */
+export async function lagCertifyStartup(db: Pick<SqlExecutor, "query">, config: { lagCertify: boolean; outputFacts: boolean }, lanes: boolean, schema: string): Promise<boolean> {
+  if (!config.lagCertify) return false;
+  await assertLagCertifySchema(db, schema);
+  return lanes && !config.outputFacts;
+}
+
 /** What composeSearchLanes builds: the manifest-advance lanes, and the search deps and handoff the scheduled tick uses. */
 export interface SearchLanes {
   pointerLane: AdvanceLane;
   searchLane: AdvanceLane;
   /** CONSUMER_SEARCH_LANES only. */
   largeLane?: AdvanceLane;
+  /** SEARCH_INDEX_LAG_CERTIFY only. */
+  certifyLane?: AdvanceLane;
   /** The search deps for every pass outside the large-scope lane. */
   fitted: SearchIndexDeps;
   handoff: Pick<ConsumerDeps, "largeHandoff">;
@@ -1173,10 +1280,13 @@ export interface SearchLanes {
  * processBatch).
  */
 export function composeSearchLanes(
-  deps: { pointer: PointerDeps; search: SearchIndexDeps; lanes: boolean },
+  deps: { pointer: PointerDeps; search: SearchIndexDeps; lanes: boolean; certify?: (key: string) => Promise<void> },
   run: typeof processBatch = processBatch,
 ): SearchLanes {
   const { pointer, search, lanes } = deps;
+  // SEARCH_INDEX_LAG_CERTIFY: every scope handed to the large lane is first certified (lag-certify.ts) in its own lane,
+  // seconds against the large pass's minutes, so it reads as lagging rather than vanishing while it waits.
+  const certifyLane = lanes && deps.certify ? new AdvanceLane(deps.certify, CERTIFY_LANE_PACE) : undefined;
   const pass = async (key: string, consumer: Omit<ConsumerDeps, "requeue">, retry?: (key: string) => void) => {
     const requeue = retry ? async (k: string) => { retry(k); } : async () => {};
     const result = await run([{ messageId: "advance", body: reconcileBody(key) }], { ...consumer, requeue });
@@ -1186,12 +1296,13 @@ export function composeSearchLanes(
     ? new AdvanceLane((key) => pass(key, { pointer, search }, (k) => largeLane!.hint(k)), LARGE_LANE_PACE)
     : undefined;
   const fitted: SearchIndexDeps = lanes ? { ...search, streamSlot: { used: true } } : search;
-  const handoff: Pick<ConsumerDeps, "largeHandoff"> = largeLane ? { largeHandoff: (key) => largeLane.hint(key) } : {};
-  const busy = largeLane ? (key: string) => largeLane.hint(key) : undefined;
+  const toLarge = largeLane ? (key: string) => { certifyLane?.hint(key); largeLane.hint(key); } : undefined;
+  const handoff: Pick<ConsumerDeps, "largeHandoff"> = toLarge ? { largeHandoff: toLarge } : {};
+  const busy = toLarge;
   const searchLane: AdvanceLane = new AdvanceLane((key) => pass(key, { pointer, search: fitted, ...handoff }, busy),
     { gapMs: 1_000, duty: 10, restMs: 60_000 });
   const pointerLane = new AdvanceLane(async (key) => { await pass(key, { pointer }); searchLane.hint(key); }, { gapMs: 250, duty: 4, restMs: 5_000 });
-  return { pointerLane, searchLane, ...(largeLane ? { largeLane } : {}), fitted, handoff, ...(busy ? { busy } : {}) };
+  return { pointerLane, searchLane, ...(largeLane ? { largeLane } : {}), ...(certifyLane ? { certifyLane } : {}), fitted, handoff, ...(busy ? { busy } : {}) };
 }
 
 /**
@@ -1324,6 +1435,30 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
     // Default off; on, a sessionless per-origin bucket key (h=_none/s=_origin) is ignored before any lookup.
     ...(config.pointerSkipOriginBucket ? { skipOriginBucket: true as const } : {}),
   };
+  // CONSUMER_SEARCH_LANES needs streaming on: without it no scope streams, so there is nothing to split.
+  const lanes = config.searchLanes && searchStream !== undefined;
+  // SEARCH_INDEX_LAG_CERTIFY (lag-certify.ts): the certify lane beside the large one, and D2 (search-index.ts
+  // lagComplete) in every pass. Never with output facts: their state is not part of the proof.
+  let certify: ((key: string) => Promise<void>) | undefined;
+  let lagComplete: SearchIndexDeps["lagComplete"];
+  if (await lagCertifyStartup(db, config, lanes, env.SEARCH_INDEX_POSTGRES_SCHEMA || "search_index")) {
+    const state = binding.state as ReturnType<typeof postgresSearchState>;
+    if (typeof state.lastComplete !== "function" || typeof state.certify !== "function" || typeof state.recordLagged !== "function")
+      throw new Error("pipeline consumer: SEARCH_INDEX_LAG_CERTIFY needs the Postgres search state");
+    const recordLagged = state.recordLagged.bind(state);
+    const io = lagCertifyIo(db, { lastComplete: state.lastComplete.bind(state), certify: state.certify.bind(state) }, tenantRunner,
+      { reader, store: raw.store, prefixFor: (orgId) => `${config.keyPrefix}/${orgId}`, maximum });
+    certify = async (key) => {
+      const out = await certifyLagSafe(key, io);
+      // Ids and codes only.
+      const ids = out.scope ? { org_id: out.scope.orgId, workspace_id: out.scope.workspaceId, harness: out.scope.harness, session_id: out.scope.sessionId } : {};
+      if (out.status === "certified") log.info("search index lag certified", { stage: "search-index", ...ids, epoch: out.epoch, manifests: out.manifests, chunk_count: out.newChunks, count: out.records });
+      else log.info("search index lag not certified", { stage: "search-index", ...ids, reason: out.status === "refused" ? out.reason : out.status });
+    };
+    // Inside the pass's open transaction: a tighter read budget than the certify lane's, well under the
+    // keepalive the streamed reader needs against idle-in-transaction timeouts (search-index.ts streamKeepaliveMs).
+    lagComplete = lagCompleteFor(recordLagged, { ...io, maxReadMs: LAG_COMPLETE_MAX_READ_MS });
+  } else if (config.lagCertify) log.info("pipeline consumer lag certification inactive: needs the search lanes active and no output facts", {});
   const search: ConsumerDeps["search"] = {
     transact: (work) => transaction(db, (tx) => writerSql.run(tx, () => work(tx))),
     reader,
@@ -1338,21 +1473,21 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
     ...(config.outputFacts && advisorTriggersEnabled(env) ? { markAdvisorDirty: postgresAdvisorDirtyMarker(config.secret.hoopdb_url, tls) } : {}),
     ...(config.originLabels ? { originLabels: true as const } : {}),
     ...(config.searchPreRead ? { preRead: true as const } : {}),
+    ...(lagComplete ? { lagComplete } : {}),
   };
 
   // Sessions ingest has just stored (shared/manifest-advance.ts), indexed now instead of at the next tick. The
   // pointer is cheap and makes a new session readable and live; the search pass re-reads the session, so it is
   // paced by its own cost. A failed or busy pass is left to the tick, which owns retries and dead letters; with
   // CONSUMER_SEARCH_LANES (composeSearchLanes) a busy one goes to the large-scope lane instead.
-  const lanes = config.searchLanes && search.stream !== undefined;
   if (config.searchLanes && !lanes) log.info("pipeline consumer search lanes inactive: streaming is off, so every scope is indexed where it is found", {});
-  const { pointerLane, searchLane, largeLane, fitted, handoff, busy } = composeSearchLanes({ pointer, search, lanes });
+  const { pointerLane, searchLane, largeLane, certifyLane, fitted, handoff, busy } = composeSearchLanes({ pointer, search, lanes, ...(certify ? { certify } : {}) });
   const advances = listenManifestAdvanced({ connectionString: postgresConnectionString(config.secret.hoopdb_url), ssl: tls, application_name: "96bulls-manifest-advance" },
     new HintSeal(raw.store, config.keyPrefix),
     (key) => { if (key.startsWith(`${config.keyPrefix}/`)) pointerLane.hint(key); });
   // Bounded: a pass cut off by the exit rolls back, and the next tick runs it again.
   const stopAdvances = () => Promise.race([
-    Promise.all([advances.close(), pointerLane.close(), searchLane.close(), largeLane?.close()]), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
+    Promise.all([advances.close(), pointerLane.close(), searchLane.close(), largeLane?.close(), certifyLane?.close()]), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
 
   let lastRun = 0;
   let consecutiveFailures = 0;
