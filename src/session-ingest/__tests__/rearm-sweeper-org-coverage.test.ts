@@ -80,6 +80,29 @@ function failingFor(store: ObjectStore, org: string): PagedEraser {
 }
 
 /** The store with listings cut into pages of `size` keys (the scratch store returns everything at once). */
+/**
+ * Pages of `size` keys in key order, each continuing strictly after the previous page's last key, as an S3
+ * continuation token does: keys the sweep writes or deletes behind the cursor never reappear on a later page.
+ */
+function keyPaged(store: ObjectStore, size: number): ObjectStore {
+  return new Proxy(store, {
+    get(target, prop) {
+      if (prop === "list") {
+        return async (prefix: Parameters<ObjectStore["list"]>[0], cursor?: string) => {
+          const all: Awaited<ReturnType<ObjectStore["list"]>>["items"] = [];
+          let c: string | undefined;
+          do { const page = await target.list(prefix, c); all.push(...page.items); c = page.nextCursor; } while (c);
+          all.sort((a, b) => (String(a.key) < String(b.key) ? -1 : String(a.key) > String(b.key) ? 1 : 0));
+          const rest = cursor === undefined ? all : all.filter((i) => String(i.key) > cursor);
+          const items = rest.slice(0, size);
+          return { items, ...(rest.length > size ? { nextCursor: String(items[items.length - 1]!.key) } : {}) };
+        };
+      }
+      const v = Reflect.get(target, prop);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+}
 function paged(store: ObjectStore, size: number): ObjectStore {
   return new Proxy(store, {
     get(target, prop) {
@@ -120,6 +143,24 @@ describe("re-arm sweeper per-org coverage", () => {
     expect(r.orgCoverage[1]!.startedAtMs).toBeGreaterThanOrEqual(r.orgCoverage[0]!.startedAtMs);
     expect(r.orgCoverage[2]!.startedAtMs).toBeGreaterThanOrEqual(r.orgCoverage[1]!.startedAtMs);
   }, SLOW);
+
+  test("every page size covers every org, including an org whose last key ends a page", async () => {
+    // Before the fix an org whose range ended exactly at a page boundary stayed open and was dropped when the next
+    // page began with another org: no receipt, so marker-dry could never prove it.
+    const store = fresh();
+    for (const org of [ORG_A, ORG_B, ORG_C]) await rearmed(store, tenant(org), "b1");
+    const total = (await allKeys(store, `${ROOT}/.admission-inbox`)).length;
+    expect(total).toBeGreaterThan(3);
+    for (let size = 1; size <= total + 1; size++) {
+      // Each size sweeps a fresh copy: the first sweep erases, so reuse would change the key layout.
+      const copy = fresh();
+      for (const org of [ORG_A, ORG_B, ORG_C]) await rearmed(copy, tenant(org), "b1");
+      const r = await sweepRearmMarkers({ store: keyPaged(copy, size), eraser: storeEraser(copy) }, { keyRoot: ROOT, bucket: "transcripts", now: clock() });
+      expect(r.complete, `page size ${size}`).toBe(true);
+      expect(r.orgCoverage.map((c) => c.org), `page size ${size}`).toEqual([ORG_A, ORG_B, ORG_C]);
+      for (const c of r.orgCoverage) expect(c.finishedAtMs, `page size ${size}`).toBeGreaterThanOrEqual(c.startedAtMs);
+    }
+  }, SLOW * 4);
 
   test("with the flag on: each covered org gets its own receipt, which the reader accepts; the pass line has counts only", async () => {
     const store = fresh();

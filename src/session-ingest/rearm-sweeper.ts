@@ -565,6 +565,14 @@ export async function sweepRearmMarkers(deps: { store: ObjectStore; eraser: Page
           }
           seenOrg = true;
         }
+        // The org left open by the previous full page: if this page starts with another org, its range ended exactly
+        // at that page's end. Every one of its markers finished before this listing request, so it closes here.
+        // Without this, an org whose last key is the last key of a page was never covered.
+        if (open !== null && pageOrgs.length > 0 && pageOrgs[0] !== (open as OpenOrg).org) {
+          const ended = (open as OpenOrg).org;
+          close(requestedAtMs);
+          perOrg.delete(ended);
+        }
       }
       const markers = page.items.map((i) => String(i.key))
         .filter((k) => k.startsWith(`${prefix}/`) && parseRearmKey(opts.keyRoot, k) !== null && (afterKey === undefined || byteAfter(k, afterKey)));
