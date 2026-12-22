@@ -27,6 +27,9 @@
  * (`start_moved`), not acted on. Only `enforce` writes verdicts or holds; `report` judges read-only and logs.
  * Relay turns (TURN_ORIGIN_ID) are not captured sessions and are never judged; records with no session ride along.
  *
+ * Verdicts and holds are session data: deliver writes them under its session-write guard (`withSessionWrites`, the
+ * operator erase fence), as it writes transcripts, so an erase that is running or already recorded refuses them.
+ *
  * Layout (capture-policy-layout.ts), inside the organization's own prefix (removing that prefix removes it with
  * everything else): a session erase (selfhost-eraser.ts) removes the session's directory under every user, and a user
  * erase (user-erase.ts) the user's directory. Every object also names its source and session and is checked on read.
@@ -44,6 +47,7 @@ import { CAPTURE_POLICY_LAYOUT, capturePolicySessionDir, HOLD_DIR, VERDICT_DIR }
 import type { LedgerTenant } from "./ledger.ts";
 import { fitForScrub } from "./oversize.ts";
 import { TURN_ORIGIN_ID } from "./turns.ts";
+import { SHEPHERD_ORIGIN } from "./shepherd-request.ts";
 import { AdmissionRefused, assertNoLaterPrivacyControl, witnessPrivacyJournal } from "./async-admission.ts";
 import { DELIVERY_KINDS, DeliveryError } from "./vendor/delivery/delivery-contracts.ts";
 import { digest, type PreparedDelivery, type PreparedDeliveryRecord } from "./vendor/delivery/prepare.ts";
@@ -105,6 +109,14 @@ export interface CapturePolicyGate {
   sinceMs?: number;
   release: (tenant: LedgerTenant, prepared: PreparedDelivery, privacyGate: () => Promise<void>) => Promise<void>;
 }
+
+/**
+ * The deliver flags a released hold is stored with beyond the caller's deps: a hold of a shepherd batch keeps the
+ * shepherd log-mode guard (deliver.ts `guardLog`) its original delivery is written with, so a release never claims or
+ * commits into a stream in log mode. Decided by the hold's own origin, since a sweep releases other batches' holds.
+ */
+export const releaseFlags = (released: Pick<PreparedDelivery, "originId">): { guardLog?: true } =>
+  released.originId === SHEPHERD_ORIGIN ? { guardLog: true } : {};
 
 /** Whether this gate holds and writes verdicts (it judges at all only with a since). */
 export const enforcing = (gate: CapturePolicyGate | undefined): gate is CapturePolicyGate & { sinceMs: number } =>
@@ -184,6 +196,14 @@ function claimedStarts(records: readonly Pick<PreparedDeliveryRecord, "kind" | "
   return named;
 }
 
+/**
+ * Runs `work` (the writes of a verdict or a hold) under the delivery's session-write guard (deliver.ts
+ * `withSessionWrites`, the operator erase fence) for exactly the sessions it writes, so an erase that is running or
+ * already recorded refuses them as it refuses the batch's transcript writes, and a verdict or hold never recreates
+ * an erased session's data. Absent: no guard is configured.
+ */
+export type SessionWrites = <T>(sessions: [string, string][], work: () => Promise<T>) => Promise<T>;
+
 export interface CapturePolicyJudgement {
   /** Pair keys (deliver.ts `pair`) whose records are acknowledged and not stored. */
   withheld: Set<string>;
@@ -198,9 +218,10 @@ const EMPTY = (): CapturePolicyJudgement => ({ withheld: new Set(), held: new Ma
 /**
  * The verdict for every session the batch names, except `skip` (sessions the deletion fence drops anyway). Report
  * mode reads and writes nothing (no store call, so it costs nothing on a deployment that only watches) and returns
- * an empty judgement; it logs, by the starts the batch itself carries, what enforce would decide.
+ * an empty judgement; it logs, by the starts the batch itself carries, what enforce would decide. The verdicts it
+ * decides are written under `guard`.
  */
-export async function judgeBatch(gate: CapturePolicyGate, tenant: LedgerTenant, prepared: Pick<PreparedDelivery, "originId" | "records">, skip: ReadonlySet<string>): Promise<CapturePolicyJudgement> {
+export async function judgeBatch(gate: CapturePolicyGate, tenant: LedgerTenant, prepared: Pick<PreparedDelivery, "originId" | "records">, skip: ReadonlySet<string>, guard?: SessionWrites): Promise<CapturePolicyJudgement> {
   const out = EMPTY();
   const since = gate.sinceMs;
   if (since === undefined || prepared.originId === TURN_ORIGIN_ID) return out;
@@ -217,24 +238,33 @@ export async function judgeBatch(gate: CapturePolicyGate, tenant: LedgerTenant, 
     flush();
     return out;
   }
+  // Read every verdict first; the verdicts this batch decides are then written together, under the session-write guard.
+  const decide: [string, { source: string; sessionId: string; startMs: number }][] = [];
   for (const [k, s] of claimedStarts(prepared.records)) {
     if (skip.has(k)) continue;
-    let verdict = await readVerdict(rt, tenant, s.source, s.sessionId, since);
+    const verdict = await readVerdict(rt, tenant, s.source, s.sessionId, since);
     if (verdict) {
       if (verdict === "new" && s.startMs !== undefined && s.startMs < since) count("start_moved");
       count(verdict === "new" ? "new" : "withheld");
+      if (verdict === "withheld") out.withheld.add(k);
     } else if (s.startMs !== undefined) {
-      const w = await writeVerdict(rt, tenant, s.source, s.sessionId, since, s.startMs >= since ? "new" : "withheld", s.startMs);
-      verdict = w.verdict;
-      // Only the writer settles holds of batches before it; a hold written after its listing settles itself (writeHolds).
-      if (w.written) out.settle.set(k, { ...s, verdict });
-      count(verdict === "new" ? "new" : "session_predates");
+      decide.push([k, { source: s.source, sessionId: s.sessionId, startMs: s.startMs }]);
     } else {
       count("start_unknown");
       out.held.set(k, s);
-      continue;
     }
-    if (verdict === "withheld") out.withheld.add(k);
+  }
+  if (decide.length) {
+    const writeAll = async () => {
+      for (const [k, s] of decide) {
+        const w = await writeVerdict(rt, tenant, s.source, s.sessionId, since, s.startMs >= since ? "new" : "withheld", s.startMs);
+        // Only the writer settles holds of batches before it; a hold written after its listing settles itself (writeHolds).
+        if (w.written) out.settle.set(k, { ...s, verdict: w.verdict });
+        count(w.verdict === "new" ? "new" : "session_predates");
+        if (w.verdict === "withheld") out.withheld.add(k);
+      }
+    };
+    await (guard ? guard(decide.map(([, s]) => [s.source, s.sessionId] as [string, string]), writeAll) : writeAll());
   }
   flush();
   return out;
@@ -296,14 +326,25 @@ function decodeHold(bytes: Uint8Array): { header: HoldHeader; records: PreparedD
 
 /**
  * Write the held sessions' records of this batch, one object per session (content-addressed by origin and batch, so a
- * retried batch writes the same key). Called before the commit: a failure fails the delivery, which is retried.
+ * retried batch writes the same key), under `guard`. Called before the commit: a failure fails the delivery, which is
+ * retried; a refusal by the guard (an erased session) refuses it.
  */
-export async function writeHolds(gate: CapturePolicyGate, tenant: LedgerTenant, prepared: PreparedDelivery, judgement: CapturePolicyJudgement, records: readonly PreparedDeliveryRecord[], journalSeq: number): Promise<number> {
-  const rt = gate.runtime;
-  let written = 0;
+export async function writeHolds(gate: CapturePolicyGate, tenant: LedgerTenant, prepared: PreparedDelivery, judgement: CapturePolicyJudgement, records: readonly PreparedDeliveryRecord[], journalSeq: number, guard?: SessionWrites): Promise<number> {
+  const work: [string, { source: string; sessionId: string }, PreparedDeliveryRecord[]][] = [];
   for (const [k, s] of judgement.held) {
     const mine = records.filter((r) => typeof r.session_id === "string" && pairKey(r.source, r.session_id) === k);
-    if (mine.length === 0) continue;
+    if (mine.length) work.push([k, s, mine]);
+  }
+  if (work.length === 0) return 0;
+  const writeAll = () => writeHeld(gate, tenant, prepared, judgement, work, journalSeq);
+  return guard ? guard(work.map(([, s]) => [s.source, s.sessionId] as [string, string]), writeAll) : writeAll();
+}
+
+async function writeHeld(gate: CapturePolicyGate, tenant: LedgerTenant, prepared: PreparedDelivery, judgement: CapturePolicyJudgement,
+  work: [string, { source: string; sessionId: string }, PreparedDeliveryRecord[]][], journalSeq: number): Promise<number> {
+  const rt = gate.runtime;
+  let written = 0;
+  for (const [k, s, mine] of work) {
     const header: HoldHeader = { v: 1, kind: HOLD_KIND, tenant: { orgId: tenant.orgId, workspaceId: tenant.workspaceId, userId: tenant.userId },
       originId: prepared.originId, batchId: prepared.batchId, source: s.source, sessionId: s.sessionId, heldAtMs: rt.nowMs(), journalSeq,
       records: mine.map((r) => [r.record_id, r.revision_id, r.revision, r.digest, r.kind, r.operation]) };

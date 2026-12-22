@@ -10,8 +10,10 @@ import { createHash } from "node:crypto";
 import { objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
 import { sanitizeLogField } from "../../shared/log.ts";
 import { ADMISSION_ACCEPT_VALUE, beginPrivacyControl, decodeInbox, encodeInbox, enqueueAdmission, enqueueShepherdAdmission, inboxKey, settlePrivacyControl, type AdmissionMessage } from "../async-admission.ts";
-import { admitMessage } from "../admission-consumer.ts";
+import { admitMessage, consumerGate } from "../admission-consumer.ts";
+import { s3EraseFenceGuard, writeSessionEraseTombstones } from "../s3-erase-fence.ts";
 import { SHEPHERD_ORIGIN } from "../shepherd-request.ts";
+import type { SessionWriteGuard } from "../../session-erase/runtime.ts";
 import { createIngestApp, SYNC_SCOPE } from "../app.ts";
 import { CapturePolicyUnresolved, relaycontrolCapturePolicyResolver } from "../capture-policy-resolve.ts";
 import { prepareDelivery } from "../vendor/delivery/prepare.ts";
@@ -504,5 +506,97 @@ describe("a shepherd queued upload carries the edge's verdict, pinned to the fir
     expect(asked).toBe(0);
     expect(await stored(store)).not.toContain("shepherd-said");
     expect(await holds(store)).toHaveLength(1);
+  });
+});
+
+describe("verdicts and holds are written under the session-write guard (the operator erase fence)", () => {
+  /** The S3 erase fence (s3-erase-fence.ts) as deliver's withSessionWrites, and an operator erase of one session. */
+  function fenced() {
+    const t = setup();
+    const guarded: [string, string][][] = [];
+    const fence = s3EraseFenceGuard(t.store, "96bulls");
+    const withSessionWrites: SessionWriteGuard = (tenant, sessions, work) => { guarded.push([...sessions]); return fence(tenant, sessions, work); };
+    const erase = async (sessionId: string) => {
+      await writeSessionEraseTombstones(t.store, "96bulls", { orgId: TENANT.orgId, workspaceId: TENANT.workspaceId, source: "claude", sessionId }, SINCE);
+      // The eraser removes the session's verdicts and holds (selfhost-eraser.ts, by these patterns).
+      const patterns = capturePolicySessionPatterns("96bulls", TENANT.orgId, TENANT.workspaceId, "claude", sessionId);
+      for (const key of [...await holds(t.store), ...await verdicts(t.store)])
+        if (patterns.some((p) => key.startsWith(p.prefix) && p.match.test(key))) await t.store.delete(objectKey(key));
+    };
+    let n = 0;
+    /** One batch whose session is erased after its claim and before its writes (the race), from admissionGate. */
+    const racing = async (records: HistoryExportRecord[], erased: string[]) =>
+      deliverBatch({ ...t.deps, withSessionWrites, capturePolicy: t.gate(), admissionGate: async () => { for (const s of erased) await erase(s); } },
+        TENANT, await batch(records, { batch_id: `race-${++n}` }));
+    return { ...t, guarded, withSessionWrites, erase, racing };
+  }
+  const forSession = (keys: string[], sessionId: string) => keys.filter((k) => k.includes(`/s=${sessionHash("claude", sessionId)}/`));
+
+  test("a held-only batch racing an erase: refused, and no held payload exists after the erase", async () => {
+    const { store, racing } = fenced();
+    await expect(racing([event("h", "x1"), event("h", "x2")], ["h"])).rejects.toMatchObject({ code: "operator_session_erased", status: 409 });
+    expect(await holds(store)).toEqual([]);
+    expect(await verdicts(store)).toEqual([]);
+    expect(await stored(store)).toBe("");
+  });
+
+  test("a withheld-only batch racing an erase: refused, and no verdict exists after the erase", async () => {
+    const { store, racing } = fenced();
+    await expect(racing([sessionRow("w", SINCE - DAY), event("w", "x")], ["w"])).rejects.toMatchObject({ code: "operator_session_erased", status: 409 });
+    expect(await verdicts(store)).toEqual([]);
+    expect(await holds(store)).toEqual([]);
+  });
+
+  test("a mixed batch racing an erase of its held session: refused whole, as the guard refuses a batch carrying an erased session", async () => {
+    const { store, racing } = fenced();
+    await expect(racing([event("h", "held"), sessionRow("k", SINCE + 1), event("k", "kept")], ["h"])).rejects.toMatchObject({ code: "operator_session_erased", status: 409 });
+    expect(forSession(await holds(store), "h")).toEqual([]);
+    expect(forSession(await verdicts(store), "h")).toEqual([]);
+    // Nothing of the batch is stored; the kept session's verdict stands (it was not erased), so a resend stores it.
+    expect(await stored(store)).toBe("");
+  });
+
+  test("a mixed batch racing an erase of its kept session: refused, no verdict of the erased session and no hold", async () => {
+    const { store, racing } = fenced();
+    await expect(racing([event("h", "held"), sessionRow("k", SINCE + 1), event("k", "kept")], ["k"])).rejects.toMatchObject({ code: "operator_session_erased", status: 409 });
+    expect(forSession(await verdicts(store), "k")).toEqual([]);
+    expect(await holds(store)).toEqual([]);
+    expect(await stored(store)).toBe("");
+  });
+
+  test("with no erase, the guard sees the verdict, hold and kept writes, and the batch stores as before", async () => {
+    const { store, deps, gate, guarded, withSessionWrites } = fenced();
+    const r = await deliverBatch({ ...deps, withSessionWrites, capturePolicy: gate() }, TENANT, await batch([event("h", "held"), sessionRow("k", SINCE + 1), event("k", "kept")]));
+    expect(r.outcome).toBe("accepted");
+    expect(guarded).toEqual([[["claude", "k"]], [["claude", "h"]], [["claude", "k"]]]);
+    expect(await holds(store)).toHaveLength(1);
+    expect(await stored(store)).toContain("said-kept");
+  });
+
+  test("a released hold is written under the guard, with the shepherd log-mode guard its origin's writes carry", async () => {
+    const { store, runtime, withSessionWrites, guarded } = fenced();
+    const claims: { batchId: string; guardLog?: true }[] = [];
+    const commits: { batchId: string; guardLog?: true }[] = [];
+    class SpyLedger extends MemoryLedger {
+      override async claim(input: Parameters<MemoryLedger["claim"]>[0], guardLog?: true) { claims.push({ batchId: input.batchId, ...(guardLog ? { guardLog } : {}) }); return super.claim(input); }
+      override async commit(input: Parameters<MemoryLedger["commit"]>[0], guardLog?: true) { commits.push({ batchId: input.batchId, ...(guardLog ? { guardLog } : {}) }); return super.commit(input); }
+    }
+    const deliver: DeliverDeps = { ledger: new SpyLedger(), target: { store, keyRoot: "96bulls", sleep: noSleep }, withSessionWrites };
+    const gate = consumerGate({ runtime, mode: "enforce" }, { sinceMs: SINCE }, deliver);
+    const shepherdish = (id: string, extra: Partial<HistoryExportRecord> = {}) => record({ record_id: id, origin_id: SHEPHERD_ORIGIN, session_id: "s", payload: { text: `said-${id}` }, ...extra });
+    // The shepherd delivery itself carries guardLog (app.ts, admission-consumer.ts); its records are held.
+    await deliverBatch({ ...deliver, guardLog: true, capturePolicy: gate }, TENANT, await batch([shepherdish("early")], { origin_id: SHEPHERD_ORIGIN, batch_id: "shep-1" }));
+    expect(await holds(store)).toHaveLength(1);
+    expect(claims.at(-1)).toEqual({ batchId: "shep-1", guardLog: true });
+    // The start arrives (in a later batch of the same origin, without guardLog): the hold is released through the consumer's gate.
+    guarded.length = 0;
+    await deliverBatch({ ...deliver, capturePolicy: gate }, TENANT, await batch([shepherdish("row", { kind: "session", payload: { session_id: "s", source: "claude", first_activity_ms: SINCE + 1 } })], { origin_id: SHEPHERD_ORIGIN, batch_id: "shep-2" }));
+    expect(await holds(store)).toHaveLength(0);
+    expect(await stored(store)).toContain("said-early");
+    const release = claims.find((c) => c.batchId.startsWith("cph_"));
+    expect(release).toEqual({ batchId: release!.batchId, guardLog: true });
+    expect(commits.find((c) => c.batchId === release!.batchId)).toEqual({ batchId: release!.batchId, guardLog: true });
+    // Every write went through the session-write guard: shep-2's verdict and its own record, then the release's records.
+    expect(guarded).toEqual([[["claude", "s"]], [["claude", "s"]], [["claude", "s"]]]);
   });
 });

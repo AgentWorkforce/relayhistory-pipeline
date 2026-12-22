@@ -8,7 +8,7 @@ import { registerSessionEraseRoutes, SESSION_ERASE_DISABLED, type SessionEraseCo
 import { checkUploadConsent, CONSENT_SCOPE, ConsentWriteRefused, sessionKey, UploadConsentRequired, validateConsentWrite, type ConsentWrite, type UploadConsentConfig } from "./upload-consent.ts";
 import { operatorSharingCap } from "./capture-policy.ts";
 import { assertUserDeleteAllowed, CAPTURE_POLICY_REVISION_HEADER, capturePolicySince, uploadPolicyError, uploadPolicyViolation, type CapturePolicySubject, type CapturePolicyUploadsMode } from "./capture-policy.ts";
-import type { CapturePolicyGate, CapturePolicyRuntime } from "./capture-policy-hold.ts";
+import { releaseFlags, type CapturePolicyGate, type CapturePolicyRuntime } from "./capture-policy-hold.ts";
 /**
  * The 96Bulls session ingest: relayhistory's delivery write contract
  * (relayhistory-cloud packages/relayhistory/src/routes/delivery.ts), served
@@ -1051,7 +1051,7 @@ export function createIngestApp(deps: IngestAppDeps) {
           ? { consentGate: async (dropped: ReadonlySet<string>, phase: "admit" | "commit") => { await checkUploadConsent(deps.uploadConsent, t, released.originId, released.records, { dropped, phase, route: "capture_policy.release", ...(operator ? { operator } : {}) }, (f) => emit({ ...fields, ...f })); } }
           : {};
         const gate: CapturePolicyGate = { runtime: deps.capturePolicyRuntime, mode: capturePolicyUploads, ...(sinceMs !== undefined ? { sinceMs } : {}),
-          release: async (t, released, privacyGate) => { await deliverPrepared({ ...deps.deliver, capturePolicy: gate, admissionGate: privacyGate, ...releaseConsent(t, released) }, t, released); } };
+          release: async (t, released, privacyGate) => { await deliverPrepared({ ...deps.deliver, ...releaseFlags(released), capturePolicy: gate, admissionGate: privacyGate, ...releaseConsent(t, released) }, t, released); } };
         syncDeps.capturePolicy = gate;
       }
       const result = await deliverBatch(syncDeps, { orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId }, batch);

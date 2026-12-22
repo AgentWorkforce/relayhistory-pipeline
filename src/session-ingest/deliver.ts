@@ -1,6 +1,6 @@
 import type {CurrentCustodyPacket,CurrentCustodyAck} from "./custody-protocol.ts";
 import { sessionKey } from "./upload-consent.ts";
-import { enforcing, holdJournalSeq, judgeBatch, settleJudged, sweepHolds, writeHolds, type CapturePolicyGate } from "./capture-policy-hold.ts";
+import { enforcing, holdJournalSeq, judgeBatch, settleJudged, sweepHolds, writeHolds, type CapturePolicyGate, type SessionWrites } from "./capture-policy-hold.ts";
 import {validatedCustodyAck} from "./custody-ack.ts";
 /**
  * `POST /v1/delivery/batches` without Neon: every accepted batch is in S3
@@ -831,7 +831,11 @@ async function deliverPreparedInner(deps: DeliverDeps, tenant: LedgerTenant, pre
   // and never stored; one whose start is not known yet is held. Before consent, so consent never refuses (and so
   // stalls) a batch over sessions that store nothing; like fenced sessions, they are passed to it as dropped.
   const policy = deps.capturePolicy;
-  const judged = policy ? await stage("capture_policy", () => judgeBatch(policy, tenant, prepared, fenced)) : undefined;
+  // A verdict or a hold is session data like a transcript write: written only under the session-write guard (the
+  // operator erase fence), so an erase that is running or already recorded refuses it and it never outlives an erase.
+  const guard = deps.withSessionWrites;
+  const sessionWrites: SessionWrites | undefined = guard ? (sessions, work) => guard(tenant, sessions, work) : undefined;
+  const judged = policy ? await stage("capture_policy", () => judgeBatch(policy, tenant, prepared, fenced, sessionWrites)) : undefined;
   const withheld = judged ? new Set([...judged.withheld, ...judged.held.keys()]) : new Set<string>();
   const dropped: ReadonlySet<string> = withheld.size ? new Set([...fenced, ...withheld]) : fenced;
   if (deps.consentGate) await consentStage(deps, dropped, "admit");
@@ -846,7 +850,7 @@ async function deliverPreparedInner(deps: DeliverDeps, tenant: LedgerTenant, pre
     if (!stale.has(i) && !(r.session_id && unwritten.has(pair(r.source, r.session_id)))) keep.push(i);
   });
   // Held records reach their hold before the commit: a failure here is a 503 and the retry resumes the claim.
-  if (policy && judged && judged.held.size) await stage("capture_policy_hold", () => writeHolds(policy, tenant, prepared, judged, prepared.records.filter((_, i) => !stale.has(i)), holdSeq));
+  if (policy && judged && judged.held.size) await stage("capture_policy_hold", () => writeHolds(policy, tenant, prepared, judged, prepared.records.filter((_, i) => !stale.has(i)), holdSeq, sessionWrites));
   const write = () => writeAndCommit(deps, tenant, prepared, sessions, unwritten, keep, claim.resets, claim.claimToken, { ...base, stale: stale.size }, timing, mark, now, tally);
   const work = () => deps.withSessionWrites && keep.length
     ? deps.withSessionWrites(tenant, groupRecords(keep.map(i => prepared.records[i]!), now()).groups.map(g => [g.source, g.sessionId] as [string, string]), write)

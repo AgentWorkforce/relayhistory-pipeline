@@ -20,7 +20,7 @@ import type { LogStreams } from "./ledger-log-admit.ts";
 import type { LogMaterializer } from "./ledger-log-materialize.ts";
 import { DeliveryBusyError, DeliveryError } from "./vendor/delivery/delivery-contracts.ts";
 import type { PreparedDelivery } from "./vendor/delivery/prepare.ts";
-import type { CapturePolicyGate, CapturePolicyMode, CapturePolicyRuntime } from "./capture-policy-hold.ts";
+import { releaseFlags, type CapturePolicyGate, type CapturePolicyMode, type CapturePolicyRuntime } from "./capture-policy-hold.ts";
 import type { InboxCapturePolicy } from "./async-admission.ts";
 import { TURN_ORIGIN_ID } from "./turns.ts";
 
@@ -66,7 +66,7 @@ export function consumerGate(cp: ConsumerCapturePolicy, policy: InboxCapturePoli
       } }
     : {};
   const gate: CapturePolicyGate = { runtime: cp.runtime, mode: cp.mode, ...(policy.sinceMs !== null ? { sinceMs: policy.sinceMs } : {}),
-    release: async (t, released, privacyGate) => { await deliverPrepared({ ...deliver, capturePolicy: gate, admissionGate: privacyGate, ...releaseConsent(t, released) }, t, released); } };
+    release: async (t, released, privacyGate) => { await deliverPrepared({ ...deliver, ...releaseFlags(released), capturePolicy: gate, admissionGate: privacyGate, ...releaseConsent(t, released) }, t, released); } };
   return gate;
 }
 import {
