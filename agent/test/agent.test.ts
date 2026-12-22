@@ -113,6 +113,11 @@ test(`user data: under ${USER_DATA_BUDGET} bytes encoded (EC2 caps it at ${EC2_U
 
 test("the A2A card renders within the relay's limits, one skill per kind of work, and is generated, never in user data", () => {
   assert.ok(agent.input.relaySessions, "the lead publishes the card with the agent-relay MCP");
+  if (agent.input.stage === "dev") {
+    // Both relays: production re-created after a rotation, so its saved GitHub subscriptions can be restored.
+    assert.equal(agent.input.relaySessions!.alsoProduction, "register");
+    assert.match(agent.envFile, /^RELAY_ALSO_PRODUCTION=register$/m);
+  }
   const rendered = renderAgentCard(agent.input.card!);
   const card = JSON.parse(rendered) as { description: string; skills: { id: string; tags?: string[]; examples?: string[] }[]; documentation_url?: string; version: string };
   assert.match(card.description, /^layered-sessions-pipeline coordinates work on the Agent Relay sessions pipeline/);

@@ -64,9 +64,13 @@ export default defineLayeredAgent({
   // boundary read exactly this parameter; the boundary comes from this
   // agent's entry in layered-agents infra/agents.ts, which must match.
   // Pinned to what the host already uses (staging on dev); kit 0.1.58 refuses an implicit endpoint change.
+  // Dev is also on production (Khaliq, 2026-12-22: "both"): the lead's GitHub
+  // subscriptions live on its production row, and alsoProduction "register"
+  // re-creates that row after a rotation so they can be restored. Production
+  // messaging keeps the default. Must match layered-agents infra/agents.ts.
   relaySessions: {
     tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-sessions-pipeline`,
-    ...(stage === "dev" ? { profile: "staging" as const } : {}),
+    ...(stage === "dev" ? { profile: "staging" as const, alsoProduction: "register" as const } : {}),
   },
   // The A2A card the lead publishes on the relay (set_relay_agent_card,
   // module 0.1.17), so a peer can see what to send it before delegating.
