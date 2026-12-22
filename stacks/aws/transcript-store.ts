@@ -166,6 +166,8 @@ import {
   UPLOAD_INBOX_LIFECYCLE_RULE_ID,
   UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS_VAR,
   UPLOAD_INBOX_READ_DEADLINE_DAYS,
+  CONTROL_JOURNAL_BUCKET_SIDS,
+  CONTROL_JOURNAL_KEY_SIDS,
   type UploadAdmissionInputs,
 } from "./upload-inbox.ts";
 import {
@@ -1005,7 +1007,9 @@ const UPLOAD_INBOX_WALLED_USERS = ["transcript-writer", "transcript-reader", "tr
  *            the rest after a partial one); the store changes only by the policies that name the new
  *            principals: the bucket policy (wall + consumer grants), the key policy (encrypt / decrypt via
  *            S3), and the writer, reader and srv-writer users (DenyUploadInbox). Every other resource,
- *            the session pipeline and read API included, is noop.
+ *            the session pipeline and read API included, is noop. With the desktop-upload role (STS
+ *            shape) an updated bucket or key policy must name relay-control's privacy-journal read
+ *            (CONTROL_JOURNAL_BUCKET_SIDS, CONTROL_JOURNAL_KEY_SIDS) in its detailed block.
  *   update   the consumer function changes in place (code, HISTORY_UPLOAD_DIRECT, allowlist): `upload-admission`
  *            updates; the mapping, queues and alarms update or stay noop; the desktop-upload role is noop; and
  *            each resource that names the function's Alchemy-owned role (UPLOAD_ADMISSION_ROLE_GRANT_RESOURCES)
@@ -1037,6 +1041,17 @@ function uploadInboxPhase(
       if (a === "noop") continue;
       if (a === "update" && mayUpdate.has(r)) continue;
       refuse(`upload inbox rollout: ${r} may not ${a} in the same plan (the upload inbox rolls out alone): ${changes()}`);
+    }
+    // STS shape (the desktop-upload role, so uploadControlRoleArn is set): relay-control's role reads privacy journals
+    // cross-account, so a bucket or key policy rendered in this rollout must name its journal-read statements.
+    if (operations.has(UPLOAD_INBOX_DESKTOP_ROLE_RESOURCE)) {
+      const lines = detailedPlanText.split(/\r?\n/);
+      for (const [r, sids] of [["transcripts", CONTROL_JOURNAL_BUCKET_SIDS], ["transcripts-key", CONTROL_JOURNAL_KEY_SIDS]] as const) {
+        if (at(r) !== "update") continue;
+        const block = planResourceBlock(lines, r);
+        const missing = sids.filter((sid) => !block.some((line) => line.includes(`Sid: ${sid}`)));
+        if (missing.length) refuse(`upload inbox rollout: ${r} must carry relay-control's privacy-journal read (${missing.join(", ")}) with the desktop-upload role: ${changes()}`);
+      }
     }
     return "upload inbox rollout";
   }
@@ -2678,7 +2693,7 @@ export function trailLifecycleRules() {
  * including `aws:kms` without a key id (S3 would use `aws/s3`). SSE-C is blocked
  * separately by the encryption configuration.
  */
-export function transcriptBucketPolicy(i: { bucketArn: string; keyArn: string; eraserArn: string; accountId?: string; bufferedGcRoleArn?: string; crossAccountWorkerRoleArn?: string; rearmSweeperRoleArn?: string; analysisDeleterArn?: string; sessionAnalysisRunnerRoleArn?: string; uploadInbox?: { uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string } }) {
+export function transcriptBucketPolicy(i: { bucketArn: string; keyArn: string; eraserArn: string; accountId?: string; bufferedGcRoleArn?: string; crossAccountWorkerRoleArn?: string; rearmSweeperRoleArn?: string; analysisDeleterArn?: string; sessionAnalysisRunnerRoleArn?: string; uploadInbox?: { uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string; controlRoleArn?: string } }) {
   if (i.bufferedGcRoleArn !== undefined) assertBufferedGcRoleArn(i.bufferedGcRoleArn, i.accountId ?? "");
   if (i.rearmSweeperRoleArn !== undefined) assertRearmSweeperRoleArn(i.rearmSweeperRoleArn);
   if (i.sessionAnalysisRunnerRoleArn !== undefined) assertSessionAnalysisRunnerRoleArn(i.sessionAnalysisRunnerRoleArn);
@@ -2820,7 +2835,7 @@ export function trailLogBucketPolicy(i: { bucketArn: string; trailArn: string; a
  * The eraser and every other operator role have no use of it: deleting needs no key,
  * and nobody reads transcripts with the console.
  */
-export function transcriptKeyPolicy(i: { accountId: string; region: string; bucketName: string; writerArn: string; srvWriterArn: string; readerArn: string; pipelineRoleArn?: string; bufferedGcRoleArn?: string; crossAccountWorkerRoleArn?: string; rearmSweeperRoleArn?: string; sessionAnalysisRunnerRoleArn?: string; backlogOps?: { stage: string; roles: BacklogOpsRoles }; analysisResults?: boolean; overlapAlerts?: boolean; readApiRoleArn?: string; uploadInbox?: { uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string } }) {
+export function transcriptKeyPolicy(i: { accountId: string; region: string; bucketName: string; writerArn: string; srvWriterArn: string; readerArn: string; pipelineRoleArn?: string; bufferedGcRoleArn?: string; crossAccountWorkerRoleArn?: string; rearmSweeperRoleArn?: string; sessionAnalysisRunnerRoleArn?: string; backlogOps?: { stage: string; roles: BacklogOpsRoles }; analysisResults?: boolean; overlapAlerts?: boolean; readApiRoleArn?: string; uploadInbox?: { uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string; controlRoleArn?: string } }) {
   if (i.bufferedGcRoleArn !== undefined) assertBufferedGcRoleArn(i.bufferedGcRoleArn, i.accountId);
   if (i.sessionAnalysisRunnerRoleArn !== undefined) assertSessionAnalysisRunnerRoleArn(i.sessionAnalysisRunnerRoleArn);
   const via = {
@@ -3155,6 +3170,8 @@ export const transcriptStoreStage = (i: TranscriptStageInputs) =>
             consumerRoleArn: (uploadFn as unknown as { roleArn: string }).roleArn,
             ...(presignIssuer ? { presignIssuerArn: presignIssuer.userArn as unknown as string } : {}),
             ...(i.transcriptStore.inboxBridgeUserArn !== undefined ? { inboxBridgeArn: i.transcriptStore.inboxBridgeUserArn } : {}),
+            // STS uploads only: relay-control's role reads privacy journals (controlJournalBucketStatements).
+            ...(uploadRole && i.transcriptStore.uploadControlRoleArn !== undefined ? { controlRoleArn: i.transcriptStore.uploadControlRoleArn } : {}),
           }
         : undefined;
 

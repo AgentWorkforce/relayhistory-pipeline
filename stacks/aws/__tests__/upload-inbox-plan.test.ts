@@ -6,7 +6,7 @@ import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { SESSION_PIPELINE_RESOURCES } from "../session-pipeline.ts";
 import { assertTranscriptStorePlanContract, TRANSCRIPT_ACCOUNT_ID, TRANSCRIPT_STAGE } from "../transcript-store.ts";
-import { UPLOAD_INBOX_RESOURCES } from "../upload-inbox.ts";
+import { CONTROL_JOURNAL_BUCKET_SIDS, CONTROL_JOURNAL_KEY_SIDS, UPLOAD_INBOX_RESOURCES } from "../upload-inbox.ts";
 
 const STAGE = TRANSCRIPT_STAGE;
 const store = [
@@ -70,14 +70,32 @@ const cascade = (arn = ROLE, to = "(known after apply)") => [
   "  +             - arn:aws:iam::941433935742:user/96bulls/eraser",
 ];
 
+/** The bucket and key blocks of an STS-shaped rollout: they name relay-control's privacy-journal read. */
+const sid = (s: string) => `  +     - Sid: ${s}`;
+const controlBlocks = { transcripts: CONTROL_JOURNAL_BUCKET_SIDS.map(sid), "transcripts-key": CONTROL_JOURNAL_KEY_SIDS.map(sid) };
+
 describe("upload inbox rollout", () => {
   const creates = Object.fromEntries(UPLOAD_INBOX_RESOURCES.map((r) => [r, "create"]));
   const grants = { transcripts: "update", "transcripts-key": "update", "transcript-writer": "update", "transcript-reader": "update", "transcript-srv-writer": "update" };
 
   it("every upload resource created, with only the bucket, key and the three walled users updated", () => {
-    expect(check({ ...creates, ...grants })).toBe("upload inbox rollout");
+    expect(check({ ...creates, ...grants }, controlBlocks)).toBe("upload inbox rollout");
     // The rest after a partial apply.
     expect(check({ "upload-admission-mapping": "create", "upload-admission-errors-alarm": "create" })).toBe("upload inbox rollout");
+  });
+
+  it("with the desktop-upload role, an updated bucket or key must name relay-control's privacy-journal read", () => {
+    expect(() => check({ ...creates, ...grants })).toThrow(/transcripts must carry relay-control's privacy-journal read \(ControlReadsPrivacyJournals, ControlListsForMissingJournals\)/);
+    for (const missing of CONTROL_JOURNAL_BUCKET_SIDS)
+      expect(() => check({ ...creates, ...grants }, { ...controlBlocks, transcripts: CONTROL_JOURNAL_BUCKET_SIDS.filter((s) => s !== missing).map(sid) }))
+        .toThrow(new RegExp(`transcripts must carry relay-control's privacy-journal read \\(${missing}\\)`));
+    expect(() => check({ ...creates, ...grants }, { transcripts: controlBlocks.transcripts }))
+      .toThrow(/transcripts-key must carry relay-control's privacy-journal read \(ControlReadsPrivacyJournalsViaS3\)/);
+    // Named in another resource's block does not count: each policy carries its own.
+    expect(() => check({ ...creates, ...grants }, { transcripts: controlBlocks.transcripts, "transcript-writer": controlBlocks["transcripts-key"] }))
+      .toThrow(/transcripts-key must carry/);
+    // A partial rollout that does not touch the bucket or key needs nothing more.
+    expect(check({ "upload-admission-mapping": "create" })).toBe("upload inbox rollout");
   });
 
   it("an all-noop plan with the upload resources listed is post-apply", () => {
@@ -131,6 +149,7 @@ describe("presign-only upload inbox (uploadPresignIssuer, no uploadControlRoleAr
   const issuerInputs = { uploadPresignIssuer: true };
   it("the rollout accepts the resource set without the role, the issuer created with it", () => {
     const creates = Object.fromEntries(presignOnly.filter((r) => (UPLOAD_INBOX_RESOURCES as readonly string[]).includes(r) || r === "upload-presign-issuer").map((r) => [r, "create"]));
+    // No desktop-upload role, so no relay-control journal read is required of the bucket or key.
     expect(check({ ...creates, ...grants }, {}, ROLE, presignOnly, issuerInputs)).toBe("upload inbox rollout");
     expect(check({}, {}, ROLE, presignOnly, issuerInputs)).toBe("post-apply");
     expect(check({ "upload-admission": "update" }, {}, ROLE, presignOnly, issuerInputs)).toBe("upload inbox update");
@@ -152,8 +171,8 @@ describe("upload presign issuer (uploadPresignIssuer)", () => {
   const grants = { transcripts: "update", "transcripts-key": "update" };
   it("is created with the inbox rollout or after it, with only the wall and key updated", () => {
     const creates = Object.fromEntries([...UPLOAD_INBOX_RESOURCES, "upload-presign-issuer"].map((r) => [r, "create"]));
-    expect(check({ ...creates, ...grants, "transcript-writer": "update", "transcript-reader": "update", "transcript-srv-writer": "update" }, {}, ROLE, withIssuer)).toBe("upload inbox rollout");
-    expect(check({ "upload-presign-issuer": "create", ...grants }, {}, ROLE, withIssuer)).toBe("upload inbox rollout");
+    expect(check({ ...creates, ...grants, "transcript-writer": "update", "transcript-reader": "update", "transcript-srv-writer": "update" }, controlBlocks, ROLE, withIssuer)).toBe("upload inbox rollout");
+    expect(check({ "upload-presign-issuer": "create", ...grants }, controlBlocks, ROLE, withIssuer)).toBe("upload inbox rollout");
     expect(check({}, {}, ROLE, withIssuer)).toBe("post-apply");
   });
   it("never changes in an update, and never exists without the inbox", () => {
