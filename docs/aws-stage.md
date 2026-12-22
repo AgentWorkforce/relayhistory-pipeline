@@ -1104,6 +1104,28 @@ IAM. So with the upload inbox on, set `transcriptStore.inboxBridgeUserArn:
   A plan that changes the bridge's wall entry or key statements in any other phase is refused. Like every phase
   it is judged against Alchemy's state, not the live policies.
 
+**relay-control's privacy-journal read (STS uploads).** Before relay-control vends desktop-upload credentials, it
+reads the caller's privacy journal (`96bulls/.admission-inbox/<org>/v1/ws=<ws>/m=srv_<uh>/privacy-journal.json`)
+and signs its seq into the witness (`docs/contracts/relay-upload-inbox-v1.md`). Its role may live in another
+account, where its own identity policy grants the same read, and a cross-account read also needs this bucket's and
+this key's policies. So with the desktop-upload role declared (`transcriptStore.uploadControlRoleArn` set, upload
+inbox on), both name that role for the journal read only (`stacks/aws/upload-inbox.ts`
+`controlJournalBucketStatements`, `controlJournalKeyStatement`):
+- **The bucket:** `ControlReadsPrivacyJournals` (`s3:GetObject` on the journals, header-signed only, so never through a
+  presigned URL) and
+  `ControlListsForMissingJournals` (`s3:ListBucket` on the bucket, unconditioned, so that a missing journal, which
+  every new user has, reads as 404 and seq 0 rather than 403), after the inbox wall's statements. That List lets
+  the role enumerate key names in the bucket, as the presigned issuer's already does. It reads no other object.
+  The wall does not admit the role: it reaches the inbox only through the desktop-upload role.
+- **The key:** `ControlReadsPrivacyJournalsViaS3` (`kms:Decrypt`) via S3 in the stage's region, with
+  `kms:CallerAccount` set to the role's own account, for the journals' encryption context only. It comes right
+  after `DesktopUploadEncryptsInboxViaS3`.
+- **Presign-only or flag off:** nothing names the role.
+- **The plan contract:** these statements ride in the "upload inbox rollout" phase. With `desktop-upload-role` in
+  the plan, an updated `transcripts` or `transcripts-key` must name its statements in its own detailed block, or
+  the plan is refused. A stage whose desktop-upload role is already applied without them has no phase that adds
+  them alone yet.
+
 **Upload inbox lifecycle.** With the upload inbox on and `transcriptStore.uploadInboxLifecycle: true`, the
 transcripts bucket's lifecycle gains a fourth rule, last: `expire-upload-inbox` on prefix
 `96bulls/.upload-inbox/`. Its current objects are eligible for expiry after 15 days, noncurrent versions after

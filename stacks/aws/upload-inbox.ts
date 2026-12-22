@@ -9,6 +9,10 @@
  *                         s3:PutObject on `96bulls/.upload-inbox/*` only, create-only, SSE-KMS
  *                         required. relay-control narrows each session to one org/workspace/upload
  *                         with an inline session policy. No List, no Get, no Delete.
+ *                         relay-control's own role also reads privacy journals (the witness seq) before it
+ *                         vends credentials: the bucket and key policies name it for that read only
+ *                         (controlJournalBucketStatements / controlJournalKeyStatement), as the role may live
+ *                         in another account.
  *   upload-admission      the consumer Lambda (src/session-ingest/upload-admission-lambda.ts), reserved
  *                         concurrency 4, fed by an SQS event source mapping (batch size 1,
  *                         ReportBatchItemFailures). Its execution role is the one Alchemy's Lambda
@@ -405,7 +409,7 @@ export function inboxBridgeKeyStatements(i: { accountId: string; region: string;
  * eraser delete there. This covers the pipeline role, the read API, the buffered GC and every operator role,
  * whatever their identity grants.
  */
-export function uploadInboxBucketStatements(i: { bucketArn: string; eraserArn: string; uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string }) {
+export function uploadInboxBucketStatements(i: { bucketArn: string; eraserArn: string; uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string; controlRoleArn?: string }) {
   const inbox = uploadInboxObjects(i.bucketArn);
   return [
     {
@@ -425,11 +429,12 @@ export function uploadInboxBucketStatements(i: { bucketArn: string; eraserArn: s
       Resource: [inbox],
       Condition: { ArnNotEquals: { "aws:PrincipalArn": [i.eraserArn, i.consumerRoleArn] } },
     },
+    ...(i.controlRoleArn ? controlJournalBucketStatements({ bucketArn: i.bucketArn, controlRoleArn: i.controlRoleArn }) : []),
   ];
 }
 
 /** Key-policy statements (flag on). The upload role encrypts inbox objects only; the consumer reads and promotes. */
-export function uploadInboxKeyStatements(i: { accountId: string; region: string; bucketName: string; uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string }) {
+export function uploadInboxKeyStatements(i: { accountId: string; region: string; bucketName: string; uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string; controlRoleArn?: string }) {
   const viaFor = (glob: string) => ({
     StringEquals: { "kms:ViaService": `s3.${i.region}.amazonaws.com`, "kms:CallerAccount": i.accountId },
     StringLike: { "kms:EncryptionContext:aws:s3:arn": `arn:aws:s3:::${i.bucketName}/${glob}` },
@@ -437,6 +442,8 @@ export function uploadInboxKeyStatements(i: { accountId: string; region: string;
   return [
     // Only with the desktop-upload role (STS uploads); a presign-only stack has no such principal.
     ...(i.uploadRoleArn ? [{ Sid: "DesktopUploadEncryptsInboxViaS3", Effect: "Allow" as const, Principal: { AWS: i.uploadRoleArn }, Action: ["kms:GenerateDataKey", "kms:Encrypt"], Resource: "*", Condition: viaFor(`${UPLOAD_INBOX_PREFIX}*`) }] : []),
+    // STS uploads: relay-control reads the caller's privacy journal before it vends credentials (controlJournalKeyStatement).
+    ...(i.controlRoleArn ? [controlJournalKeyStatement({ region: i.region, bucketName: i.bucketName, controlRoleArn: i.controlRoleArn })] : []),
     { Sid: "UploadAdmissionEncryptsAndReadsViaS3", Effect: "Allow" as const, Principal: { AWS: i.consumerRoleArn }, Action: ["kms:GenerateDataKey", "kms:Decrypt"], Resource: "*", Condition: viaFor(`${TENANT_KEY_BASE}/*`) },
     ...(i.presignIssuerArn
       ? [
@@ -652,5 +659,53 @@ export function uploadPresignIssuerPolicy(i: { bucketArn: string; accountId: str
       { Sid: "NoOtherObjectActions", Effect: "Deny" as const, NotAction: ["s3:PutObject", "s3:GetObject", "s3:ListBucket"], Resource: [inbox, journals, i.bucketArn] },
       { Sid: "OnlyS3AndKms", Effect: "Deny" as const, NotAction: ["s3:*", "kms:*"], Resource: "*" },
     ],
+  };
+}
+
+/**
+ * relay-control's privacy-journal read, STS mode (`transcriptStore.uploadControlRoleArn` set). Before it vends
+ * desktop-upload credentials, relay-control reads the caller's privacy journal
+ * (`96bulls/.admission-inbox/<org>/v1/ws=<ws>/m=srv_<uh>/privacy-journal.json`) to sign its seq into the witness,
+ * as the presigned issuer does (uploadPresignIssuerPolicy). Its role may live in another account, where its own
+ * identity policy grants the same read, but a cross-account read also needs this bucket's and this key's resource
+ * policies to name it. The read is GetObject on the journals only, an unconditioned ListBucket so a missing journal
+ * (every new user, seq 0) answers 404 rather than 403, and kms:Decrypt through S3 for the journals only, from the
+ * role's own account. No inbox access (the wall still names only the upload role), no write, no delete.
+ */
+export const CONTROL_JOURNAL_BUCKET_SIDS = ["ControlReadsPrivacyJournals", "ControlListsForMissingJournals"] as const;
+export const CONTROL_JOURNAL_KEY_SIDS = ["ControlReadsPrivacyJournalsViaS3"] as const;
+
+const CONTROL_ROLE_ACCOUNT = /^arn:aws:iam::(\d{12}):role\/[A-Za-z0-9_+=,.@/-]+$/;
+/** The 12-digit account of relay-control's role (assertUploadControlRoleArn's shape). Fails closed. */
+function controlRoleAccount(controlRoleArn: string): string {
+  const m = CONTROL_ROLE_ACCOUNT.exec(controlRoleArn);
+  if (!m) throw new Error("96bulls: transcriptStore.uploadControlRoleArn must be a named IAM role ARN in partition aws. Nothing was created.");
+  return m[1]!;
+}
+
+export function controlJournalBucketStatements(i: { bucketArn: string; controlRoleArn: string }) {
+  controlRoleAccount(i.controlRoleArn);
+  const Principal = { AWS: i.controlRoleArn };
+  return [
+    // Header-signed only, as the presigned issuer's read (uploadPresignIssuerPolicy): never a presigned journal URL.
+    { Sid: CONTROL_JOURNAL_BUCKET_SIDS[0], Effect: "Allow" as const, Principal, Action: ["s3:GetObject"], Resource: [`${i.bucketArn}/${PRIVACY_JOURNAL_GLOB}`],
+      Condition: { StringEquals: { "s3:authType": "REST-HEADER" } } },
+    // Unconditioned on purpose: the GetObject of a missing key carries no s3:prefix, so a prefix-conditioned List never applies.
+    { Sid: CONTROL_JOURNAL_BUCKET_SIDS[1], Effect: "Allow" as const, Principal, Action: ["s3:ListBucket"], Resource: [i.bucketArn] },
+  ];
+}
+
+export function controlJournalKeyStatement(i: { region: string; bucketName: string; controlRoleArn: string }) {
+  return {
+    Sid: CONTROL_JOURNAL_KEY_SIDS[0],
+    Effect: "Allow" as const,
+    Principal: { AWS: i.controlRoleArn },
+    Action: ["kms:Decrypt"],
+    Resource: "*",
+    Condition: {
+      // The caller is the role's own account, which may not be this one.
+      StringEquals: { "kms:ViaService": `s3.${i.region}.amazonaws.com`, "kms:CallerAccount": controlRoleAccount(i.controlRoleArn) },
+      StringLike: { "kms:EncryptionContext:aws:s3:arn": `arn:aws:s3:::${i.bucketName}/${PRIVACY_JOURNAL_GLOB}` },
+    },
   };
 }
