@@ -119,7 +119,9 @@ import { canonicalHandle, type CanonicalEnv } from "./canonical.ts";
 import { endPg, isPgEnding, pgClientErrorLog } from "./pg-close.ts";
 import { rawStoreFromEnv, type RawStore } from "../../pipeline/src/lib/pipeline/adapter.ts";
 import { AnalysisResultError } from "../../../src/session-analysis/results.ts";
-import { canonicalSnapshot, CanonicalReadError } from "../../../src/session-read-api/canonical.ts";
+import { canonicalSnapshot, CanonicalReadError, type CanonicalDeps } from "../../../src/session-read-api/canonical.ts";
+import { LiveSlots } from "../../../src/session-read-api/live-stream.ts";
+import { LiveTail, sharedManifests } from "../../../src/session-read-api/live-tail.ts";
 import type { CanonicalEventsDeps } from "../../../src/session-read-api/canonical-events.ts";
 import { sqlCanonicalPointers } from "../../../src/session-read-api/session-timing-source.ts";
 import { sqlSessionHarnesses } from "../../../src/session-read-api/session-turns-source.ts";
@@ -704,19 +706,28 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext, 
     ...(exactTrueFlag(env.READ_API_SESSION_SOURCES_ENABLED) ? { sessionSources: sqlSessionSources(tenant.run) } : {}),
     ...(exactTrueFlag(env.MESSAGE_ORIGIN_LABELS_ENABLED) ? { messageOrigin: true } : {}),
     ...workerCanonicalEventsHosted(env, tenant.run, overrides.fetcher),
+    live: liveDeps(env, tenant.run, overrides.fetcher),
     briefTitles: sqlBriefTitles(tenant.run),
     briefTitleWorkspaces: parseDirectoryWorkspaces(env.READ_API_BRIEF_TITLES_WORKSPACES),
     completeSinceMs,
     bufferedSearchGate: bufferedSearchGate(env, tenant.run),
     log: (fields) => log("info", "session read", fields),
   });
-  try {
-    return await app.fetch(request);
-  } finally {
+  const close = () => {
     ctx.waitUntil(tenant.close());
     if (admit) ctx.waitUntil(admit.close());
     // Bounded (WORKER_LIMITS) and never rejecting; the response is already final.
     if (analyticsSelection.sink !== "noop") ctx.waitUntil(analytics.shutdown());
+  };
+  let streaming = false;
+  try {
+    const response = await app.fetch(request);
+    if (!response.body || !response.headers.get("content-type")?.startsWith("text/event-stream")) return response;
+    // A live stream goes on reading through the tenant client until its body ends.
+    streaming = true;
+    return new Response(whenBodyEnds(response.body, close), response);
+  } finally {
+    if (!streaming) close();
   }
 }
 
@@ -871,26 +882,78 @@ export function analysisDeps(env: Env, run: TenantRunner, admit: AdmitPool | und
  * turns and the hosted canonical events read.
  */
 function workerCanonicalSource(env: Env, pointers: ReturnType<typeof sqlCanonicalPointers>, fetcher: typeof fetch) {
+  const canonical = workerCanonicalReads(env, pointers, fetcher);
+  return async (identity: Parameters<typeof canonicalSnapshot>[1], signal: AbortSignal) => canonicalSnapshot(canonical(signal), identity);
+}
+
+/** The pointers, store and decoder of those reads, every fetch bounded by `signal`. */
+function workerCanonicalReads(env: Env, pointers: ReturnType<typeof sqlCanonicalPointers>, fetcher: typeof fetch): (signal: AbortSignal) => CanonicalDeps {
   const maximum = readerMaxRuleset(env);
-  return async (identity: Parameters<typeof canonicalSnapshot>[1], signal: AbortSignal) => {
+  return (signal) => {
     const bounded: typeof fetch = (input, init) => fetcher(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
     const raw = rawStoreFromEnv(env, bounded);
     if (!raw) throw new CanonicalReadError("not_configured");
-    return canonicalSnapshot(
-      {
-        ...raw,
-        readerMaxRuleset: maximum,
-        prefix: env,
-        pointers: pointers.pointers,
-        decompress: (bytes, max) => {
-          const output = decompress(bytes, new Uint8Array(max));
-          if (output.byteLength > max) throw new CanonicalReadError("chunk_bound");
-          return output;
-        },
+    return {
+      ...raw,
+      readerMaxRuleset: maximum,
+      prefix: env,
+      pointers: pointers.pointers,
+      decompress: (bytes, max) => {
+        const output = decompress(bytes, new Uint8Array(max));
+        if (output.byteLength > max) throw new CanonicalReadError("chunk_bound");
+        return output;
       },
-      identity,
-    );
+    };
   };
+}
+
+/**
+ * Streams per isolate (128 MB). Each holds its window of records and its own parsed manifests (each stream reads
+ * them itself here), so together they are held to 48 MiB: a few long sessions take the room of many short ones.
+ * Counts only, so requests can share it.
+ */
+const LIVE_SLOTS = new LiveSlots(32, 8, Date.now, 48 * 1024 * 1024);
+
+/**
+ * GET /v1/sessions/:id/live on the timing pointers and raw-store secrets, for the workspaces on
+ * READ_API_DIRECTORY_WORKSPACES. Without the raw store, or with READ_API_RAW_STORE_OTHER_READS
+ * exactly "off", the route answers 501 `live_not_configured`. The manifest view is per stream:
+ * a Worker request may not wait on another request's read.
+ */
+export function liveDeps(env: Env, run: Parameters<typeof sqlCanonicalPointers>[0], fetcher: typeof fetch = (input, init) => fetch(input, init)): ReadApiDeps["live"] {
+  if (!rawStoreOtherReadsEnabled(env.READ_API_RAW_STORE_OTHER_READS) || !rawStoreFromEnv(env, fetcher)) return undefined;
+  const canonical = workerCanonicalReads(env, sqlCanonicalPointers(run), fetcher);
+  return {
+    slots: LIVE_SLOTS,
+    tail: (identity, maxContent) => new LiveTail({ canonical, manifests: sharedManifests(canonical(new AbortController().signal)),
+      originLabels: exactTrueFlag(env.MESSAGE_ORIGIN_LABELS_ENABLED) }, identity, maxContent),
+  };
+}
+
+/**
+ * `body` unchanged, with `done` called exactly once when it ends, fails or its reader leaves. A body that fails from
+ * its own side (a live stream stopped for stalling) is seen at once through `reader.closed`, even if nothing pulls
+ * again: the failure goes on to the response and the tenant client is closed.
+ */
+export function whenBodyEnds(body: ReadableStream<Uint8Array>, done: () => void): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let finished = false;
+  const once = () => { if (!finished) { finished = true; done(); } };
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      reader.closed.then(() => {}, (error: unknown) => {
+        once();
+        try { controller.error(error); } catch { /* already closed */ }
+      });
+    },
+    async pull(controller) {
+      try {
+        const next = await reader.read();
+        if (next.done) { once(); controller.close(); } else controller.enqueue(next.value);
+      } catch (error) { once(); try { controller.error(error); } catch { /* already errored */ } }
+    },
+    async cancel(reason) { try { await reader.cancel(reason); } finally { once(); } },
+  }, { highWaterMark: 0 });
 }
 
 /**

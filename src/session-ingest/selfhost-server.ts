@@ -91,6 +91,8 @@ import { promoteUpload } from "./upload-admission.ts";
 import { assertWithinBudget, type DeliverDeps } from "./deliver.ts";
 import { selfhostAdmissionConsumer, type SelfhostAdmissionConsumer, type SelfhostAdmissionOptions, type SelfhostAdmissionStatus } from "./selfhost-admission.ts";
 import { sqlLedger } from "./ledger-sql.ts";
+import { HintSeal } from "../shared/hint-seal.ts";
+import { manifestAdvancedNotifier, type Seal } from "../shared/manifest-advance.ts";
 import { s3Ledger, serverLedgerParallel, withSqlControlMirror } from "./ledger-s3.ts";
 import { tenantLimiter, type TenantLimiter } from "./tenant-limiter.ts";
 import type { Ledger, LedgerTenant } from "./ledger.ts";
@@ -208,6 +210,8 @@ export interface RuntimeParts {
   analytics?: AnalyticsPort;
   withSessionWrites?: SessionWriteGuard;
   sessionEraseService?: SessionEraseService;
+  /** Seals the indexer's "this manifest moved" hints (shared/hint-seal.ts). Absent: none are sent and the scan finds each session. */
+  hintSeal?: Pick<Seal, "seal">;
 }
 
 /** Test seams for the async consumer; production passes none. */
@@ -306,6 +310,9 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
     : parts.close;
   const deliver: DeliverDeps = {
     ledger,
+    // Every admission mode delivers through these deps, so the indexer hears of each stored session at once.
+    // After the commit and never awaited: on the S3 ledger too, no admission depends on SQL.
+    ...(parts.hintSeal ? { advanced: manifestAdvancedNotifier(parts.run, parts.hintSeal) } : {}),
     ...(withSessionWrites ? { withSessionWrites } : {}),
     acceptanceMode: "canonical",
     // SCRUB_ENGINE=wasm-bindgen: the sealer bound to the verified instance; otherwise {} (unchanged).
@@ -633,6 +640,7 @@ export const productionRuntime: RuntimeBuilder = async (settings, env) => {
   const run: SqlRun = async (text, params) => (await pool.query(text, params as unknown[])) as unknown as { rows: Record<string, unknown>[] };
   let operator: Awaited<ReturnType<typeof buildSelfhostEraseRuntime>>;
   let startupAnalytics: ReturnType<typeof createAnalyticsSink> | undefined;
+  let stopHintKey: (() => void) | undefined;
   try {
     await assertIngestRole(run, { supabase: env.SESSION_POSTGRES_TLS_PROFILE === "supabase" });
     // INGEST_LEDGER_BUCKET: `store` routes the ledger's own keys to its bucket (ledger-store.ts); unset, the Locker store.
@@ -650,9 +658,11 @@ export const productionRuntime: RuntimeBuilder = async (settings, env) => {
     operator = await buildSelfhostEraseRuntime({ env, keyRoot: settings.keyRoot, api: settings.sessionErase,
       enforced: settings.eraseFenceEnforced, bytesEnabled: settings.eraseBytesEnabled, run, pool, metadata: settings.pool,
       log: fields => log.info("session erase", fields) });
+    const hintSeal = new HintSeal(main, settings.keyRoot);
     const runtime = selfhostIngestRuntime(settings, {
       run,
       store,
+      hintSeal,
       ...(ledgerHome ? { ledgerHome } : {}),
       verify,
       ready: async () => {
@@ -664,11 +674,12 @@ export const productionRuntime: RuntimeBuilder = async (settings, env) => {
         }
       },
       // Shutdown flush first (bounded by SERVICE_LIMITS.shutdownMs, inside serve()'s 10 s exit), then the pool.
-      close: async () => { await operator?.close(); await analytics.shutdown(); await pool.end(); },
+      close: async () => { stopHintKey?.(); await operator?.close(); await analytics.shutdown(); await pool.end(); },
       ...(analytics.destination !== "noop" ? { analytics } : {}),
       ...(operator ? { withSessionWrites: operator.withSessionWrites, sessionEraseService: operator.service } : {}),
     });
     operator?.start();
+    stopHintKey = hintSeal.prepare();
     return runtime;
   } catch (error) {
     await operator?.close().catch(() => {});

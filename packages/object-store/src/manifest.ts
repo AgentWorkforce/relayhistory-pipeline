@@ -5,7 +5,7 @@
  * (storage.event handler, transform, pointer upsert, fetch).
  */
 import { z } from "zod";
-import { fromHex, sha256, toHex } from "./crypto.js";
+import { fromHex, sha256, syncSha256, toHex } from "./crypto.js";
 import { ObjectStoreError } from "./errors.js";
 import type { ObjectKey } from "./key.js";
 import {
@@ -290,6 +290,8 @@ type ChainLink = Pick<ChunkEntry, "epoch" | "start_offset" | "bytes" | "sha256">
 export async function* contentSha256Chain(
   chunks: readonly ChainLink[],
 ): AsyncGenerator<string> {
+  // A live session has thousands of links and every upload checks them all.
+  const digest = syncSha256() ?? sha256;
   let h: Uint8Array = new Uint8Array(32);
   for (const c of chunks) {
     const buf = new Uint8Array(32 + 4 + 8 + 8 + 32);
@@ -299,7 +301,8 @@ export async function* contentSha256Chain(
     view.setBigUint64(36, BigInt(c.start_offset));
     view.setBigUint64(44, BigInt(c.bytes));
     buf.set(fromHex(c.sha256), 52);
-    h = await sha256(buf);
+    const next = digest(buf);
+    h = next instanceof Uint8Array ? next : await next;
     yield toHex(h);
   }
 }

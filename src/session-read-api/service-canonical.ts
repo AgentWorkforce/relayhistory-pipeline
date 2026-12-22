@@ -91,6 +91,9 @@ import type { TenantRunner } from "./liveness.ts";
 import { sqlCanonicalPointers, type CanonicalRows } from "./session-timing-source.ts";
 import { namespaceCheckedPointers } from "./pointer-namespace.ts";
 import { sqlSessionHarnesses } from "./session-turns-source.ts";
+import { exactTrueFlag } from "./config.ts";
+import { LiveSlots } from "./live-stream.ts";
+import { LiveTail, sharedManifests } from "./live-tail.ts";
 import type { TimingDeps, TurnsDeps } from "./app.ts";
 import type { CatalogDeps } from "./selfhost.ts";
 import { log } from "../shared/log.ts";
@@ -99,6 +102,8 @@ export interface ServiceCanonicalDeps {
   /** Native brief-only JSONL. Public record-stream routes never invoke this. */
   transcriptSource(identity: CanonicalIdentity, signal: AbortSignal): Promise<CanonicalTranscript | undefined>;
   events: import("./canonical-events.ts").CanonicalEventsDeps;
+  /** GET /v1/sessions/:id/live (live-tail.ts): the same pointers, store and checks, read as the manifest advances. */
+  live: NonNullable<import("./app.ts").ReadApiDeps["live"]>;
   /** share-transcript only: the same read, with every pointer and stored record shown to the proof first. */
   share: Pick<import("./session-share-transcript.ts").ShareTranscriptDeps, "source" | "generation" | "deadlineMs" | "fenceMs">;
   /** share-transcript only (session-share-fence.ts). Absent without PIPELINE_KEY_PREFIX, the ledger's key root. */
@@ -243,6 +248,9 @@ export async function serviceCanonicalDeps(
     const raw = buildLockerStore(env, { fetch: bounded, ...(credentials ? { credentials } : {}), ...(gcsToken ? { gcsToken } : {}) });
     return { readerMaxRuleset: maximum, store: raw.store, provider: raw.provider, bucket: raw.bucket, prefix, pointers: checkedPointers, decompress, ...(pinLaggingPointer ? { pinLaggingPointer } : {}), ...(fetchConcurrency > 1 ? { fetchConcurrency } : {}) };
   }
+  // One view of the watched manifests for the whole process, so viewers of a session share its reads. Each read
+  // carries its own deadline (SharedManifests), and no request's abort can end another viewer's.
+  const manifests = sharedManifests(deps(new AbortController().signal));
   // One share-transcript fence read; the slot backstop adds it up (shareFinalBackstopMs).
   const fenceMs = deadlineMs ?? CANONICAL_DEADLINE_MS_MIN;
   async function source(identity: CanonicalIdentity, signal: AbortSignal): Promise<CanonicalRows & { generation: string; exists: boolean }> {
@@ -271,6 +279,7 @@ export async function serviceCanonicalDeps(
       return shareFenced(deps(AbortSignal.timeout(fenceMs)).store, prefix.PIPELINE_KEY_PREFIX!, key);
     } } : {}),
     events: { source, ...deadline },
+    live: { tail: (identity, maxContent) => new LiveTail({ canonical: deps, manifests, originLabels: exactTrueFlag(env.MESSAGE_ORIGIN_LABELS_ENABLED) }, identity, maxContent), slots: new LiveSlots() },
     timing: { state: pointers.state, source, assumeNoTurns: env.READ_API_TIMING_ASSUME_NO_TURNS?.trim() === "true", ...deadline },
     turns: { harnesses: sqlSessionHarnesses(run), source, assumeNoLegacy: env.READ_API_TURNS_ASSUME_NO_LEGACY === "true", ...deadline },
     catalog: { state: pointers.state, source, ...deadline },

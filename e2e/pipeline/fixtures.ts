@@ -24,6 +24,7 @@ export const FIXTURES = {
   s3AfterReset: { sessionId: "0195f000-0000-7000-8000-00000000b003", originId: "origin-e2e-s3", marker: "pipesthreeafter" },
   s3Rearm: { sessionId: "0195f000-0000-7000-8000-00000000b004", originId: "origin-e2e-s3", marker: "pipesthreerearm" },
   buffered: { sessionId: "0195f000-0000-7000-8000-00000000b005", originId: "origin-e2e-buffered", marker: "pipebufferedmarker" },
+  live: { sessionId: "0195f000-0000-7000-8000-00000000d001", originId: "origin-e2e-live", marker: "pipelivemarker" },
   workGroupA: { sessionId: "0195f000-0000-7000-8000-00000000c001", originId: "origin-e2e-work-groups", marker: "pipeworkgroupalpha" },
   workGroupB: { sessionId: "0195f000-0000-7000-8000-00000000c002", originId: "origin-e2e-work-groups", marker: "pipeworkgroupbeta" },
 } as const satisfies Record<string, Fixture>;
@@ -31,8 +32,9 @@ export const FIXTURES = {
 /**
  * One Desktop-shaped delivery batch (the shape e2e/selfhost/acceptance.ts sends), with an explicit batch id and
  * record revision so a test can send the same records again under a new batch (stale) or a newer revision.
+ * `next` sends only one further assistant message, numbered from 1, as a session that keeps going does.
  */
-export async function deliveryBatch(tenant: Tenant, f: Fixture, opts: { batch: string; revision: number; agentName?: string }) {
+export async function deliveryBatch(tenant: Tenant, f: Fixture, opts: { batch: string; revision: number; agentName?: string; next?: number }) {
   const project = `/e2e/${f.marker}`;
   const base = { git_branch: null, project, session_id: f.sessionId, source: SOURCE };
   const event = (id: number, role: string, text: string, ts: number) => ({
@@ -45,7 +47,9 @@ export async function deliveryBatch(tenant: Tenant, f: Fixture, opts: { batch: s
     result_status: "completed", role, stop_reason: null, subagent_session_id: null, text,
     token_json: null, tool_use_id: null, ts_ms: ts, turn_id: `turn-${id}`,
   });
-  const payloads: [DeliveryKind, Record<string, unknown>][] = [
+  const payloads: [DeliveryKind, Record<string, unknown>][] = opts.next !== undefined ? [
+    ["session_event", event(2 + opts.next, "assistant", `${f.marker} live ${opts.next}`, STARTED_MS + 1000 + opts.next * 1000)],
+  ] : [
     ["session", {
       agent_name: opts.agentName ?? null, agent_version: null, cwd: project, discovery_state: "full", first_activity_ms: STARTED_MS,
       first_prompt: `${f.marker} first prompt`, git_branch: null, initial_commit: null,
@@ -59,7 +63,7 @@ export async function deliveryBatch(tenant: Tenant, f: Fixture, opts: { batch: s
     ["session_event", event(2, "assistant", `${f.marker} assistant answer`, STARTED_MS + 1000)],
   ];
   const records = payloads.map(([kind, payload], index) => {
-    const recordId = sha(`${f.originId}:${kind}:${f.sessionId}:${index}`);
+    const recordId = sha(`${f.originId}:${kind}:${f.sessionId}:${opts.next === undefined ? index : `next-${opts.next}`}`);
     return {
       kind, operation: "upsert" as const, origin_id: f.originId, payload, record_id: recordId,
       revision: opts.revision, revision_id: sha(`${recordId}:${opts.revision}:${JSON.stringify(payload)}`), schema_version: 1 as const,
