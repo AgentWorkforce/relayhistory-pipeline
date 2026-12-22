@@ -11,7 +11,7 @@
  *                              Both probes pin the effective mode once enabled: `admission` is "sync" | "async" |
  *                              "drain", and async / drain add `consumer` { ok, state, backlog, oldestAgeMs,
  *                              deadLettered, inFlight, lastScanAgeMs }. A dormant edge reports neither.
- *   POST /v1/delivery/batches  rth:sync   (app.ts, unchanged handler)
+ *   POST /v1/delivery/batches  rth:sync or opt-in single-use shepherd:batch (docs/contracts/shepherd-history-batch.md)
  *   POST /v1/turns/batches     rth:sync   (app.ts, unchanged handler)
  *   GET  /v1/delivery/limits   rth:sync   (app.ts, unchanged handler) plus sessionDeletion:false and sessionReset:false
  *                              at the top level (SELFHOST_CAPABILITIES): the Desktop shows its delete and reset
@@ -60,6 +60,8 @@
  *          admits the inbox through the hosted admitMessage. Startup refuses a Locker backend that does not
  *          honour conditional writes (locker.ts assertConditionalWrites). /readyz follows the consumer.
  *   drain  the synchronous request path again, while the consumer keeps admitting the inbox.
+ *   Opt-in shepherd batches always use uncached introspection. In async mode they check the
+ *   admission outcome, returning 202 for a pending inbox item and 200 only on admission.
  *
  * INGEST_CLAIM_LOCK_BUSY (selfhost-config.ts; default off): =on makes a claim that loses its lock wait
  * (55P03/40P01) a 429 delivery_busy with Retry-After 5-10 s instead of a 503 on the synchronous request path
@@ -97,7 +99,8 @@ import { s3Ledger, serverLedgerParallel, withSqlControlMirror } from "./ledger-s
 import { tenantLimiter, type TenantLimiter } from "./tenant-limiter.ts";
 import type { Ledger, LedgerTenant } from "./ledger.ts";
 import type { SqlRun } from "./ledger-sql.ts";
-import { relaycontrolIngestIdentity, selfhostIntrospector } from "./selfhost-auth.ts";
+import { shepherdVerifier } from "./shepherd-batch.ts";
+import { bearerOf, relaycontrolIngestIdentity, selfhostIntrospector } from "./selfhost-auth.ts";
 import { SELFHOST_INGEST_ROLE, defaultAsyncMaxPerOrg, selfhostIngestConfig, selfhostLedgerLogCommit, type SelfhostIngestSettings } from "./selfhost-config.ts";
 import { LogStreams } from "./ledger-log-admit.ts";
 import { LogMaterializer } from "./ledger-log-materialize.ts";
@@ -720,7 +723,7 @@ function probeFields(runtime: SelfhostIngestRuntime | null): Record<string, unkn
 const envelope = (code: string, message: string, correlationId: string, extra: Record<string, unknown> = {}) => ({ error: { code, message, ...extra }, correlationId });
 
 /** node:http in front of the runtime (null: dormant). */
-export function selfhostIngestHttpServer(runtime: SelfhostIngestRuntime | null): Server {
+export function selfhostIngestHttpServer(runtime: SelfhostIngestRuntime | null, verifyBatch?: ReturnType<typeof shepherdVerifier>): Server {
   const server = createServer((req, res) => {
     void (async () => {
       const correlationId = correlationOf(req);
@@ -759,7 +762,15 @@ export function selfhostIngestHttpServer(runtime: SelfhostIngestRuntime | null):
         // Identity before any body byte is read.
         let identity: IngestIdentity | undefined;
         if (!erase) try {
-          identity = await runtime.verify(req.headers.authorization);
+          const token = bearerOf(req.headers.authorization);
+          if (token?.startsWith("sh_hb_")) {
+            if (!verifyBatch || req.method !== "POST" || req.url !== "/v1/delivery/batches" ||
+                req.headers["content-encoding"] !== undefined || req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json")
+              throw new AuthError(401, "invalid_token", "invalid or expired token");
+            identity = await verifyBatch(token);
+          } else {
+            identity = await runtime.verify(req.headers.authorization);
+          }
         } catch (error) {
           const e = error instanceof AuthError ? error : new AuthError(503, "relaycontrol_unavailable", "token introspection is unavailable");
           log.info("session ingest", { route: "ingest.auth", outcome: e.code, status: e.status, correlation_id: correlationId });
@@ -771,7 +782,7 @@ export function selfhostIngestHttpServer(runtime: SelfhostIngestRuntime | null):
         }
 
         // A consent-only token (rth:consent, no rth:sync) may reach the upload-consent write and nothing else.
-        if (identity && path !== UPLOAD_CONSENT_PATH && !(identity.scopes ?? []).includes(SYNC_SCOPE)) {
+        if (identity && !identity.shepherdBatch && path !== UPLOAD_CONSENT_PATH && !(identity.scopes ?? []).includes(SYNC_SCOPE)) {
           log.info("session ingest", { route: "ingest.auth", outcome: "forbidden", status: 403, correlation_id: correlationId });
           await drainSmallBody(req);
           return sendJson(req, res, 403, envelope("forbidden", `missing required scope: ${SYNC_SCOPE}`, correlationId), { "x-correlation-id": correlationId });
@@ -842,8 +853,9 @@ export async function startSelfhostIngestService(
   options: { host?: string; port?: number; build?: RuntimeBuilder } = {},
 ): Promise<SelfhostIngestService> {
   const config = selfhostIngestConfig(env);
+  const verifyBatch = config.enabled && config.shepherdBatch ? shepherdVerifier(config, env) : undefined;
   const runtime = config.enabled ? await (options.build ?? productionRuntime)(config, env) : null;
-  const server = selfhostIngestHttpServer(runtime);
+  const server = selfhostIngestHttpServer(runtime, verifyBatch);
   try {
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);

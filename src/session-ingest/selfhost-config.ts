@@ -10,6 +10,8 @@
  *                                    unset | "" | "false" (default: off) | exactly "true"; anything else is a
  *                                    startup error. Serves POST /v1/delivery/sessions/selection with enabled:false
  *                                    (per-session erase) and needs migration 043910 applied.
+ *   RELAYHISTORY_SELFHOST_SHEPHERD_BATCH
+ *                                    true enables single-use ChatGPT batch grants. Default false.
  *   RELAYHISTORY_SELFHOST_HEARTBEAT_ACCEPT
  *                                    unset | "" | "false" (default: off, the route answers 501) | exactly "true";
  *                                    anything else is a startup error. Serves POST /v1/onboarding/heartbeat as an
@@ -237,6 +239,7 @@ export interface SelfhostIngestSettings {
   sessionSelection: boolean;
   /** RELAYHISTORY_SELFHOST_HEARTBEAT_ACCEPT: answer the Desktop's onboarding heartbeat 204 (discarded). Default off. */
   heartbeatAccept: boolean;
+  shepherdBatch?: true;
   /** RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS: the capture policy upload check (capture-policy.ts). Default report. */
   capturePolicyUploads: CapturePolicyUploadsMode;
   /** INGEST_UPLOAD_CONSENT (upload-consent.ts): off (default) | report | hold-only | enforce. */
@@ -603,6 +606,9 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
   if (!selfhostIngestEnabled(env)) return { enabled: false, port: port(env) };
   const sessionSelection = selfhostSessionSelectionEnabled(env);
   const heartbeatAccept = selfhostHeartbeatAcceptEnabled(env);
+  const shepherdBatch = env.RELAYHISTORY_SELFHOST_SHEPHERD_BATCH;
+  if (shepherdBatch && shepherdBatch !== "true" && shepherdBatch !== "false")
+    throw new Error("RELAYHISTORY_SELFHOST_SHEPHERD_BATCH must be true or false");
   const capturePolicyUploads = selfhostCapturePolicyUploads(env);
   const uploadConsent = uploadConsentEnforcement(env[UPLOAD_CONSENT_VAR]);
   const introspectPositiveTtlMs = selfhostIntrospectPositiveTtlMs(env);
@@ -648,6 +654,7 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
     maxPerOrg: bounded(env, "INGEST_MAX_PER_ORG", 32, 1, 1000),
     sessionSelection,
     heartbeatAccept,
+    ...(shepherdBatch === "true" ? { shepherdBatch: true as const } : {}),
     capturePolicyUploads,
     uploadConsent,
     introspectPositiveTtlMs,
