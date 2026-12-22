@@ -29,7 +29,7 @@ import { createHash } from "node:crypto";
 import { parseUploadGenerationPrefix } from "../../packages/object-store/src/layout.ts";
 import type { BeforeFetch, ConditionalPutter, EraseCheckpoint, LifecycleRead, ListedVersion, PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
 import { layoutComponent } from "../shared/layout-component.ts";
-import { newSummarySentinelBody, SUMMARY_SENTINEL_CONTENT_TYPE, SUMMARY_SENTINEL_META, SUMMARY_SENTINEL_META_VALUE, summarySentinelKeys } from "./summary-sentinel.ts";
+import { newSummarySentinelBody, SUMMARY_SENTINEL_CONTENT_TYPE, SUMMARY_SENTINEL_META, SUMMARY_SENTINEL_META_VALUE, SUMMARY_SENTINEL_SIZE, summarySentinelKeys } from "./summary-sentinel.ts";
 
 /** The fan-out redrive window (neon-s3-erasure/job.ts STAGED_ERASE_AFTER_MS, pinned by a test). */
 export const STAGED_MIN_AGE_MS = 48 * 60 * 60 * 1000;
@@ -277,7 +277,11 @@ export interface SessionEraseBytesResult {
   pointerObjects: number;
   /** Distinct staged keys deleted (dry run: found). */
   stagedObjects: number;
-  /** Versions and delete markers deleted (dry run: found). */
+  /**
+   * Versions and delete markers deleted (dry run: found). A summary sentinel this eraser installed earlier (this run or
+   * a previous one) and now replaces is not counted, so a rerun or sweep pass with no late write reports 0; see
+   * `summarySentinelsReplaced`.
+   */
   versionsDeleted: number;
   /** Staged versions kept because they are inside the redrive window. */
   stagedPendingVersions: number;
@@ -292,6 +296,8 @@ export interface SessionEraseBytesResult {
   verified: boolean;
   /** With summary sentinels: the sentinel keys pinned this run, and directories whose fence did not settle. */
   summarySentinels?: number;
+  /** With summary sentinels: earlier sentinel versions purged when this run installed fresh ones (not in versionsDeleted). */
+  summarySentinelsReplaced?: number;
   unsettledSentinelDirs?: number;
 }
 
@@ -570,7 +576,7 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
   // only versions verification accepts (each must still be current).
   const pinned = new Map<string, string>();
   const isPinned = (v: ListedVersion) => !v.deleteMarker && pinned.get(v.key) === v.versionId;
-  let unsettledDirs = 0;
+  let unsettledDirs = 0, sentinelsReplaced = 0;
   const sentinels = dryRun ? undefined : opts.summarySentinels;
   if (sentinels) {
     await sentinels.preflight?.(opts.requestGate);
@@ -581,7 +587,7 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
     // every connection and starve authorization.
     await pool(dirs, 1, async (dir) => {
       if (!await fenceSummaryDir(eraser, sentinels, targets, dir, pinned, { authorize, now, maxRuns, settled, ...gateCtx, scope: (suffix) => `${scopeOf(key, { kind: "transcript", prefix: dir })}:${suffix}`,
-        deleted: (n, keysDeleted) => { versions += n; for (const k of keysDeleted) keys.transcript.add(k); } })) unsettledDirs++;
+        deleted: (n, keysDeleted, replaced) => { versions += n; sentinelsReplaced += replaced; for (const k of keysDeleted) keys.transcript.add(k); } })) unsettledDirs++;
     });
   }
 
@@ -684,7 +690,7 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
     incompleteTargets: incomplete,
     deferredPointerTargets: deferredPointers,
     verified: !dryRun && remaining === 0 && pendingBudget === 0 && incomplete === 0 && deferredPointers === 0 && unsettledDirs === 0,
-    ...(sentinels ? { summarySentinels: pinned.size, unsettledSentinelDirs: unsettledDirs } : {}),
+    ...(sentinels ? { summarySentinels: pinned.size, unsettledSentinelDirs: unsettledDirs, summarySentinelsReplaced: sentinelsReplaced } : {}),
   };
   log({
     event: "session_erase_bytes", dry_run: dryRun, targets: targets.length, transcript_objects: result.transcriptObjects,
@@ -692,7 +698,7 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
     staged_pending_versions: stagedPending, incomplete_targets: incomplete,
     deferred_pointer_targets: deferredPointers, remaining_versions: remaining,
     verify_budget_exhausted: pendingBudget, verified: result.verified,
-    ...(sentinels ? { summary_sentinels: pinned.size, unsettled_sentinel_dirs: unsettledDirs } : {}),
+    ...(sentinels ? { summary_sentinels: pinned.size, unsettled_sentinel_dirs: unsettledDirs, summary_sentinels_replaced: sentinelsReplaced } : {}),
   });
   return result;
 }
@@ -779,15 +785,28 @@ async function sessionDirs(eraser: PagedEraser, key: SessionEraseKey, targets: r
  * Returns false when the bounded rounds did not settle (the run stays unverified and is retried).
  */
 async function fenceSummaryDir(eraser: PagedEraser, port: SummarySentinelPort, targets: readonly EraseTarget[], dir: string,
-  pinned: Map<string, string>, ctx: SentinelCtx & { scope: (suffix: string) => string; deleted: (n: number, keys: readonly string[]) => void;
+  pinned: Map<string, string>, ctx: SentinelCtx & { scope: (suffix: string) => string;
+    /** `n` purged versions that are not earlier sentinels (late or pre-erase objects), their keys, and `replaced` earlier sentinels. */
+    deleted: (n: number, keys: readonly string[], replaced: number) => void;
     /** The caller's successor cutoff: an unsettled version is never erased (it keeps the dir, and the run, unsettled). */
     settled: (v: ListedVersion) => boolean }): Promise<boolean> {
   const sentinelKeys = summarySentinelKeys(dir);
   assertAllowed(targets, sentinelKeys);
+  // Every sentinel version this run installed here (a later round replaces an earlier round's).
+  const installed = new Set<string>();
+  // An earlier sentinel being replaced is not a late object: a version this run installed, or a version at a sentinel key
+  // with exactly the sentinel's constant size. Size is used ONLY for this count (operational, never proof): verification
+  // still accepts nothing but the pinned version ids. A version without a listed size is counted (conservative).
+  const earlierSentinel = (v: ListedVersion) => !v.deleteMarker && sentinelKeys.includes(v.key)
+    && (installed.has(JSON.stringify([v.key, v.versionId])) || v.size === SUMMARY_SENTINEL_SIZE);
   return port.summaryLocks(sentinelKeys, async () => {
     for (let round = 0; round < SENTINEL_ROUNDS; round++) {
       await ctx.authorize();
-      for (const k of sentinelKeys) pinned.set(k, await installSentinel(eraser, port.store, dir, k, ctx));
+      for (const k of sentinelKeys) {
+        const id = await installSentinel(eraser, port.store, dir, k, ctx);
+        pinned.set(k, id);
+        installed.add(JSON.stringify([k, id]));
+      }
       const isKept = (v: ListedVersion) => !v.deleteMarker && pinned.get(v.key) === v.versionId;
       let checkpoint: EraseCheckpoint | null = null, traversed = false;
       for (let r = 0; r < ctx.maxRuns && !traversed; r++) {
@@ -798,7 +817,8 @@ async function fenceSummaryDir(eraser: PagedEraser, port: SummarySentinelPort, t
           beforeDelete: async (doomed) => {
             assertAllowed(targets, doomed.map((v) => v.key));
             if (doomed.some(isKept)) refuse("sentinel_delete_refused");
-            ctx.deleted(doomed.length, [...new Set(doomed.map((v) => v.key))]);
+            const late = doomed.filter((v) => !earlierSentinel(v));
+            ctx.deleted(late.length, [...new Set(late.map((v) => v.key))], doomed.length - late.length);
           },
         });
         if (res.status === "traversed") traversed = true; else checkpoint = res.checkpoint;

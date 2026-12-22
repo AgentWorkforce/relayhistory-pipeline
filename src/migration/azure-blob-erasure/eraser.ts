@@ -164,6 +164,8 @@ export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser &
         throw coded("erasure_inventory", "incomplete blob entry");
       const etag = xmlText(props, "Etag")?.replace(/^"|"$/g, "");
       const modified = Date.parse(xmlText(props, "Last-Modified") ?? "");
+      const lengthText = deleted ? undefined : xmlText(props, "Content-Length");
+      const size = lengthText !== undefined && /^\d{1,15}$/.test(lengthText) ? Number(lengthText) : undefined;
       const id = snapshot !== undefined ? `${SNAPSHOT}${snapshot}` : version ?? "null";
       // Unversioned base blobs are current by definition; versions say so explicitly.
       const latest = !deleted && snapshot === undefined && (version === undefined ? true : current === true);
@@ -174,6 +176,7 @@ export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser &
         deleteMarker: deleted,
         ...(Number.isFinite(modified) ? { lastModified: modified } : {}),
         ...(etag && !deleted ? { etag } : {}),
+        ...(size !== undefined ? { size } : {}),
       });
     }
     // Pagination must be proven: NextMarker present (empty when done).

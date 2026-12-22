@@ -20,6 +20,7 @@ import { readFileSync } from "node:fs";
 import { masterKeyring, parseMasterKeys } from "../../shared/keyring.ts";
 import { assertNoExpiryUnderRoot, assertSentinelEncryption, eraseDiscoveredSessionBytes, SessionEraseRefused, type SummarySentinelPort } from "../selfhost-eraser.ts";
 import { s3SentinelPreflight, summaryLockPort } from "../selfhost-runtime.ts";
+import { sessionEraseWorker, type EraseLedger, type SweepPass } from "../runtime.ts";
 import { isSummarySentinel, SUMMARY_SENTINEL_META, summarySentinelKeys } from "../summary-sentinel.ts";
 
 const ROOT = "96bulls", ORG = "org-a", WS = "ws-1", SRC = "claude", SID = "abc";
@@ -225,6 +226,58 @@ describe("summary sentinel: install, purge, verify", () => {
     // Idempotent rerun: reinstalls under the locks, purges the previous sentinel versions, still verified.
     const again = await erase(s, port(s, locks()));
     expect(again.verified).toBe(true);
+    assertFenced(s, DIR); assertFenced(s, DIR2);
+    // The replaced sentinels are not late objects (review MAJOR 1): nothing late landed, so nothing is counted.
+    expect(again.versionsDeleted).toBe(0);
+    expect(again.transcriptObjects).toBe(0);
+    expect(again.summarySentinelsReplaced).toBe(4);
+  });
+
+  test("counts: the first erase counts the pre-erase summary versions; a rerun counts only real late objects, never replaced sentinels", async () => {
+    const s = seed();
+    const first = await erase(s, port(s, locks()));
+    // Pre-erase SHORT versions (2) and the LONG delete marker are real objects and count; nothing was replaced yet.
+    expect(first.summarySentinelsReplaced).toBe(0);
+    expect(first.versionsDeleted).toBe(s.deletes.length);
+    // A late transcript object in a fenced dir: exactly 1.
+    s.single(`${DIR}raw/0000000002-0-late0001.ndjson.zst`, bytes("late transcript chunk"));
+    const one = await erase(s, port(s, locks()));
+    expect(one.verified).toBe(true);
+    expect(one.versionsDeleted).toBe(1);
+    expect(one.transcriptObjects).toBe(1);
+    expect(one.summarySentinelsReplaced).toBe(4);
+    assertFenced(s, DIR); assertFenced(s, DIR2);
+    // A late summary the legacy writer lands over the sentinel (it re-HEADs and If-Matches the sentinel's ETag): 1.
+    expect((await legacyWrite(s)).outcome).toBe("written");
+    const summary = await erase(s, port(s, locks()));
+    expect(summary.verified).toBe(true);
+    expect(summary.versionsDeleted).toBe(1);
+    expect(summary.transcriptObjects).toBe(1);
+    expect(summary.summarySentinelsReplaced).toBe(4);
+    assertFenced(s, DIR);
+  });
+
+  test("sweep pass (runtime): no late write settles lateObjects 0; one late object settles lateObjects 1", async () => {
+    const s = seed();
+    expect((await erase(s, port(s, locks()))).verified).toBe(true);
+    const work = { ...KEY, bucket: "b", keyRoot: ROOT, storeRef: "a".repeat(64), sessionIds: [SID] };
+    const pass: SweepPass = { ...work, requestId: "r", passNo: 1, leaseToken: "t",
+      hardStopAt: new Date(Date.now() + 86_400_000).toISOString(), leaseUntil: new Date(Date.now() + 15 * 60_000).toISOString() };
+    const settles: string[] = [];
+    const sweep = () => sessionEraseWorker({
+      ledger: { admission: async () => "worker_transition", next: async () => null, release: async () => {},
+        sweepClaim: async () => pass, sweepAuthorize: async () => 600_000,
+        sweepSettle: async (_p: SweepPass, o: object) => { settles.push(JSON.stringify(o)); } } as unknown as EraseLedger,
+      identity: { bucket: "b", keyRoot: ROOT, storeRef: "a".repeat(64) },
+      bytes: { stagesAbsent: async () => true, erase: (_k, authorize, o) => erase(s, o?.summarySentinels ? port(s, locks()) : undefined, { authorize }) },
+      search: { erase: async () => {} },
+      searchLock: async (_w, fn) => fn(),
+    }).scan();
+    await sweep();
+    expect(settles).toEqual(['{"lateObjects":0}']);
+    s.single(`${DIR2}raw/0000000003-0-late0002.ndjson.zst`, bytes("late"));
+    await sweep();
+    expect(settles).toEqual(['{"lateObjects":0}', '{"lateObjects":1}']);
     assertFenced(s, DIR); assertFenced(s, DIR2);
   });
 
