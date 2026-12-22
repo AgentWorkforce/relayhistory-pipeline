@@ -94,6 +94,24 @@ describe("lagging search answers", () => {
     expect((await part.get("/v1/sessions/s-lag/events?workspace=ws-a")).status).toBe(501);
   });
 
+  test("session reads of a lagging session carry the marker and header, as the list does (review m1)", async () => {
+    for (const path of ["/v1/sessions/s-lag/events?workspace=ws-a", "/v1/events?workspace=ws-a&session=s-lag"]) {
+      const r = rig({ sessions: [], overflow: false, lagging: ["s-lag"] }, { lagging: 900_000 });
+      const res = await r.get(path);
+      expect(res.status, path).toBe(200);
+      expect(res.headers.get("X-Sessions-Read-Incomplete"), path).toBe("lagging");
+      const body = await res.json() as any;
+      expect(body.incomplete, path).toEqual({ reason: "lagging", sessions: ["s-lag"] });
+      expect(body.events.length, path).toBeGreaterThan(0);
+      expect(r.logs.find((l) => l.reason === "lagging_served"), path).toMatchObject({ lagging_sessions: 1 });
+      // Complete (not lagging): no marker, unchanged.
+      const plain = rig({ sessions: [], overflow: false, lagging: [] }, { lagging: 900_000 });
+      const ok = await plain.get(path);
+      expect(ok.headers.get("X-Sessions-Read-Incomplete"), path).toBeNull();
+      expect((await ok.json() as any).incomplete, path).toBeUndefined();
+    }
+  });
+
   test("a state that does not answer lagging when asked, or answers it malformed, is unavailable (503), never complete", async () => {
     for (const answer of [{ sessions: [], overflow: false }, { sessions: [], overflow: false, lagging: [""] }, { sessions: [], overflow: false, lagging: "s" as never }] as Answer[]) {
       const r = rig(answer, { lagging: 900_000 });

@@ -253,12 +253,20 @@ async function finishPage(deps: PageDeps, input: EventQuery, { candidates, rows 
  * the one session when `sessionId` is given, else any of the org's, capped.
  */
 export async function partialSessions(deps: PageDeps, orgId: string, sessionId?: string, workspaceId?: string): Promise<string[]> {
+  return (await partialSessionsState(deps, orgId, sessionId, workspaceId)).sessions;
+}
+
+/**
+ * partialSessions, plus (READ_API_LAGGING_AS_COMPLETE, the adapter only) the sessions answered from a certified
+ * lag-safe complete pass: not partial, but the answer must say so (session reads carry the `lagging` marker).
+ */
+export async function partialSessionsState(deps: PageDeps, orgId: string, sessionId?: string, workspaceId?: string): Promise<{ sessions: string[]; lagging: string[] }> {
   if (deps.adapter) {
     if (!workspaceId) throw new Error("verified workspace required");
     const result = await adapterPartials(deps, orgId, workspaceId, sessionId);
     // A truncated check can never admit a session as complete.
     if (result.overflow) throw new SearchIndexError("unavailable", true);
-    return [...result.sessions];
+    return { sessions: [...result.sessions], lagging: [...(result.lagging ?? [])] };
   }
   if (!deps.ch) throw new Error("read search binding missing");
   const q = buildPartialSessionsQuery(deps.ch.database, orgId, sessionId);
@@ -267,7 +275,7 @@ export async function partialSessions(deps: PageDeps, orgId: string, sessionId?:
     timeoutMs: deps.timeoutMs ?? 3_000,
     params: q.params,
   });
-  return rows.map((r) => r.session_id);
+  return { sessions: rows.map((r) => r.session_id), lagging: [] };
 }
 
 export interface WorkspacePartials {

@@ -92,7 +92,7 @@ import { ClickHouseError, type ClickHouseClient } from "../session-pipeline/vend
 import { SearchIndexError } from "@rhc/search-index/contracts.ts";
 import type { SearchServiceBinding } from "../session-pipeline/search-adapter.ts";
 import { CursorError, decodeBackendCursor, decodeCursor, decodeRelevanceCursor, relevanceFingerprint } from "./cursor.ts";
-import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace, readBufferedEventPage, readEventPage, type Liveness } from "./page.ts";
+import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace, partialSessionsState, readBufferedEventPage, readEventPage, type Liveness } from "./page.ts";
 import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
 import { LiveBusy, LiveResync, type LiveTail } from "./live-tail.ts";
@@ -973,20 +973,24 @@ export function createReadApi(deps: ReadApiDeps) {
    * Session reads: erased → empty page; history older than the floor → 501;
    * a partial session (`needs_full = 1`) → 501 `session_partial` when
    * pagination starts (no cursor), so the caller reads it from relayhistory.
+   * READ_API_LAGGING_AS_COMPLETE: a session the state lists as lagging is served, and the gate returns the
+   * `incomplete` marker its answer must carry (with X-Sessions-Read-Incomplete), as workspace search does.
    */
   async function sessionGate(
     identity: VerifiedIdentity, sessionId: string, source: string | undefined, continuing: boolean,
     /** The same sessionStart answer when the owner-buffered events branch already asked it (one call per request). */
     known?: Awaited<ReturnType<Liveness["sessionStart"]>>,
-  ): Promise<"empty" | "ok"> {
+  ): Promise<"empty" | "ok" | { incomplete: SearchIncomplete }> {
     const start = known ?? (await deps.liveness.sessionStart(identity.orgId, identity.workspaceId, sessionId, source));
     if (start.pointers > 0 && start.live === 0) return "empty";
     if (deps.completeSinceMs > 0) {
       if (start.createdAtMs === null) throw unsupported("history_floor_unknown_session");
       if (start.createdAtMs < deps.completeSinceMs) throw unsupported("history_floor");
     }
-    if (!continuing && (await partialSessions(pageDeps(), identity.orgId, sessionId, identity.workspaceId)).length > 0) throw unsupported("session_partial");
-    return "ok";
+    if (continuing) return "ok";
+    const partials = await partialSessionsState(pageDeps(), identity.orgId, sessionId, identity.workspaceId);
+    if (partials.sessions.length > 0) throw unsupported("session_partial");
+    return partials.lagging.length > 0 ? { incomplete: { reason: "lagging", sessions: partials.lagging } } : "ok";
   }
 
   /**
@@ -1351,13 +1355,18 @@ export function createReadApi(deps: ReadApiDeps) {
         if (objectCursor) throw cursorTransition();
       }
       if (objectCursor) throw unsupported("canonical_cursor_scope");
-      if ((await sessionGate(identity, sessionId, source, cursor !== undefined, start)) === "empty")
+      const gate = await sessionGate(identity, sessionId, source, cursor !== undefined, start);
+      if (gate === "empty")
         return c.json({ sessionId, events: [], nextCursor: null, correlationId: c.get("correlationId") });
       const page = await gatedPage(
         c,
         { orgId: identity.orgId, workspaceId: identity.workspaceId, sessionId, source, order, limit, maxContent, cursor },
       );
       const events = includeMessageId ? await withMessageIds(identity, sessionId, source, page.events) : page.events;
+      if (gate !== "ok") {
+        skippedPartials(c, gate.incomplete);
+        return c.json({ sessionId, events, nextCursor: page.nextCursor, incomplete: gate.incomplete, correlationId: c.get("correlationId") });
+      }
       return c.json({ sessionId, events, nextCursor: page.nextCursor, correlationId: c.get("correlationId") });
     } catch (error) {
       if (error instanceof CanonicalReadError) return fail(c, unsupported(`message_id_canonical_${error.reason}`, error.details));
@@ -1493,9 +1502,14 @@ export function createReadApi(deps: ReadApiDeps) {
 
       if (sessionId !== undefined) {
         base.limit = clampLimit(single(c, "limit"), EVENTS_DEFAULT_LIMIT, EVENTS_MAX_LIMIT);
-        if ((await sessionGate(identity, sessionId, source, cursor !== undefined && mode === "exact")) === "empty")
+        const gate = await sessionGate(identity, sessionId, source, cursor !== undefined && mode === "exact");
+        if (gate === "empty")
           return c.json({ events: [], nextCursor: null, correlationId: c.get("correlationId") });
         const page = await gatedPage(c, base);
+        if (gate !== "ok") {
+          skippedPartials(c, gate.incomplete);
+          return c.json({ events: page.events, nextCursor: page.nextCursor, incomplete: gate.incomplete, correlationId: c.get("correlationId") });
+        }
         return c.json({ events: page.events, nextCursor: page.nextCursor, correlationId: c.get("correlationId") });
       }
 
