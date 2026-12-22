@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { handle, type Env } from "../../../packages/session-read-worker/src/index.ts";
-import { createReadApi, type ReadApiDeps } from "../app.ts";
+import { createReadApi, SESSION_OPEN_SOURCE_MISSING_RETRY_S, type ReadApiDeps } from "../app.ts";
 import { CanonicalReadError } from "../canonical.ts";
 import { CANONICAL_CURSOR_PREFIX } from "../canonical-events.ts";
 import { sessionOpenCanonicalFlag } from "../config.ts";
@@ -325,4 +325,34 @@ test("a named source fenced during a failed read is a 404 on first and cursor pa
   expect((await odd.get()).status).toBe(503);
   expect(control.counts()).toMatchObject({ queries: 0, partials: 0 });
   expect(odd.counts()).toMatchObject({ queries: 0, partials: 0 });
+});
+
+test("a live pointer with no snapshot is a 503 with a longer Retry-After and its own log reason; transient faults keep 1 s", async () => {
+  const run = async (source: NonNullable<ReadApiDeps["canonicalEvents"]>["source"]) => {
+    const f = fixture();
+    const logs: Record<string, unknown>[] = [];
+    f.deps.log = fields => { logs.push(fields); };
+    f.deps.canonicalEvents!.source = source;
+    const res = await f.get();
+    return { res, body: JSON.stringify(await res.json()), logs, counts: f.counts() };
+  };
+  const missing = await run(async () => ({ rows: [], generation: "", legacyCoverage: null, exists: false }) as never);
+  expect(missing.res.status).toBe(503);
+  expect(missing.res.headers.get("Retry-After")).toBe(String(SESSION_OPEN_SOURCE_MISSING_RETRY_S));
+  // The response reason is unchanged for clients; only the log line and the hint differ.
+  expect(missing.body).toContain("events_canonical_source_generation_changed");
+  expect(missing.logs.filter(l => l.reason === "session_open_canonical_source_missing")).toHaveLength(1);
+  expect(missing.logs.some(l => l.reason === "session_open_canonical_retry")).toBe(false);
+  expect(missing.counts).toMatchObject({ queries: 0, partials: 0 });
+
+  const transient = await run(async () => { throw new CanonicalReadError("deadline"); });
+  expect(transient.res.status).toBe(503);
+  expect(transient.res.headers.get("Retry-After")).toBe("1");
+  expect(transient.logs.filter(l => l.reason === "session_open_canonical_retry")).toHaveLength(1);
+  expect(transient.logs.some(l => l.reason === "session_open_canonical_source_missing")).toBe(false);
+
+  // A generation change with a stale snapshot (not a missing one) is not tagged missing.
+  const odd = await run(async () => ({ rows: [], generation: "not-hex", legacyCoverage: null, exists: true }) as never);
+  expect(odd.res.status).toBe(503);
+  expect(odd.res.headers.get("Retry-After")).toBe("1");
 });
