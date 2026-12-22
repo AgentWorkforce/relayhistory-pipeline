@@ -72,7 +72,7 @@ export class FakeS3Versions {
     const last = page[page.length - 1];
     const entries = page.map((e) => {
       const tag = e.v.marker ? "DeleteMarker" : "Version";
-      return `<${tag}><Key>${e.key}</Key><VersionId>${e.v.id}</VersionId><IsLatest>${e.latest}</IsLatest><LastModified>${new Date(e.v.at).toISOString()}</LastModified>${e.v.etag && !e.v.marker ? `<ETag>&quot;${e.v.etag}&quot;</ETag>` : ""}</${tag}>`;
+      return `<${tag}><Key>${e.key}</Key><VersionId>${e.v.id}</VersionId><IsLatest>${e.latest}</IsLatest><LastModified>${new Date(e.v.at).toISOString()}</LastModified>${e.v.etag && !e.v.marker ? `<ETag>&quot;${e.v.etag}&quot;</ETag>` : ""}${e.v.body && !e.v.marker ? `<Size>${e.v.body.byteLength}</Size>` : ""}</${tag}>`;
     }).join("");
     let xml = `<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult><Name>b</Name><Prefix>${prefix}</Prefix><IsTruncated>${truncated}</IsTruncated>`
       + (truncated && last ? `<NextKeyMarker>${last.key}</NextKeyMarker><NextVersionIdMarker>${last.v.id}</NextVersionIdMarker>` : "") + `${entries}</ListVersionsResult>`;

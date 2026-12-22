@@ -168,10 +168,12 @@ describe("20261105062220 coordination advisories: the advisory instance", () => 
     expect(SQL).not.toMatch(/ADD COLUMN incarnation uuid[^;]*DEFAULT/i);
     // Before: roll 062220 back, write pending, delivered and acked rows through 062000's v1, then re-apply 062220.
     await reset();
-    // 20261216060000 (share check) is the tip: its down comes off first.
+    // 20261222010000 (operator erase transition reclassify) is the tip: its down comes off first, then 20261216060000 (share check).
+    await db.exec(read("supabase/rollbacks/20261222010000_operator_erase_transition_reclassify.down.sql"));
     await db.exec(read("supabase/rollbacks/20261216060000_session_share_check.down.sql"));
     // 20261211001000 (owner session erase) comes off next.
     await db.exec(read("supabase/rollbacks/20261211001000_owner_session_erase.down.sql"));
+    await db.exec(read("supabase/rollbacks/20261208030000_operator_erase_unverified_receipts.down.sql"));
     await db.exec(read("supabase/rollbacks/20261208012000_work_group_evidence_bootstrap_activation.down.sql"));
     await db.exec(read("supabase/rollbacks/20261208011000_work_group_evidence_catch_up.down.sql"));
     await db.exec(read("supabase/rollbacks/20261208010000_work_group_hosted_evidence.down.sql"));
@@ -388,12 +390,14 @@ describe("20261105062220 rollback", () => {
     const h = harness(() => db);
     const message = async (sql: string) => { const m = await db.exec(sql).then(() => null, (e: Error) => e.message); await db.exec("ROLLBACK").catch(() => {}); return m; };
     try {
-      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual([SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", "upstream:20261205000000_buffered_gc_native_key_lookup.sql", PUB_AZURE_STEP, OP_AZURE_STEP, NS_AZURE_STEP, ORIGIN_STEP, "upstream:20261205174330_publication_azure_gc.sql", "upstream:20261206194818_coordination_advisor_dirty_workspaces.sql", "upstream:20261206200000_ingest_bookkeeping_cleanup_pages.sql", "upstream:20261206210000_work_groups.sql", "upstream:20261206211000_work_group_agent_identity.sql", "upstream:20261206212000_work_group_task_titles.sql", "upstream:20261206213000_session_claim_analysis_coverage.sql", "upstream:20261208000000_buffered_gc_defer_over_budget.sql", "upstream:20261208010000_work_group_hosted_evidence.sql", "upstream:20261208011000_work_group_evidence_catch_up.sql", "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql", "upstream:20261211001000_owner_session_erase.sql", "upstream:20261216060000_session_share_check.sql"]);
+      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual([SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", "upstream:20261205000000_buffered_gc_native_key_lookup.sql", PUB_AZURE_STEP, OP_AZURE_STEP, NS_AZURE_STEP, ORIGIN_STEP, "upstream:20261205174330_publication_azure_gc.sql", "upstream:20261206194818_coordination_advisor_dirty_workspaces.sql", "upstream:20261206200000_ingest_bookkeeping_cleanup_pages.sql", "upstream:20261206210000_work_groups.sql", "upstream:20261206211000_work_group_agent_identity.sql", "upstream:20261206212000_work_group_task_titles.sql", "upstream:20261206213000_session_claim_analysis_coverage.sql", "upstream:20261208000000_buffered_gc_defer_over_budget.sql", "upstream:20261208010000_work_group_hosted_evidence.sql", "upstream:20261208011000_work_group_evidence_catch_up.sql", "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql", "upstream:20261208030000_operator_erase_unverified_receipts.sql", "upstream:20261211001000_owner_session_erase.sql", "upstream:20261216060000_session_share_check.sql", "upstream:20261222010000_operator_erase_transition_reclassify.sql"]);
       expect(await message(DOWN)).toContain("a later migration is applied");
-      // 20261216060000 (share check) is the tip: its down comes off first.
+      // 20261222010000 (operator erase transition reclassify) is the tip: its down comes off first, then 20261216060000 (share check).
+      await db.exec(read("supabase/rollbacks/20261222010000_operator_erase_transition_reclassify.down.sql"));
       await db.exec(read("supabase/rollbacks/20261216060000_session_share_check.down.sql"));
       // 20261211001000 (owner session erase) comes off next.
       await db.exec(read("supabase/rollbacks/20261211001000_owner_session_erase.down.sql"));
+      await db.exec(read("supabase/rollbacks/20261208030000_operator_erase_unverified_receipts.down.sql"));
       await db.exec(read("supabase/rollbacks/20261208012000_work_group_evidence_bootstrap_activation.down.sql"));
       await db.exec(read("supabase/rollbacks/20261208011000_work_group_evidence_catch_up.down.sql"));
       await db.exec(read("supabase/rollbacks/20261208010000_work_group_hosted_evidence.down.sql"));

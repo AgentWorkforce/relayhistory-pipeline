@@ -599,6 +599,9 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
         throw new SearchIndexError("unavailable", true, "credentials");
       }
     }
+    // The caller's protected-deadline gate LAST, after signing and credential waits, immediately before dispatch:
+    // the whole per-request timeout must fit, or the request is refused unsent (every retry and index passes here).
+    if (context?.requestGate && !(context.requestGate() >= timeoutMs)) throw new SearchIndexError("unavailable", true, "deadline");
     let response: Response;
     let text: string;
     try {

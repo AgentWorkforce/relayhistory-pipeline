@@ -41,7 +41,8 @@ const SAMPLE = OWNED.find((k) => ingestHistory.functions[k]!.grants.length)!;
 /** A scratch checkout with exactly the files the generator reads and writes. */
 function scratch(): string {
   const dir = mkdtempSync(join(tmpdir(), "sessions-boundary-"));
-  for (const p of ["supabase/migrations", "supabase/rollbacks", "supabase/bootstrap", "src/hoopdb/sessions-function-acl.json", "src/hoopdb/migrate-guards.ts"]) {
+  // src/hoopdb/migrations: a lane may own a 96bulls migration (summary-erase-cutover, 0007), read as its grant source.
+  for (const p of ["supabase/migrations", "supabase/rollbacks", "supabase/bootstrap", "src/hoopdb/migrations", "src/hoopdb/sessions-function-acl.json", "src/hoopdb/migrate-guards.ts"]) {
     mkdirSync(dirname(join(dir, p)), { recursive: true });
     cpSync(join(root, p), join(dir, p), { recursive: true });
   }
@@ -113,6 +114,7 @@ describe("unified sessions function-boundary generator", () => {
       "supabase/rollbacks/20261206200000_ingest_bookkeeping_cleanup_pages.down.sql",
       "supabase/rollbacks/20261211001000_owner_session_erase.down.sql",
       "supabase/rollbacks/20261216060000_session_share_check.down.sql",
+      "supabase/rollbacks/20261222010000_operator_erase_transition_reclassify.down.sql",
     ]);
   });
 
