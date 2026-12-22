@@ -99,6 +99,20 @@ describe("certifyLagSafe", () => {
     expect(fx.writes).toEqual([]);
   });
 
+  test("an epoch already certified is not proved or written again (review m3)", async () => {
+    const fx = await io(plain, 3);
+    let manifests = 0;
+    const counting: LagCertifyIo = { ...fx, manifest: async (k) => { manifests++; return fx.manifest(k); },
+      snapshot: async (k) => { const s = (await fx.snapshot(k))!; return { ...s, last: { ...s.last!, lagSafeEpoch: "7" } }; } };
+    expect(await certifyLagSafe(plain.x.keys[0]!, counting)).toMatchObject({ status: "already_certified" });
+    expect(manifests).toBe(0);
+    expect(fx.writes).toEqual([]);
+    // Certified for an older epoch: proved and written for the current one.
+    const older: LagCertifyIo = { ...fx, snapshot: async (k) => { const s = (await fx.snapshot(k))!; return { ...s, last: { ...s.last!, lagSafeEpoch: "6" } }; } };
+    expect(await certifyLagSafe(plain.x.keys[0]!, older)).toMatchObject({ status: "certified", epoch: "7" });
+    expect(fx.writes).toEqual([["5", "7"]]);
+  });
+
   test("an append larger than the budget waits for the full pass", async () => {
     const fx = await io(plain, 1);
     expect(await certifyLagSafe(plain.x.keys[0]!, { ...fx, maxNewBytes: 10 })).toMatchObject({ status: "refused", reason: "append_too_large" });

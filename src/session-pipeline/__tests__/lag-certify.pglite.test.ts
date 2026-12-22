@@ -100,6 +100,8 @@ describe("lag certification against HoopDb", () => {
     const out = await certifyLagSafe(x.keys[0]!, io(r));
     expect(out).toMatchObject({ status: "certified", epoch: now, manifests: 1 });
     expect((await row(r)).lag_safe_epoch).toBe(now);
+    // The same epoch again: already certified, nothing read or written.
+    expect(await certifyLagSafe(x.keys[0]!, io(r))).toMatchObject({ status: "already_certified" });
     // Any later pointer change moves the epoch past the certificate; certifying the old epoch no longer lands.
     const sources = (await (io(r)).snapshot(x.keys[0]!))!.sources;
     await r.hoop.pg.query("UPDATE sessions.session_index SET revision=revision+1 WHERE manifest_key=$1", [x.keys[0]]);

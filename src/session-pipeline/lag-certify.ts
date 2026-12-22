@@ -73,7 +73,7 @@ export interface LagCertifyIo {
 
 export type LagCertifyOutcome =
   | { status: "certified"; scope: LagScope; epoch: string; manifests: number; newChunks: number; records: number }
-  | { status: "current" | "no_complete_pass" | "no_pointer"; scope?: LagScope }
+  | { status: "current" | "already_certified" | "no_complete_pass" | "no_pointer"; scope?: LagScope }
   | { status: "refused"; scope: LagScope; reason: string };
 
 /** The index of the chunk after which the chain equals `digest` (-1: the empty chain), or null when it never does. */
@@ -154,6 +154,9 @@ export async function certifyLagSafe(manifestKey: string, io: LagCertifyIo): Pro
   const { scope, last } = snap;
   if (!last) return { status: "no_complete_pass", scope };
   if (BigInt(snap.epoch) <= BigInt(last.epoch)) return { status: "current", scope };
+  // Already certified for this very epoch: nothing to read or write. (A re-proof could not withdraw it either: a
+  // refused certify() leaves the row as it was; only a complete record or an epoch move supersedes a certificate.)
+  if (last.lagSafeEpoch != null && last.lagSafeEpoch === snap.epoch) return { status: "already_certified", scope };
   const proof = await proveAppend(scope, last, snap, io);
   if (!proof.ok) return { status: "refused", scope, reason: proof.reason };
   if (!(await io.certify(scope, last.epoch, snap.epoch, snap.sources))) return { status: "refused", scope, reason: "epoch_moved" };

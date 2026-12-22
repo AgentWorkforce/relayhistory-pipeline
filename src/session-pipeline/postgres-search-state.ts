@@ -76,6 +76,8 @@ export interface LastComplete {
   canonicalId: string;
   /** manifest_key -> [manifest key, content_sha256 hex] (lag-certify.ts PointerSources). */
   sources: Record<string, [string, string]>;
+  /** The directory epoch this pass is already certified lag-safe for (lag_safe_epoch), if any. */
+  lagSafeEpoch?: string | null;
 }
 
 export function postgresSearchState(options: { reader?: TenantRunner; backendId: string; fromMs: number; schema?: string; lagCertify?: boolean }): SearchProjectionState & {
@@ -226,8 +228,8 @@ export function postgresSearchState(options: { reader?: TenantRunner; backendId:
     ...(options.lagCertify ? {
       async lastComplete(tx: SqlExecutor, scope: { orgId: string; workspaceId: string; harness: string; sessionId: string }): Promise<LastComplete | null> {
         await tx.query("SELECT set_config('bulls96_read.org_id',$1,true),set_config('bulls96_read.workspace_id',$2,true)", [scope.orgId, scope.workspaceId]);
-        const { rows } = await tx.query<{ epoch: string; at: Date | string; sources: { v?: unknown; canonical?: unknown; sources?: unknown } | null }>(
-          `SELECT last_complete_epoch::text AS epoch, last_complete_at AS at, last_complete_sources AS sources FROM ${table}
+        const { rows } = await tx.query<{ epoch: string; at: Date | string; sources: { v?: unknown; canonical?: unknown; sources?: unknown } | null; lag_safe: string | null }>(
+          `SELECT last_complete_epoch::text AS epoch, last_complete_at AS at, last_complete_sources AS sources, lag_safe_epoch::text AS lag_safe FROM ${table}
             WHERE backend_id=$1 AND org_id=$2 AND workspace_id=$3 AND source=$4 AND session_id=$5 AND last_complete_epoch IS NOT NULL
               AND coverage_from_ms=$6`,
           [backendId, scope.orgId, scope.workspaceId, scope.harness, scope.sessionId, fromMs]);
@@ -240,7 +242,7 @@ export function postgresSearchState(options: { reader?: TenantRunner; backendId:
           if (!Array.isArray(pair) || pair.length !== 2 || pair[0] !== key || typeof pair[1] !== "string") return null;
           out[key] = [pair[0], pair[1]];
         }
-        return { epoch: row.epoch, at: new Date(row.at), canonicalId: canonical, sources: out };
+        return { epoch: row.epoch, at: new Date(row.at), canonicalId: canonical, sources: out, lagSafeEpoch: row.lag_safe ?? null };
       },
       async certify(tx: SqlExecutor, scope: { orgId: string; workspaceId: string; harness: string; sessionId: string }, lastEpoch: string, epoch: string, sources: Record<string, [string, string]>): Promise<boolean> {
         await tx.query("SELECT set_config('bulls96_read.org_id',$1,true),set_config('bulls96_read.workspace_id',$2,true)", [scope.orgId, scope.workspaceId]);
