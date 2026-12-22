@@ -11,6 +11,8 @@ import { decodeBackendCursor, decodeCursor, encodeCursor } from "./cursor.ts";
 import type { EventQuery } from "./queries.ts";
 
 export const CANONICAL_CURSOR_PREFIX = "b96c1:";
+/** Log-only CanonicalReadError detail: the source has a live pointer but no snapshot object. */
+export const CANONICAL_SOURCE_MISSING = "source_missing";
 export interface CanonicalEventsDeps {
   source(identity: CanonicalIdentity, signal: AbortSignal): Promise<CanonicalRows & { generation: string; exists: boolean }>;
   deadlineMs?: number;
@@ -57,7 +59,10 @@ export async function canonicalEventPage(deps: CanonicalEventsDeps, liveness: Pi
         }, deps.deadlineMs ?? 3000);
       }),
     ]);
-    if (!snapshot.exists || !/^[a-f0-9]{64}$/.test(snapshot.generation) ||
+    // A live pointer whose snapshot is absent keeps the same response reason; the log-only detail
+    // `source_missing` lets the open path give it a longer retry and an alertable log line.
+    if (!snapshot.exists) throw new CanonicalReadError("source_generation_changed", 503, [CANONICAL_SOURCE_MISSING]);
+    if (!/^[a-f0-9]{64}$/.test(snapshot.generation) ||
         generation !== undefined && generation !== snapshot.generation && options.followGeneration !== true)
       throw new CanonicalReadError("source_generation_changed");
     const rows = snapshot.rows.filter(r => r.table === "convergence_events").map(({ row }) => {

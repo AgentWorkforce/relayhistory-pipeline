@@ -97,7 +97,7 @@ import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
 import { LiveBusy, LiveResync, type LiveTail } from "./live-tail.ts";
 import { LIVE_STALLED_MS, liveBody, liveFrames, type LiveLease, type LiveSlots, type LiveStats } from "./live-stream.ts";
-import { CANONICAL_CURSOR_PREFIX, canonicalEventPage, type CanonicalEventsDeps } from "./canonical-events.ts";
+import { CANONICAL_CURSOR_PREFIX, CANONICAL_SOURCE_MISSING, canonicalEventPage, type CanonicalEventsDeps } from "./canonical-events.ts";
 import { AnalysisReadError, admitResponse, assembleAnalyses, type AdmitRpc, type ReadRpc } from "../session-analysis/read.ts";
 import type { StoredAnalysisResult } from "../session-analysis/processor.ts";
 import { timingFromCanonical, type CanonicalRows } from "./session-timing-source.ts";
@@ -627,6 +627,12 @@ class HttpError extends Error {
 const unsupported = (reason: string, details: readonly string[] = []) =>
   new HttpError(501, "unsupported_by_backend", `not served by this backend: ${reason}`, reason, details);
 const bad = (message: string) => new HttpError(400, "bad_request", message);
+/**
+ * READ_API_SESSION_OPEN_CANONICAL: Retry-After for an open whose source has a live pointer but no snapshot yet.
+ * Longer than the 1 s transient hint, so a client's retry cap is not the only bound on load, and shorter than
+ * session_partial's 60 s, since the snapshot usually lands with the next upload.
+ */
+export const SESSION_OPEN_SOURCE_MISSING_RETRY_S = 10;
 
 /** POST /v1/coordination/advisories/:advisoryId/ack, exact; the self-host service reads its body. */
 export const ADVISORY_ACK_PATH = /^\/v1\/coordination\/advisories\/[^/]+\/ack$/u;
@@ -1244,8 +1250,12 @@ export function createReadApi(deps: ReadApiDeps) {
           if (objectCursor && error.reason === "source_generation_changed") throw cursorTransition();
           // A tenant mismatch is a refusal, never a retry; so is anything the objects answer as unsupported.
           if (error.status !== 503 || error.reason === "tenant_mismatch") throw unsupported(`events_canonical_${error.reason}`, error.details);
-          log({ route: c.req.routePath, reason: "session_open_canonical_retry", canonical_reason: error.reason, correlation_id: c.get("correlationId") });
-          c.header("Retry-After", "1");
+          // A missing snapshot is not a transient IO fault: it lasts until an upload lands, so it gets a
+          // longer hint and its own log reason (alert on it). Transient faults keep the 1 s hint.
+          const missing = error.details.includes(CANONICAL_SOURCE_MISSING);
+          log({ route: c.req.routePath, reason: missing ? "session_open_canonical_source_missing" : "session_open_canonical_retry",
+            canonical_reason: error.reason, correlation_id: c.get("correlationId") });
+          c.header("Retry-After", missing ? String(SESSION_OPEN_SOURCE_MISSING_RETRY_S) : "1");
           throw new HttpError(503, "backend_unavailable", "the session's objects could not be read; retry", `events_canonical_${error.reason}`);
         }
         const events = includeMessageId ? await withMessageIds(identity, sessionId, openSource, page.events) : page.events;
