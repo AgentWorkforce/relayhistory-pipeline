@@ -38,6 +38,7 @@
  * enforced by capture-policy.ts). No `control` (ordered-control) field is ever
  * produced here.
  */
+import { ingestControlFetch } from "./selfhost-control-transport.ts";
 import { CONSENT_SCOPE } from "./upload-consent.ts";
 import {
   createRelaycontrolIntrospector,
@@ -82,7 +83,7 @@ export function selfhostIntrospector(config: SelfhostAuthConfig, env: NodeJS.Pro
     validateUrl: (url) => void assertDestinationUrl("RELAYCONTROL_INTROSPECT_URL", url, policy),
     positiveTtlMs: config.introspectPositiveTtlMs ?? 0,
     log: relaycontrolLog,
-    ...(fetcher ? { fetch: fetcher } : {}),
+    fetch: ingestControlFetch(config.introspectUrl, env, fetcher),
   });
 }
 

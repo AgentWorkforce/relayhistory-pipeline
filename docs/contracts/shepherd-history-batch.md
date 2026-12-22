@@ -51,6 +51,32 @@ without requeuing refused content. Stop after the producer retry budget
 and reconcile unconfirmed deliveries against the authorized reader.
 Admission does not establish search visibility or override later deletion.
 
+## Optional Control client certificate
+
+For the self-hosted `SERVICE=session-ingest` process only, set both
+`RELAYCONTROL_CLIENT_CERT_FILE` and `RELAYCONTROL_CLIENT_KEY_FILE` to
+read-only mounted PEM files. Use a dedicated clientAuth leaf (for example
+CN ingest-edge), optional issuer chain, and matching unencrypted private
+key. Control authorizes the client identity. Mount only public CA
+certificates in `NODE_EXTRA_CA_CERTS`. Issue the Control serverAuth leaf
+from that CA with the exact service DNS name as a SAN. Configure
+`RELAYCONTROL_INTROSPECT_URL` as the canonical HTTPS origin, with the
+port when non-default. HTTP opt-ins do not apply in this mode.
+
+Bun reads the client identity at startup and supplies it only on POSTs
+to that origin's ordinary and shepherd introspection endpoints. Both
+retain separate bearer credentials. Redirects and connection reuse are
+disabled for these requests. Other outbound clients receive no client
+key. The public CA environment variable has its normal process-wide
+effect. Certificate, key or CA file changes require a pod restart.
+
+With both client variables absent the existing transport remains in use,
+including when only a public CA is configured. A partial pair, invalid key,
+missing CA or disabled TLS verification prevents startup. Handshake and
+server verification failures are retryable introspection outages (503).
+Validate ordinary introspection over mutual TLS before enabling shepherd
+grants. Never relax certificate checks to recover from a failed rollout.
+
 ## Pending recovery and privacy
 
 Only the authenticated shepherd request path marks an internal inbox
