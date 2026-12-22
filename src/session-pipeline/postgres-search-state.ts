@@ -188,6 +188,11 @@ export function postgresSearchState(options: { reader?: TenantRunner; backendId:
       if (![value.revision, value.rows, value.at.getTime()].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error("search state record invalid");
       await tx.query("SELECT set_config('bulls96_read.org_id',$1,true),set_config('bulls96_read.workspace_id',$2,true)", [scope.orgId, scope.workspaceId]);
       if (options.lagCertify) {
+        // A complete record supersedes the certificate. An incomplete one keeps it only while the stored pass is of the
+        // current format (LAG_SOURCES_FORMAT) and of the canonical id this pass records under: after a canonical change
+        // the certificate was proved for another directory row, whose epoch counter the new one can equal.
+        const lagSafeVoid = `excluded.complete OR ${table}.last_complete_sources->>'v' IS DISTINCT FROM '${LAG_SOURCES_FORMAT}'
+            OR ${table}.last_complete_sources->>'canonical' IS DISTINCT FROM excluded.canonical_session_id`;
         // The epoch and the live pointers come from the same snapshot the pass recorded under: any pointer change
         // since the pass read its manifests moved the epoch, and the pass would not be recording complete.
         await tx.query(`INSERT INTO ${table}(backend_id,org_id,workspace_id,source,session_id,canonical_session_id,source_epoch,coverage_from_ms,revision,row_count,complete,updated_at,
@@ -204,8 +209,8 @@ export function postgresSearchState(options: { reader?: TenantRunner; backendId:
             last_complete_epoch=CASE WHEN excluded.complete THEN excluded.last_complete_epoch ELSE ${table}.last_complete_epoch END,
             last_complete_at=CASE WHEN excluded.complete THEN excluded.last_complete_at ELSE ${table}.last_complete_at END,
             last_complete_sources=CASE WHEN excluded.complete THEN excluded.last_complete_sources ELSE ${table}.last_complete_sources END,
-            lag_safe_epoch=CASE WHEN excluded.complete OR ${table}.last_complete_sources->>'v' IS DISTINCT FROM '${LAG_SOURCES_FORMAT}' THEN NULL ELSE ${table}.lag_safe_epoch END,
-            lag_safe_at=CASE WHEN excluded.complete OR ${table}.last_complete_sources->>'v' IS DISTINCT FROM '${LAG_SOURCES_FORMAT}' THEN NULL ELSE ${table}.lag_safe_at END`,
+            lag_safe_epoch=CASE WHEN ${lagSafeVoid} THEN NULL ELSE ${table}.lag_safe_epoch END,
+            lag_safe_at=CASE WHEN ${lagSafeVoid} THEN NULL ELSE ${table}.lag_safe_at END`,
           [backendId, scope.orgId, scope.workspaceId, scope.harness, scope.sessionId, value.canonicalSessionId, fromMs, value.revision, value.rows, value.complete, value.at.toISOString()]);
         return;
       }
@@ -244,6 +249,7 @@ export function postgresSearchState(options: { reader?: TenantRunner; backendId:
             WHERE s.backend_id=$1 AND s.org_id=$2 AND s.workspace_id=$3 AND s.source=$4 AND s.session_id=$5
               AND s.last_complete_epoch=$6::bigint AND $7::bigint > $6::bigint
               AND s.last_complete_sources->>'v' = '${LAG_SOURCES_FORMAT}'
+              AND s.canonical_session_id = s.last_complete_sources->>'canonical'
               AND EXISTS(SELECT 1 FROM sessions.session_directory d WHERE d.org_id=$2 AND d.workspace_id=$3 AND d.harness=$4
                 AND d.session_id=s.last_complete_sources->>'canonical' AND d.event_projection_epoch=$7::bigint)
               AND ${livePointerSources("s.last_complete_sources->>'canonical'")} = $8::jsonb
@@ -286,13 +292,17 @@ export function postgresSearchState(options: { reader?: TenantRunner; backendId:
         if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 1) throw new Error("search state query invalid");
         // READ_API_LAGGING_AS_COMPLETE. Per live pointer row: `stale` is the partial predicate below, unchanged;
         // `lag_ok` holds only while the newest complete pass (same coverage floor) is at most maxAgeMs old and is
-        // certified lag-safe for exactly the current directory epoch. Any later revision, move, tombstone or canonical
-        // change moves that epoch past the certificate, so the session is partial again until certified or indexed.
+        // certified lag-safe for exactly the current directory epoch, under the canonical id it was recorded for. Any later
+        // revision, move or tombstone moves that epoch past the certificate. A canonical change does not: the directory
+        // row `d` is then the NEW canonical's, whose epoch counter (from 0, +1 per change) can equal the certified one,
+        // so the state row's canonical id must be the pointer's current one (an incomplete record under another canonical
+        // also clears the certificate, record()). Otherwise the session is partial again until certified or indexed.
         // A session is lagging only when every stale row of it is lag_ok.
         const { rows } = await reader(tenant.orgId, tenant.workspaceId, tx => tx.query<{ session_id: string; lagging: boolean }>(
           `SELECT session_id, bool_and(lag_ok) AS lagging FROM (
              SELECT coalesce(p.canonical_session_id,p.session_id) AS session_id,
                     (s.last_complete_epoch IS NOT NULL AND s.coverage_from_ms = $5::bigint
+                      AND s.canonical_session_id = coalesce(p.canonical_session_id,p.session_id)
                       AND s.lag_safe_epoch IS NOT DISTINCT FROM d.event_projection_epoch AND s.lag_safe_epoch IS NOT NULL
                       AND s.last_complete_at >= clock_timestamp() - make_interval(secs => $8::double precision / 1000)) AS lag_ok
              FROM sessions.session_index p

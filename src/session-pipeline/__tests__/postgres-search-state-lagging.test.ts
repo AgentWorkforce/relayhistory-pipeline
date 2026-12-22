@@ -81,3 +81,43 @@ test("lagging: only a fresh certificate for the current epoch answers for a stal
     await db.close();
   }
 });
+
+/**
+ * Review major 2: event_projection_epoch is a per-directory-row counter (from 0, +1 per change). After a canonical
+ * change the pointer's directory row is the NEW canonical's, whose epoch can equal the certificate's; the certificate
+ * was proved for the old canonical's row, so the session must be partial, never lagging.
+ */
+test("lagging: after a canonical change whose new directory row has an equal epoch, the session is not lagging", async () => {
+  const db = new PGlite();
+  const tenant = { orgId: "org-a", workspaceId: "ws-a" };
+  try {
+    await db.exec(`CREATE SCHEMA sessions;
+      CREATE TABLE sessions.session_index(org_id text,workspace_id text,harness text,session_id text,canonical_session_id text,deleted_at timestamptz);
+      CREATE TABLE sessions.session_directory(org_id text,workspace_id text,harness text,session_id text,event_projection_epoch bigint,event_projection_ready boolean);
+      CREATE ROLE lag_state_reader2;
+      INSERT INTO sessions.session_index VALUES('org-a','ws-a','codex','s1',NULL,NULL);
+      INSERT INTO sessions.session_directory VALUES('org-a','ws-a','codex','s1',5,false);`);
+    const reader: TenantRunner = (org, workspace, work) => db.transaction(async (tx) => {
+      await tx.exec("SET LOCAL ROLE lag_state_reader2");
+      await tx.query("SELECT set_config('bulls96_read.org_id',$1,true),set_config('bulls96_read.workspace_id',$2,true)", [org, workspace]);
+      return work(tx);
+    });
+    const state = postgresSearchState({ reader, backendId: "postgres-v1", fromMs: 0 });
+    await state.ensureSchema(db);
+    await db.exec(`ALTER TABLE search_index.projection_state ADD COLUMN IF NOT EXISTS last_complete_epoch bigint, ADD COLUMN IF NOT EXISTS last_complete_at timestamptz,
+      ADD COLUMN IF NOT EXISTS last_complete_sources jsonb, ADD COLUMN IF NOT EXISTS lag_safe_epoch bigint, ADD COLUMN IF NOT EXISTS lag_safe_at timestamptz`);
+    await db.exec("GRANT USAGE ON SCHEMA sessions,search_index TO lag_state_reader2; GRANT SELECT ON ALL TABLES IN SCHEMA sessions,search_index TO lag_state_reader2");
+    const lag = { lagging: { maxAgeMs: 15 * 60_000 } };
+    // A pass completed for s1 at epoch 3, certified lag-safe for s1's epoch 5.
+    await db.transaction((tx) => state.record(tx, { ...tenant, harness: "codex", sessionId: "s1" }, { revision: 1, rows: 1, complete: false, at: new Date(), canonicalSessionId: "s1" }));
+    await db.query("UPDATE search_index.projection_state SET last_complete_epoch=3, last_complete_at=now(), lag_safe_epoch=5, lag_safe_at=now()");
+    expect(await state.partials(tenant, { limit: 1000, ...lag })).toEqual({ sessions: [], lagging: ["s1"], overflow: false });
+    // The pointer is rewritten under canonical c2, whose own directory row's counter is also at 5.
+    await db.exec(`UPDATE sessions.session_index SET canonical_session_id='c2' WHERE session_id='s1';
+      INSERT INTO sessions.session_directory VALUES('org-a','ws-a','codex','c2',5,false);`);
+    expect(await state.partials(tenant, { limit: 1000, ...lag })).toEqual({ sessions: ["c2"], lagging: [], overflow: false });
+    expect(await state.partials(tenant, { sessionId: "c2", limit: 1000, ...lag })).toEqual({ sessions: ["c2"], lagging: [], overflow: false });
+  } finally {
+    await db.close();
+  }
+});

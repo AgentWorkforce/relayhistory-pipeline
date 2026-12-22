@@ -191,6 +191,25 @@ describe("lag certification against HoopDb", () => {
     await r.hoop.pg.close();
   }, 120_000);
 
+  test("an incomplete record under another canonical id clears the certificate; certify() refuses once the canonical moved (review major 2)", async () => {
+    const r = await rig();
+    await r.state.ensureSchema(r.db);
+    await completeAtPrefix(r, 3);
+    const lastEpoch = (await row(r)).last_complete_epoch as string;
+    const now = await epoch(r);
+    const proved = (await io(r).snapshot(x.keys[0]!))!.sources;
+    // An incomplete record under the same canonical keeps the certificate's ground.
+    await record(r, false);
+    expect(await certifyLagSafe(x.keys[0]!, io(r))).toMatchObject({ status: "certified", epoch: now });
+    // An incomplete record under another canonical clears it: it was proved for the old canonical's directory row.
+    await r.tenant(SCOPE.orgId, SCOPE.workspaceId, (tx) => r.state.record(tx, SCOPE, { revision: 1, rows: 3, complete: false, at: new Date(), canonicalSessionId: "other-canonical" }));
+    expect((await row(r)).lag_safe_epoch).toBeNull();
+    // And no certificate lands on that row while its canonical differs from the complete pass's.
+    expect(await r.tenant(SCOPE.orgId, SCOPE.workspaceId, (tx) => r.state.certify!(tx, SCOPE, lastEpoch, now, proved))).toBe(false);
+    expect((await row(r)).lag_safe_epoch).toBeNull();
+    await r.hoop.pg.close();
+  }, 120_000);
+
   test("without the flag the writer is byte-identical: no lag-safe column is written", async () => {
     const r = await rig();
     const plain = postgresSearchState({ backendId: BACKEND, fromMs: 0, reader: r.tenant });
