@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { formatDeclaredPropertyYaml } from "alchemy/Cli/PropertyDiff";
 import { SESSION_PIPELINE_RESOURCES } from "../session-pipeline.ts";
 import { assertTranscriptStoreInputs, assertTranscriptStorePlanContract, transcriptLifecycleRules, TRANSCRIPT_ACCOUNT_ID, TRANSCRIPT_REGION, TRANSCRIPT_STAGE } from "../transcript-store.ts";
-import { UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS_VAR, UPLOAD_INBOX_READ_DEADLINE_DAYS, UPLOAD_INBOX_RESOURCES, uploadInboxLifecycleRule } from "../upload-inbox.ts";
+import { CONTROL_JOURNAL_BUCKET_SIDS, CONTROL_JOURNAL_KEY_SIDS, UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS_VAR, UPLOAD_INBOX_READ_DEADLINE_DAYS, UPLOAD_INBOX_RESOURCES, uploadInboxLifecycleRule } from "../upload-inbox.ts";
 
 const STAGE = TRANSCRIPT_STAGE;
 const store = [
@@ -140,8 +140,11 @@ describe("upload inbox lifecycle plan phase", () => {
     const rollout = bucketBlock({ lifecycleRules: base, policy: [{ Sid: "Old", Effect: "Allow" }] }, { lifecycleRules: withInbox, policy: [{ Sid: "New", Effect: "Allow" }] });
     expect(() => check({ ...creates, ...grants }, { transcripts: rollout }, null)).toThrow(/follows a deployed consumer: never inside the upload inbox rollout/);
     // The same rollout without the lifecycle diff is the rollout as before.
-    const policyOnly = bucketBlock({ lifecycleRules: base, policy: [{ Sid: "Old", Effect: "Allow" }] }, { lifecycleRules: base, policy: [{ Sid: "New", Effect: "Allow" }] });
-    expect(check({ ...creates, ...grants }, { transcripts: policyOnly }, null)).toBe("upload inbox rollout");
+    // (With the desktop-upload role the bucket and key also name relay-control's privacy-journal read.)
+    const policyOnly = bucketBlock({ lifecycleRules: base, policy: [{ Sid: "Old", Effect: "Allow" }] },
+      { lifecycleRules: base, policy: [{ Sid: "New", Effect: "Allow" }, ...CONTROL_JOURNAL_BUCKET_SIDS.map((Sid) => ({ Sid, Effect: "Allow" }))] });
+    const key = CONTROL_JOURNAL_KEY_SIDS.map((sid) => `  +     - Sid: ${sid}`);
+    expect(check({ ...creates, ...grants }, { transcripts: policyOnly, "transcripts-key": key }, null)).toBe("upload inbox rollout");
   });
 
   it("consumer first: the capture's state must show the applied consumer carrying the read deadline", () => {

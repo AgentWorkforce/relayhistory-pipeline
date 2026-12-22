@@ -16,6 +16,7 @@ import {
   UPLOAD_ADMISSION_RESERVED_CONCURRENCY, assertUploadAdmissionInputs, uploadAdmissionBucketStatements, uploadAdmissionEnvironment,
   uploadAdmissionQueuePolicy, uploadAdmissionSecretPolicy, uploadInboxNames,
   PRESIGN_MAX_SIGNATURE_AGE_MS, presignIssuerUserName, uploadPresignIssuerPolicy,
+  CONTROL_JOURNAL_BUCKET_SIDS, CONTROL_JOURNAL_KEY_SIDS, PRIVACY_JOURNAL_GLOB, controlJournalBucketStatements, controlJournalKeyStatement,
 } from "../upload-inbox.ts";
 import { UPLOAD_INBOX_SSE_VAR, uploadDirectConfig } from "../../../src/session-ingest/upload-admission.ts";
 import { fenceAuthorityKey, fenceAuthorityStopKey, orgFenceAuthorityKey, s3LedgerKeys } from "../../../src/session-ingest/ledger-s3.ts";
@@ -187,7 +188,8 @@ describe("flag off renders the stack byte-identical", () => {
   delete parsed.maxConcurrency20;
   const renders = parsed as Record<string, { absent: string; explicitFalse: string; controlOnly: string; sseOnly: string; admissionOnly: string; issuerOnly: string; lifecycleOnly: string; on?: string; onLifecycle?: string; onIssuer?: string; onIssuerOnly?: string }>;
   const uploadSids = ["DenyUploadInbox", "UploadInboxOnlyItsRoles", "UploadInboxOnlyEraserOrConsumerDeletes", "DesktopUploadEncryptsInboxViaS3", "UploadAdmissionEncryptsAndReadsViaS3",
-    "UploadAdmissionReadsTombstonesDeletesUploads", "UploadAdmissionPromotes", "UploadAdmissionListsForMissingKeys", "UploadAdmissionNoHistoryNoAdmin", "UploadAdmissionReads"];
+    "UploadAdmissionReadsTombstonesDeletesUploads", "UploadAdmissionPromotes", "UploadAdmissionListsForMissingKeys", "UploadAdmissionNoHistoryNoAdmin", "UploadAdmissionReads",
+    ...CONTROL_JOURNAL_BUCKET_SIDS, ...CONTROL_JOURNAL_KEY_SIDS];
 
   for (const scenario of ["store", "full", "noAnalysis"]) {
     it(`${scenario}: off, explicit false and inert control-role / uploadInboxSse / uploadAdmission inputs are identical`, () => {
@@ -283,6 +285,48 @@ describe("flag off renders the stack byte-identical", () => {
     }
   });
 
+  it("on (STS): the bucket and key name relay-control's role for the privacy-journal read only, exactly as built", () => {
+    for (const scenario of ["full", "noAnalysis"]) {
+      for (const render of [renders[scenario]!.on!, renders[scenario]!.onIssuer!]) {
+        const on = JSON.parse(render);
+        const byName = (n: string) => on.resources.find((r: any) => r.name === n).props;
+        const bucket = byName("transcripts").policy, key = byName("transcripts-key").policy.Statement;
+        const names = (r: any) => r.Principal?.AWS === controlRoleArn || JSON.stringify(r.Condition ?? {}).includes(controlRoleArn);
+        expect(bucket.filter(names), scenario).toEqual(controlJournalBucketStatements({ bucketArn, controlRoleArn }));
+        expect(key.filter(names), scenario).toEqual([controlJournalKeyStatement({ region, bucketName, controlRoleArn })]);
+        // Placed with the other STS-mode statements: after the inbox wall's delete rule, after the desktop-upload key grant.
+        const bucketSids = bucket.map((st: any) => st.Sid), keySids = key.map((st: any) => st.Sid);
+        expect(bucketSids.slice(bucketSids.indexOf("UploadInboxOnlyEraserOrConsumerDeletes") + 1, bucketSids.indexOf("UploadInboxOnlyEraserOrConsumerDeletes") + 3)).toEqual([...CONTROL_JOURNAL_BUCKET_SIDS]);
+        expect(keySids[keySids.indexOf("DesktopUploadEncryptsInboxViaS3") + 1]).toBe(CONTROL_JOURNAL_KEY_SIDS[0]);
+        // Not admitted to the inbox: the wall still names only the upload role for Control's chain.
+        expect(bucket.find((st: any) => st.Sid === "UploadInboxOnlyItsRoles").Condition.ArnNotEquals["aws:PrincipalArn"]).not.toContain(controlRoleArn);
+      }
+    }
+  });
+
+  it("controlJournal statements: journals only, an unconditioned list, decrypt from the role's own account", () => {
+    const [get, list] = controlJournalBucketStatements({ bucketArn, controlRoleArn });
+    expect(get).toEqual({ Sid: "ControlReadsPrivacyJournals", Effect: "Allow", Principal: { AWS: controlRoleArn }, Action: ["s3:GetObject"], Resource: [`${bucketArn}/${PRIVACY_JOURNAL_GLOB}`],
+      Condition: { StringEquals: { "s3:authType": "REST-HEADER" } } });
+    expect(PRIVACY_JOURNAL_GLOB).toBe("96bulls/.admission-inbox/*/v1/ws=*/m=srv_*/privacy-journal.json");
+    // A missing journal must answer 404 (seq 0), not 403: the List carries no condition.
+    expect(list).toEqual({ Sid: "ControlListsForMissingJournals", Effect: "Allow", Principal: { AWS: controlRoleArn }, Action: ["s3:ListBucket"], Resource: [bucketArn] });
+    const key = controlJournalKeyStatement({ region, bucketName, controlRoleArn });
+    expect(key).toEqual({
+      Sid: "ControlReadsPrivacyJournalsViaS3", Effect: "Allow", Principal: { AWS: controlRoleArn }, Action: ["kms:Decrypt"], Resource: "*",
+      Condition: {
+        StringEquals: { "kms:ViaService": `s3.${region}.amazonaws.com`, "kms:CallerAccount": "222222222222" },
+        StringLike: { "kms:EncryptionContext:aws:s3:arn": `${bucketArn}/${PRIVACY_JOURNAL_GLOB}` },
+      },
+    });
+    // The bucket's account is not the caller's: the role's own account is.
+    expect(key.Condition.StringEquals["kms:CallerAccount"]).not.toBe(accountId);
+    for (const bad of ["*", "", "arn:aws:iam::222222222222:user/control", "arn:aws-cn:iam::222222222222:role/control", "arn:aws:iam::22222:role/control"]) {
+      expect(() => controlJournalBucketStatements({ bucketArn, controlRoleArn: bad })).toThrow(/uploadControlRoleArn must be a named IAM role/);
+      expect(() => controlJournalKeyStatement({ region, bucketName, controlRoleArn: bad })).toThrow(/uploadControlRoleArn must be a named IAM role/);
+    }
+  });
+
   it("on + uploadPresignIssuer: adds only the issuer user, named by the wall and the key policy", () => {
     for (const scenario of ["full", "noAnalysis"]) {
       const on = JSON.parse(renders[scenario]!.on!);
@@ -323,6 +367,8 @@ describe("flag off renders the stack byte-identical", () => {
       expect(admitted).toContain(issuerArn);
       expect(admitted).not.toContain(u.uploadRoleArn);
       expect(byName("transcripts-key").policy.Statement.map((st: any) => st.Sid)).not.toContain("DesktopUploadEncryptsInboxViaS3");
+      // No relay-control journal read either: Cloud's issuer reads with its own grant.
+      for (const sid of [...CONTROL_JOURNAL_BUCKET_SIDS, ...CONTROL_JOURNAL_KEY_SIDS]) expect(JSON.stringify(issuerOnly)).not.toContain(sid);
       expect(byName("transcripts-key").policy.Statement.filter((st: any) => st.Principal?.AWS === issuerArn).map((st: any) => st.Sid)).toEqual(["PresignIssuerEncryptsInboxViaS3", "PresignIssuerReadsJournalsViaS3"]);
       expect(JSON.stringify(issuerOnly)).not.toContain(u.uploadRole);
       expect(issuerOnly.ret.uploadInbox.uploadRoleArn).toBeUndefined();
