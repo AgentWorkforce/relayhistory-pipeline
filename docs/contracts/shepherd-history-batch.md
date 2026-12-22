@@ -75,6 +75,26 @@ with the same privacy sequence and consent cap. An intervening reset fails
 closed. Keep the reservation for the receipt lifetime. The normal consumer
 rechecks privacy before applying a queued upload.
 
+## Dead-letter recovery
+
+After the consumer exhausts its attempt budget, a fresh valid grant for the
+same upload can release **one** dead letter per receipt. The service records
+the dead letter's version fingerprint in create-only `shepherd-redrive.json`
+next to the witness, then conditionally replaces that exact DLQ marker with
+a zero-byte marker. An interrupted release can resume against the same
+version. The consumer is notified and its next scan also finds the original
+inbox object. No new attempt key, privacy sequence, consent cap or upload
+time is issued. The original claim, privacy and canonical delivery checks
+still apply. A queued response (202) remains provisional.
+
+A second exhaustion or a racing replacement marker returns unconfirmed
+(503), without an admission header. Investigate the failure and verify the
+receipt and tenant before standard operator redrive of the original inbox
+object (remove only its live DLQ marker), or wait for the normal 14-day
+marker expiry. Preserve the reservation, redrive record and inbox. Never
+resubmit under a new receipt to bypass a privacy refusal. Upgrade all
+consumers before enabling the producer so each recognizes released markers.
+
 ## Canonical delivery and upgrades
 
 Use the normal canonical ledger. The S3 path supports synchronous and

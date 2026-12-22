@@ -271,6 +271,52 @@ export interface AsyncAdmissionTarget {
 /** The tenant an inbox key was written for, as known at the write (in-process hint only, never serialized). */
 export interface AdmissionTenantHint { orgId: string; userId: string }
 
+export const DEAD_LETTER_NAMESPACE = ".admission-dlq";
+export const isShepherdAttempt = (key: string) => /\/shepherd\/r=[0-9a-f]{64}\/a=\d{15}-[0-9a-f]{16}\.ndjson\.zst$/.test(key);
+
+/** The dead-letter marker for one inbox object: the same path under the DLQ namespace. */
+export function deadLetterKey(keyRoot: string, inboxKey: string): string {
+  const prefix = `${keyRoot}/${INBOX_NAMESPACE}/`;
+  if (!inboxKey.startsWith(prefix) || !/\/a=\d{15}-[0-9a-f]{16}\.ndjson\.zst$/.test(inboxKey)) throw new Error("admission_key_invalid");
+  return `${keyRoot}/${DEAD_LETTER_NAMESPACE}/${inboxKey.slice(prefix.length, -".ndjson.zst".length)}.json`;
+}
+
+/**
+ * Only a fresh authenticated grant can reopen a dead letter, once per receipt.
+ * Reserve the exact marker generation before clearing it. An interrupted CAS can
+ * resume for that generation, never for a later exhaustion. Neither the inbox
+ * nor its privacy witness is rewritten. A missed notify is recovered by LIST.
+ */
+async function redriveShepherd(target: AsyncAdmissionTarget, tenant: LedgerTenant, dir: string, key: string): Promise<void> {
+  const { store, keyRoot } = target;
+  const dead = objectKey(deadLetterKey(keyRoot, key));
+  const marker = await store.head(dead);
+  if (!marker || marker.size === 0) return;
+  const unconfirmed = () => new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
+  const { eTag, version } = marker.version;
+  if (!eTag && !version) throw unconfirmed();
+  const generation = sha256Hex(JSON.stringify([eTag, version]));
+  // ObjectStore treats a create with identical bytes as an idempotent success.
+  try {
+    await store.put(objectKey(dir + "/shepherd-redrive.json"), encoder.encode(JSON.stringify({ v: 1, generation })),
+      { ifNoneMatch: true, contentType: "application/json" });
+  } catch (error) {
+    if (isObjectStoreError(error, "precondition_failed") || isObjectStoreError(error, "already_exists")) throw unconfirmed();
+    throw error;
+  }
+  try {
+    await store.put(dead, new Uint8Array(0), { ifMatch: marker.version, contentType: "application/octet-stream" });
+  } catch (error) {
+    if (isObjectStoreError(error, "precondition_failed")) {
+      const latest = await store.head(dead);
+      if (!latest || latest.size === 0) return; // Another retry won, or admission finished.
+      throw unconfirmed();
+    }
+    throw error;
+  }
+  await target.enqueue({ v: 1, kind: "ingest-admission", key }, { orgId: tenant.orgId, userId: tenant.userId });
+}
+
 /**
  * A shepherd grant retry recovers one upload. Reserve its first privacy witness
  * and attempt key by conditional create before storing content. A failed PUT
@@ -294,7 +340,11 @@ export async function enqueueShepherdAdmission(target: AsyncAdmissionTarget, ten
       throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
     // Pending attempts and tombstones remain authoritative across privacy changes.
     const key = inboxKey(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, saved.receivedAtMs, saved.nonce, true);
-    if (await store.head(objectKey(key))) return;
+    const existing = await store.head(objectKey(key));
+    if (existing) {
+      if (existing.size >= INBOX_MIN_BYTES) await redriveShepherd(target, tenant, dir, key);
+      return;
+    }
     if (saved.journalSeq !== journalSeq || JSON.stringify(inboxConsentCap(saved.consentCap)) !== JSON.stringify(inboxConsentCap(consentCap)))
       throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
     first = saved;

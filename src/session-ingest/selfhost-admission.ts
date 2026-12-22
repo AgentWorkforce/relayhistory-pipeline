@@ -22,7 +22,9 @@
  * content) and is skipped while the marker is younger than DEAD_LETTER_RETENTION_MS (14 days, the hosted
  * DLQ's message retention). After that the marker is expired and the object is attempted again (a
  * redrive re-runs every check, so a redrive after a reset still refuses a pre-reset upload). An
- * operator redrives at once by deleting the marker. The inbox bytes are NEVER expired or deleted by this
+ * operator redrives at once by deleting the marker. For shepherds, a fresh grant can also release
+ * one marker per receipt by conditional replacement with zero bytes (see redriveShepherd).
+ * The inbox bytes are NEVER expired or deleted by this
  * file: only a terminal outcome retires them (tombstone), exactly as hosted.
  *
  * Upload inbox (HISTORY_UPLOAD_DIRECT allowlist|on only, `uploadInbox`): after the admission pass, the same
@@ -57,7 +59,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { ADMISSION_PHASE_FIELDS, log as sharedLog } from "../shared/log.ts";
 import { objectKey, type ObjectStore } from "../shared/vendor.ts";
 import { admitMessage, backoffSeconds, type AdmissionAction } from "./admission-consumer.ts";
-import { INBOX_NAMESPACE, pendingAdmissions, type AdmissionTenantHint } from "./async-admission.ts";
+import { DEAD_LETTER_NAMESPACE, deadLetterKey, isShepherdAttempt, INBOX_NAMESPACE, pendingAdmissions, type AdmissionTenantHint } from "./async-admission.ts";
 import { lockAlertFields } from "./app.ts";
 import type { LogStreams } from "./ledger-log-admit.ts";
 import type { LogMaterializer } from "./ledger-log-materialize.ts";
@@ -76,7 +78,7 @@ import { DeliveryBusyError } from "./vendor/delivery/delivery-contracts.ts";
 export const AWAIT_AUTHORITY_CODES: ReadonlySet<string> = new Set(["ledger_fence_authority_missing", "ledger_fence_authority_stopped"]);
 export const AUTHORITY_WAIT_MS = 60_000;
 
-export const DEAD_LETTER_NAMESPACE = ".admission-dlq";
+export { DEAD_LETTER_NAMESPACE, deadLetterKey };
 export const DEAD_LETTER_RETENTION_MS = 14 * 24 * 3600 * 1000;
 const INBOX_SUFFIX = ".ndjson.zst";
 const ATTEMPT = /\/a=(\d{15})-[0-9a-f]{16}\.ndjson\.zst$/;
@@ -84,13 +86,6 @@ const ATTEMPT = /\/a=(\d{15})-[0-9a-f]{16}\.ndjson\.zst$/;
 export const USER_HINT_MAX = 100_000;
 /** onePerReceipt: the longest a sibling attempt waits for the in-flight attempt of its batch (10 min). */
 export const ONE_PER_RECEIPT_MAX_WAIT_MS = 600_000;
-
-/** The dead-letter marker for one inbox object: the same path under the DLQ namespace. */
-export function deadLetterKey(keyRoot: string, inboxKey: string): string {
-  const prefix = `${keyRoot}/${INBOX_NAMESPACE}/`;
-  if (!inboxKey.startsWith(prefix) || !ATTEMPT.test(inboxKey)) throw new Error("admission_key_invalid");
-  return `${keyRoot}/${DEAD_LETTER_NAMESPACE}/${inboxKey.slice(prefix.length, -INBOX_SUFFIX.length)}.json`;
-}
 
 function inboxKeyOfDeadLetter(keyRoot: string, deadKey: string): string | undefined {
   const prefix = `${keyRoot}/${DEAD_LETTER_NAMESPACE}/`;
@@ -408,6 +403,8 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
       scanPage();
       for (const item of page.items) {
         const inbox = inboxKeyOfDeadLetter(keyRoot, String(item.key));
+        // CAS-released shepherd markers have no content. Ordinary markers retain their old semantics.
+        if (inbox && item.size === 0 && isShepherdAttempt(inbox)) continue;
         if (inbox && at - item.lastModified.getTime() < DEAD_LETTER_RETENTION_MS) out.set(inbox, item.lastModified.getTime());
       }
       cursor = page.nextCursor;
@@ -465,7 +462,10 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
 
   async function deadLetter(key: string, code: string, attempts: number): Promise<boolean> {
     try {
-      await store.put(objectKey(deadLetterKey(keyRoot, key)), new TextEncoder().encode(JSON.stringify({ v: 1, kind: "ingest-admission-dead-letter", code, attempts, atMs: now() })), { contentType: "application/json" });
+      // Even a second exhaustion at the same timestamp must have a distinct S3 ETag.
+      const generation = isShepherdAttempt(key) ? { generation: randomBytes(16).toString("hex") } : {};
+      const marker = { v: 1, kind: "ingest-admission-dead-letter", code, attempts, atMs: now(), ...generation };
+      await store.put(objectKey(deadLetterKey(keyRoot, key)), new TextEncoder().encode(JSON.stringify(marker)), { contentType: "application/json" });
       marked.add(key);
       return true;
     } catch {

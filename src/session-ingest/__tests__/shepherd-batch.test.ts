@@ -9,7 +9,7 @@ import { prepareDelivery } from "../vendor/delivery/prepare.ts";
 import { admitMessage } from "../admission-consumer.ts";
 import { admissionStatus, enqueueAdmission, readInbox, decodeInbox, beginPrivacyControl, settlePrivacyControl, pendingAdmissions, ADMISSION_HEADER, ADMISSION_QUEUED, receiptDir, writeOutcome } from "../async-admission.ts";
 import { fenceAuthorityKey } from "../ledger-s3.ts";
-import type { SelfhostAdmissionConsumer } from "../selfhost-admission.ts";
+import { deadLetterKey, type SelfhostAdmissionConsumer } from "../selfhost-admission.ts";
 import { selfhostIngestHttpServer, selfhostIngestRuntime } from "../selfhost-server.ts";
 import { selfhostIngestConfig } from "../selfhost-config.ts";
 import { shepherdVerifier } from "../shepherd-batch.ts";
@@ -219,6 +219,85 @@ describe("single-use shepherd batch grants", () => {
     expect((await s.post()).status).toBe(503);
     expect(s.notifications).toEqual([]);
   }, 30_000);
+
+  test("one fresh-grant redrive reuses the original inbox and privacy witness after interruption or reset", async () => {
+    for (const scenario of ["recover", "reset", "exhaust"]) {
+      const s = await setup("async");
+      const { receiptId } = await (await s.post()).json() as { receiptId: string };
+      const dir = receiptDir("96bulls", TENANT, origin_id, receiptId, true);
+      const original = (await s.store.list(objectKey(dir))).items;
+      const attempt = original.find(i => String(i.key).startsWith(dir + "/a="))!;
+      const dead = objectKey(deadLetterKey("96bulls", attempt.key));
+      const get = s.store.getObject.bind(s.store);
+      let failing = true;
+      s.store.getObject = async (key, ...args) => {
+        if (key === attempt.key && failing) throw new Error("temporary inbox outage");
+        return get(key, ...args);
+      };
+      async function exhaust() {
+        for (let i = 0; i < 4; i++) { s.advance(); await s.drain(); }
+        expect(s.status().deadLetters).toBe(1);
+        expect((await s.store.head(dead))!.size).toBeGreaterThan(0);
+      }
+      await exhaust();
+      if (scenario === "reset") {
+        const reset = { epoch: "e".repeat(64), version: "1" };
+        const begun = await beginPrivacyControl(s.store, "96bulls", TENANT, reset, Date.now());
+        await settlePrivacyControl(s.store, "96bulls", TENANT, reset, begun, "applied");
+      }
+      // Simulate interruption between reserving a redrive and releasing the marker.
+      const put = s.store.put.bind(s.store);
+      let releases = 0;
+      s.store.put = async (key, body, options) => {
+        if (key === dead && options?.ifMatch) {
+          if (releases === 0) { releases++; throw new Error("interrupted CAS"); }
+          const ack = await put(key, body, options);
+          releases++;
+          if (scenario === "recover") throw new Error("crash after CAS before notify");
+          return ack;
+        }
+        return put(key, body, options);
+      };
+      expect((await s.post()).status).toBe(503);
+      expect(releases).toBe(1);
+      expect((await s.store.head(dead))!.size).toBeGreaterThan(0);
+      const retries = await Promise.all([s.post(), s.post()]);
+      // A lost notify must recover from the scanner alone. Only the CAS winner
+      // can hit the simulated crash; its peer sees a released marker.
+      expect(retries.map(r => r.status).sort()).toEqual(scenario === "recover" ? [202, 503] : [202, 202]);
+      expect(releases).toBe(2);
+      expect((await s.store.head(dead))!.size).toBe(0);
+      const files = (await s.store.list(objectKey(dir))).items;
+      expect(files.filter(i => !String(i.key).endsWith("/shepherd-redrive.json"))).toEqual(original);
+      failing = scenario === "exhaust";
+      if (failing) {
+        await exhaust();
+        const final = await s.store.head(dead);
+        for (let i = 0; i < 2; i++) {
+          const r = await s.post();
+          expect(r.status).toBe(503);
+          expect(r.headers.get(ADMISSION_HEADER)).toBeNull();
+          s.advance();
+          await s.drain();
+          expect(await s.store.head(dead)).toEqual(final);
+        }
+        expect(releases).toBe(2);
+        expect(s.notifications).toEqual([]);
+        continue;
+      }
+      await s.drain();
+      const status = await admissionStatus(s.store, "96bulls", TENANT, origin_id, receiptId, { shepherd: true });
+      if (scenario === "reset") {
+        expect(status).toMatchObject({ state: "refused", code: "delivery_privacy_superseded" });
+        expect((await s.post()).status).toBe(503);
+        expect(s.notifications).toEqual([]);
+      } else {
+        expect(status.state).toBe("admitted");
+        expect((await s.post()).status).toBe(200);
+        expect(s.notifications).toHaveLength(1);
+      }
+    }
+  }, 60_000);
 
   test("interrupted reservation resumes only under the original privacy witness", async () => {
     for (const reset of [false, true]) {
