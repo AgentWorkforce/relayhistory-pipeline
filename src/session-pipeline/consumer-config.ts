@@ -139,6 +139,13 @@ export const CONSUMER_TLS_PROFILE_VAR = "SESSION_POSTGRES_TLS_PROFILE";
 export const CONSUMER_OUTPUT_FACTS_VAR = "RELAYHISTORY_SELFHOST_OUTPUT_FACTS";
 export const CONSUMER_SEARCH_PREREAD_VAR = "SEARCH_INDEX_PREREAD_ENABLED";
 export const CONSUMER_SKIP_ORIGIN_BUCKET_VAR = "SESSION_POINTER_SKIP_ORIGIN_BUCKET_ENABLED";
+/**
+ * CONSUMER_SEARCH_LANES: exactly "true" (default off) splits the search work by size. A scope the whole read admits
+ * is indexed where it is found (the scheduled tick, or the manifest-advance search lane); a scope that would stream
+ * or stage is handed to one large-scope lane, so no session waits behind a large one. The tick's completion (the
+ * high-water mark) then no longer waits for stale sessions, whose search pass the freshness re-send owes anyway.
+ */
+export const CONSUMER_SEARCH_LANES_VAR = "CONSUMER_SEARCH_LANES";
 
 export interface ConsumerSecret {
   hoopdb_url: string;
@@ -169,6 +176,8 @@ export type ConsumerServiceConfig =
       searchPreRead: boolean;
       /** SESSION_POINTER_SKIP_ORIGIN_BUCKET_ENABLED is exactly "true" (default off). */
       pointerSkipOriginBucket: boolean;
+      /** CONSUMER_SEARCH_LANES is exactly "true" (default off). */
+      searchLanes: boolean;
       /** ANALYTICS_* (src/shared/analytics-config.ts, self-host profile: noop or collector). Absent = noop. */
       analytics?: AnalyticsConfig;
     };
@@ -204,6 +213,14 @@ export function consumerSkipOriginBucketFromEnv(env: NodeJS.ProcessEnv): boolean
   if (raw === undefined || raw === "" || raw === "false") return false;
   if (raw === "true") return true;
   throw new Error(`pipeline consumer: ${CONSUMER_SKIP_ORIGIN_BUCKET_VAR} must be true or false`);
+}
+
+/** CONSUMER_SEARCH_LANES, the same strict default-off grammar: exact true/false, no trimming. */
+export function consumerSearchLanesFromEnv(env: NodeJS.ProcessEnv): boolean {
+  const raw = env[CONSUMER_SEARCH_LANES_VAR];
+  if (raw === undefined || raw === "" || raw === "false") return false;
+  if (raw === "true") return true;
+  throw new Error(`pipeline consumer: ${CONSUMER_SEARCH_LANES_VAR} must be true or false`);
 }
 
 /** Parse and check the secret's shape. Never echoes a value. */
@@ -261,6 +278,7 @@ export function consumerServiceConfig(env: NodeJS.ProcessEnv = process.env): Con
     originLabels: messageOriginLabelsEnabled(env[MESSAGE_ORIGIN_LABELS_VAR]),
     searchPreRead: consumerSearchPreReadFromEnv(env),
     pointerSkipOriginBucket: consumerSkipOriginBucketFromEnv(env),
+    searchLanes: consumerSearchLanesFromEnv(env),
     ...(analytics.sink !== "noop" ? { analytics } : {}),
   };
 }

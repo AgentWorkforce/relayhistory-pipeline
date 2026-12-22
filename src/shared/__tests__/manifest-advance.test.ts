@@ -138,6 +138,34 @@ describe("AdvanceLane", () => {
     expect(ran.map(([k]) => k)).toEqual(["big", "small", "big"]);
     expect(ran[2]![1] - ran[0]![1]).toBeGreaterThanOrEqual(150);
   });
+  test("failureRestMs: a key that keeps failing rests gapMs x 2^n (capped); a success resets it; without it, unchanged", async () => {
+    let clock = 0;
+    const fail = new Set(["bad"]);
+    const ran: Array<[string, number]> = [];
+    const lane = new AdvanceLane(async (key) => { ran.push([key, clock]); if (fail.has(key)) throw new Error("boom"); }, { gapMs: 100, duty: 0, restMs: 100, failureRestMs: 500 }, () => clock);
+    const runAt = async (t: number, n: number) => { clock = t; lane.hint("bad"); await until(() => ran.length === n); };
+    // Each failure doubles the rest from the gap: 200, 400, then the 500 cap. A hint before the rest is over waits for it.
+    await runAt(0, 1);
+    clock = 150; lane.hint("bad"); await Bun.sleep(30); expect(ran.length).toBe(1);
+    await runAt(200, 2);
+    await runAt(600, 3);
+    await runAt(1_100, 4);
+    await runAt(1_600, 5);
+    // A success resets the streak: the next failure rests 200 again.
+    fail.delete("bad");
+    await runAt(2_100, 6);
+    fail.add("bad");
+    await runAt(2_200, 7);
+    await runAt(2_400, 8);
+    expect(ran.map(([, t]) => t)).toEqual([0, 200, 600, 1_100, 1_600, 2_100, 2_200, 2_400]);
+    await lane.close();
+    // Without failureRestMs a failure rests like a success (the gap).
+    const plainRan: number[] = [];
+    let c2 = 0;
+    const plainLane = new AdvanceLane(async () => { plainRan.push(c2); throw new Error("boom"); }, { gapMs: 100, duty: 0, restMs: 100 }, () => c2);
+    for (const [t, n] of [[0, 1], [100, 2], [200, 3]] as const) { c2 = t; plainLane.hint("bad"); await until(() => plainRan.length === n); }
+    await plainLane.close();
+  });
   test("close waits for the running pass and takes no more", async () => {
     let finished = false, runs = 0;
     const lane = new AdvanceLane(async () => { runs++; await Bun.sleep(30); finished = true; }, pace);

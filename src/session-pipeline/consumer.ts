@@ -109,6 +109,13 @@ export interface ConsumerDeps {
    * never fail a message of the batch. Absent: exactly the previous behavior.
    */
   searchJobs?: { drain(): Promise<unknown> };
+  /**
+   * Absent by default (the self-host consumer with CONSUMER_SEARCH_LANES=true sets it): a scope whose pass answers
+   * `deferred` (it would stream, and `search.streamSlot` is already used) is handed to the large-scope lane with this
+   * key instead of being requeued. Nothing was written for it, so it stays owing (search state partial) until that
+   * lane's pass, and the freshness re-send finds it again if the hint is lost. Absent: the requeue, as before.
+   */
+  largeHandoff?: (manifestKey: string) => void;
   /** Clock for `event_age_ms` and `s3_event_age_ms` only (default Date.now). */
   now?: () => number;
 }
@@ -447,6 +454,12 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
             reason: result.reasons.join(","), ...phaseFields(), duration_ms: Date.now() - started,
             ...(result.reasons.includes(DEBOUNCE_COVERED) ? {} : lagFields(covered, messageIds, messages, now())),
           });
+          continue;
+        }
+        if (result.deferred && deps.largeHandoff) {
+          // CONSUMER_SEARCH_LANES: the scope would stream or stage; the large-scope lane runs it, so this pass does not wait.
+          deps.largeHandoff(manifestKey);
+          log.info("search index handed to the large-scope lane", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "stream_deferred" });
           continue;
         }
         if (result.deferred) {

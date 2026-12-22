@@ -71,6 +71,8 @@
  * value refuses every request as missing_READ_API_SESSION_PARTIAL_RETRYABLE; unset in wrangler.jsonc),
  * READ_API_SESSION_OPEN_CANONICAL (self-host service only, the same way: any value but unset, "" or
  * "false" refuses every request as missing_READ_API_SESSION_OPEN_CANONICAL; unset in wrangler.jsonc),
+ * READ_API_SEARCH_TIMEOUT_MS (self-host service only: unset or "" here; any other value refuses
+ * every request as missing_READ_API_SEARCH_TIMEOUT_MS; unset in wrangler.jsonc),
  * READ_API_BRIEF_TITLES_WORKSPACES (the brief-titles allowlist; unset = none), and
  * RELAYAUTH_JWKS_URL / RELAYAUTH_ISSUER (production
  * values in wrangler.jsonc; the verifier's fallback JWKS does not resolve), and
@@ -150,7 +152,7 @@ import type { AnalysisDeps } from "../../../src/session-read-api/app.ts";
 import { readApiVerifier, type AuthConfig } from "../../../src/session-read-api/auth.ts";
 import { assertDestinationUrl, destinationPolicy } from "../../../src/shared/destination-url.ts";
 import { repeatableReadEnabled, sqlLiveness, TENANT_SETTINGS_SQL, tenantBeginSql, type SqlQuery, type TenantRunner } from "../../../src/session-read-api/liveness.ts";
-import { coordinationOverlapsEnabled, exactTrueFlag, parseCompleteSince, parseSummarySearchBackend, sessionOpenCanonicalFlag, sessionPartialRetryableFlag } from "../../../src/session-read-api/config.ts";
+import { coordinationOverlapsEnabled, exactTrueFlag, parseCompleteSince, parseSearchTimeoutMs, parseSummarySearchBackend, sessionOpenCanonicalFlag, sessionPartialRetryableFlag } from "../../../src/session-read-api/config.ts";
 import { pendingV2Cache, sqlCoordinationAdvisories } from "../../../src/session-read-api/coordination-advisories.ts";
 import { AnalyticsConfigError, analyticsConfig, analyticsCounterFields, createAnalyticsSink, type AnalyticsConfig } from "../../../src/shared/analytics-config.ts";
 import {
@@ -263,6 +265,8 @@ export interface Env extends CanonicalEnv {
   READ_API_SESSION_PARTIAL_RETRYABLE?: string;
   /** Self-host service only (config.ts READ_API_SESSION_OPEN_CANONICAL): unset, "" or "false"; anything else refuses every request. */
   READ_API_SESSION_OPEN_CANONICAL?: string;
+  /** Self-host service only (config.ts READ_API_SEARCH_TIMEOUT_MS): unset or ""; anything else refuses every request. */
+  READ_API_SEARCH_TIMEOUT_MS?: string;
   /** Exactly "true": serve GET /v1/events?origin= (message-origin.ts); anything else = 501 param_origin. */
   MESSAGE_ORIGIN_LABELS_ENABLED?: string;
   /**
@@ -653,6 +657,12 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext, 
       if (sessionOpenCanonicalFlag(env.READ_API_SESSION_OPEN_CANONICAL)) throw new Error("service only");
     } catch {
       throw new ConfigError("READ_API_SESSION_OPEN_CANONICAL");
+    }
+    // The configurable index read deadline is the self-host service's too: any value here is refused, not ignored.
+    try {
+      if (parseSearchTimeoutMs(env.READ_API_SEARCH_TIMEOUT_MS) !== undefined) throw new Error("service only");
+    } catch {
+      throw new ConfigError("READ_API_SEARCH_TIMEOUT_MS");
     }
   } catch (error) {
     // Configuration errors name a field, never a value.
