@@ -12,7 +12,7 @@
  */
 import { checkUploadConsent, UploadConsentRequired, type UploadConsentConfig } from "./upload-consent.ts";
 import { isObjectStoreError, objectKey } from "../shared/vendor.ts";
-import type { DeliverDeps } from "./deliver.ts";
+import type { DeliverDeps, DeliverResult } from "./deliver.ts";
 import { ClaimLockBusy, deliverPrepared, IngestUnavailable, isOrgAdmissionHeld, ORG_ADMISSION_HELD_RETRY_AFTER_SECONDS } from "./deliver.ts";
 import { log } from "../shared/log.ts";
 import { LedgerUnavailableError, ORG_ADMISSION_HELD_CODE, type FrozenWitnessInput, type LedgerTenant } from "./ledger.ts";
@@ -83,7 +83,7 @@ export interface OrgAdmissionHoldAlertFields {
 
 export type AdmissionAction =
   | { action: "ack"; outcome: "admitted" | "refused" | "already_terminal"; code: string; lagMs?: number; timingMs?: Record<string, number> }
-  | { action: "retry"; delaySeconds: number; code: string; stage?: string; error?: unknown; alert?: "org_admission_held" };
+  | { action: "retry"; delaySeconds: number; code: string; stage?: string; error?: unknown; deferShepherd?: true; alert?: "org_admission_held" };
 
 /** Exponential, 15 s .. 5 min, by the queue's delivery attempt (1-based). */
 export function backoffSeconds(attempts: number): number {
@@ -146,23 +146,34 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
     return { action: "retry", delaySeconds: 300, code: "admission_invalid" };
   }
   if (!decoded) return { action: "ack", outcome: "already_terminal", code: "tombstoned" };
-  const { tenant, prepared, receivedAtMs, journalSeq, consentCap } = decoded;
+  const { tenant, prepared, receivedAtMs, journalSeq, consentCap, shepherd } = decoded;
+  // Self-host always uses a canonical ledger and inline writes. A buffered
+  // consumer can replay a buffer receipt before the later fan-out commits it.
+  // Leave the inbox untouched for the canonical consumer, even on a replay.
+  if (shepherd && (deps.deliver.acceptanceMode !== "canonical" ||
+      deps.deliver.inlineMaxSessions !== undefined || deps.custodySource !== "relayhistory"))
+    return { action: "retry", delaySeconds: 60, code: "shepherd_canonical_required", deferShepherd: true };
   if (deps.onTenant) { try { deps.onTenant(tenant); } catch { /* a hint only */ } }
   const now = (deps.nowMs ?? Date.now)();
   const lagMs = Math.max(0, now - receivedAtMs);
-  const dir = receiptDir(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId);
+  const dir = receiptDir(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, shepherd);
   const read = Date.now() - readStarted;
-  const finish = async (state: "admitted" | "refused", code: string, delivered?: Record<string, number>): Promise<AdmissionAction> => {
+  const finish = async (state: "admitted" | "refused", code: string, delivery?: DeliverResult): Promise<AdmissionAction> => {
     const t = Date.now();
     try {
-      await writeOutcome(store, dir, { v: 1, state, code, atMs: now });
+      // Only the deliverPrepared path supplies this evidence. A log append, old
+      // consumer or frozen receipt can use identical outcome codes without a commit.
+      const proof = shepherd && delivery &&
+        (delivery.outcome === "accepted" || delivery.outcome === "replay" ||
+          delivery.outcome === "replay_fast" || delivery.outcome === "accepted_all_deleted") ? { committed: true as const } : {};
+      await writeOutcome(store, dir, { v: 1, state, code, atMs: now, ...proof });
       await tombstoneInbox(store, key);
     } catch (error) {
       // Re-running is idempotent (claim replay / the same refusal); the outcome must not be lost.
       return { action: "retry", delaySeconds: backoffSeconds(attempts), code: "outcome_unavailable", error };
     }
     // Per-phase wall time (codes only): the inbox read, deliverPrepared's own phases, and the outcome writes.
-    const timingMs = { read, ...(delivered ?? {}), finish: Date.now() - t };
+    const timingMs = { read, ...(delivery?.stats.timing_ms ?? {}), finish: Date.now() - t };
     return { action: "ack", outcome: state, code, lagMs, timingMs };
   };
   try {
@@ -186,6 +197,9 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
       : undefined;
     // Log mode is decided per stream by its durable marker, never by this message: a legacy stream stays legacy.
     if (deps.logStreams && await deps.logStreams.isLogMode(tenant, prepared.originId)) {
+      // A consumer configured differently from the HTTP replica can pick this inbox
+      // object up. Preserve it for retry rather than append or tombstone it.
+      if (shepherd) throw new LedgerUnavailableError("ledger_stream_log_mode");
       const logStreams = deps.logStreams;
       const outcome = await logStreams.admit(tenant, prepared, { journalSeq, ...(consentGate ? { consent: consentGate } : {}), ...(consentCap ? { consentCap } : {}) });
       // A batch the materializer already skipped for good (its skip record): a replay of it answers refused, never
@@ -221,16 +235,18 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
     }
     const result = await deliverPrepared({
       ...deps.deliver,
+      ...(shepherd ? { guardLog: true as const } : {}),
       ...(custody ? { custody } : {}),
       admissionGate: () => assertNoLaterPrivacyControl(store, keyRoot, tenant, journalSeq, (deps.nowMs ?? Date.now)()),
       ...(consentGate ? { consentGate } : {}),
     }, tenant, prepared);
-    return finish("admitted", result.outcome, result.stats.timing_ms);
+    return finish("admitted", result.outcome, result);
   } catch (error) {
     const c = classify(error, attempts);
     if ("terminal" in c) return finish("refused", c.terminal);
     if (c.action === "retry" && c.alert === "org_admission_held") holdAlert(deps, { route: "ingest.admission_hold_alert", error_code: ORG_ADMISSION_HELD_CODE,
       ...(c.stage ? { stage: c.stage } : {}), org_id: tenant.orgId, attempt: Number.isSafeInteger(attempts) && attempts > 0 ? attempts : 1 });
+    if (shepherd && c.action === "retry" && c.code === "ledger_stream_log_mode") return { ...c, deferShepherd: true };
     return c;
   }
 }

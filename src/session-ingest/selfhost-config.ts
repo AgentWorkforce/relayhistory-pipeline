@@ -10,6 +10,10 @@
  *                                    unset | "" | "false" (default: off) | exactly "true"; anything else is a
  *                                    startup error. Serves POST /v1/delivery/sessions/selection with enabled:false
  *                                    (per-session erase) and needs migration 043910 applied.
+ *   RELAYHISTORY_SELFHOST_SHEPHERD_BATCH
+ *                                    true enables single-use ChatGPT batch grants. Default false.
+ *   RELAYHISTORY_SELFHOST_SHEPHERD_SECRET
+ *                                    Required only for those grants. Distinct from RELAYCONTROL_INTROSPECT_SECRET.
  *   RELAYHISTORY_SELFHOST_HEARTBEAT_ACCEPT
  *                                    unset | "" | "false" (default: off, the route answers 501) | exactly "true";
  *                                    anything else is a startup error. Serves POST /v1/onboarding/heartbeat as an
@@ -171,6 +175,7 @@
  *                                    default max(1, floor(concurrency / 2)), so one org never holds more than half
  *                                    the consumer. Set without the flag (or without async admission): refused.
  */
+import { shepherdSecret } from "./shepherd-secret.ts";
 import { UPLOAD_CONSENT_VAR, uploadConsentEnforcement, type UploadConsentEnforcement } from "./upload-consent.ts";
 import { INGEST_LEDGER_VAR, ingestLedgerMode } from "./ledger-s3.ts";
 import { LEDGER_HOME_GUARD_VAR, ledgerHomeGuard } from "./ledger-store.ts";
@@ -237,6 +242,7 @@ export interface SelfhostIngestSettings {
   sessionSelection: boolean;
   /** RELAYHISTORY_SELFHOST_HEARTBEAT_ACCEPT: answer the Desktop's onboarding heartbeat 204 (discarded). Default off. */
   heartbeatAccept: boolean;
+  shepherdBatch?: true;
   /** RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS: the capture policy upload check (capture-policy.ts). Default report. */
   capturePolicyUploads: CapturePolicyUploadsMode;
   /** INGEST_UPLOAD_CONSENT (upload-consent.ts): off (default) | report | hold-only | enforce. */
@@ -603,6 +609,9 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
   if (!selfhostIngestEnabled(env)) return { enabled: false, port: port(env) };
   const sessionSelection = selfhostSessionSelectionEnabled(env);
   const heartbeatAccept = selfhostHeartbeatAcceptEnabled(env);
+  const shepherdBatch = env.RELAYHISTORY_SELFHOST_SHEPHERD_BATCH;
+  if (shepherdBatch && shepherdBatch !== "true" && shepherdBatch !== "false")
+    throw new Error("RELAYHISTORY_SELFHOST_SHEPHERD_BATCH must be true or false");
   const capturePolicyUploads = selfhostCapturePolicyUploads(env);
   const uploadConsent = uploadConsentEnforcement(env[UPLOAD_CONSENT_VAR]);
   const introspectPositiveTtlMs = selfhostIntrospectPositiveTtlMs(env);
@@ -616,6 +625,7 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
   const introspectUrl = need(env, "RELAYCONTROL_INTROSPECT_URL");
   assertDestinationUrl("RELAYCONTROL_INTROSPECT_URL", introspectUrl, policy);
   const introspectSecret = need(env, "RELAYCONTROL_INTROSPECT_SECRET");
+  if (shepherdBatch === "true") shepherdSecret(env, introspectSecret);
   // The self-host service never inherits the hosted Supabase pin by omission.
   if (!env.SESSION_POSTGRES_TLS_PROFILE) throw new Error(`96bulls: ${SELFHOST_INGEST_FLAG}=true needs SESSION_POSTGRES_TLS_PROFILE set explicitly`);
   const ssl = postgresTlsOptions(env);
@@ -630,6 +640,9 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
   try { eraseFence = s3EraseFenceMode(env[S3_ERASE_FENCE_VAR]) === "on"; } catch { throw new Error(`96bulls: ${S3_ERASE_FENCE_VAR} must be off or on`); }
   const ledger = selfhostLedger(env, { sessionSelection, sessionErase, uploadConsent, eraseRuntime, eraseFence });
   const ledgerLogCommit = selfhostLedgerLogCommit(env);
+  // Log admission acknowledges append before a materializer can still refuse the delivery.
+  if (shepherdBatch === "true" && ledgerLogCommit === "on")
+    throw new Error(`RELAYHISTORY_SELFHOST_SHEPHERD_BATCH=true refuses ${INGEST_LEDGER_LOG_COMMIT_VAR}=on`);
   const ledgerLogErase = selfhostLedgerLogErase(env, ledger, ledgerLogCommit);
   const analytics = analyticsConfig(env, "selfhost");
   const claimLockBusy = routingFlag(env[SELFHOST_CLAIM_LOCK_BUSY_VAR]);
@@ -648,6 +661,7 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
     maxPerOrg: bounded(env, "INGEST_MAX_PER_ORG", 32, 1, 1000),
     sessionSelection,
     heartbeatAccept,
+    ...(shepherdBatch === "true" ? { shepherdBatch: true as const } : {}),
     capturePolicyUploads,
     uploadConsent,
     introspectPositiveTtlMs,

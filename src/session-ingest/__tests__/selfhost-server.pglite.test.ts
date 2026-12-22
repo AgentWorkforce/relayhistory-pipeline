@@ -157,6 +157,45 @@ const post = (url: string, body: string, headers: Record<string, string> = {}) =
 const code = async (res: Response) => ((await res.json()) as { error: { code: string } }).error.code;
 
 describe("self-host ingest edge over node:http", () => {
+  test("the dedicated credential is required only when shepherd grants are enabled", () => {
+    const general = "g".repeat(32);
+    const base = env("https://control.example.test", { RELAYCONTROL_INTROSPECT_SECRET: general });
+    expect(selfhostIngestConfig(base)).not.toHaveProperty("shepherdBatch");
+    for (const value of [undefined, "s".repeat(31), general, " "+general+" "]) {
+      expect(() => selfhostIngestConfig({ ...base, RELAYHISTORY_SELFHOST_SHEPHERD_BATCH: "true",
+        RELAYHISTORY_SELFHOST_SHEPHERD_SECRET: value })).toThrow("RELAYHISTORY_SELFHOST_SHEPHERD_SECRET");
+    }
+  });
+
+  test("shepherds require canonical admission even with the async S3 ledger", () => {
+    const base = env("https://control.example.test", {
+      INGEST_LEDGER: "s3", SELFHOST_INGEST_ADMISSION: "async",
+      RELAYHISTORY_SELFHOST_SHEPHERD_BATCH: "true", RELAYHISTORY_SELFHOST_SHEPHERD_SECRET: "s".repeat(32),
+    });
+    expect(selfhostIngestConfig(base)).toMatchObject({ ledger: "s3", admission: { mode: "async" }, shepherdBatch: true });
+    const log = { ...base, INGEST_LEDGER_LOG_COMMIT: "on" };
+    expect(() => selfhostIngestConfig(log)).toThrow("refuses INGEST_LEDGER_LOG_COMMIT=on");
+    expect(selfhostIngestConfig({ ...log, RELAYHISTORY_SELFHOST_SHEPHERD_BATCH: "false" }))
+      .toMatchObject({ ledgerLogCommit: "on" });
+  });
+
+  test("shepherd and Desktop introspection use separate bearers without fallback on refusal", async () => {
+    const rc = await relaycontrol(() => ({ status: 200, body: { active: false } }));
+    const secret = "s".repeat(32);
+    const { url } = await start(rc, {
+      RELAYHISTORY_SELFHOST_SHEPHERD_BATCH: "true",
+      RELAYHISTORY_SELFHOST_SHEPHERD_SECRET: secret,
+    });
+    const endpoint = url("/v1/delivery/batches");
+    const token = "sh_hb_" + "a".repeat(43);
+    expect((await post(endpoint, "{}", { authorization: "Bearer " + token })).status).toBe(401);
+    expect((await post(endpoint, "{}")).status).toBe(401);
+    expect(rc.calls).toEqual([
+      { path: "/internal/v1/auth/shepherd-history-introspect", authorization: "Bearer " + secret, body: { token, aud: ORIGIN } },
+      { path: "/internal/v1/auth/introspect", authorization: "Bearer " + SECRET, body: { token: TOKEN, aud: ORIGIN } },
+    ]);
+  });
+
   test("accepts a Desktop batch whose relaycontrol token grants rth:sync; re-introspects every request", async () => {
     const rc = await relaycontrol(() => active(["rth:read", "rth:sync"]));
     const { url, store } = await start(rc);

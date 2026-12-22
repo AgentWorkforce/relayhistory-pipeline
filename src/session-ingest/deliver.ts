@@ -104,6 +104,8 @@ export interface DeliverDeps {
   /** Manifests this delivery advanced, once it is committed (shared/manifest-advance.ts). A hint: must not throw or wait. */
   advanced?: (manifestKeys: readonly string[]) => void;
   ledger: Ledger;
+  /** Internal S3 guard for authenticated shepherd deliveries, never a wire field. */
+  guardLog?: true;
   acceptanceMode?: IngestAcceptanceMode;
   target: WriteTarget;
   replica?: ReplicaSink;
@@ -795,7 +797,7 @@ async function deliverPreparedInner(deps: DeliverDeps, tenant: LedgerTenant, pre
       receiptId: prepared.receipt.receiptId,
       sessions,
       records: prepared.records.map((r) => ({ source: r.source, sessionId: r.session_id, recordId: r.record_id, revisionId: r.revision_id, revision: r.revision, digest: r.digest })),
-    }),
+    }, deps.guardLog),
   tally);
   mark("claim");
   const base = { records: prepared.records.length, sessions: sessions.length, deleted_sessions: 0, stale: 0, manifests_written: 0, replica: "off" as ReplicaOutcome, rearmed: 0 };
@@ -965,7 +967,7 @@ async function writeAndCommit(
       // (staging.ts fanout -> commitRevisions); committing them here would make a
       // dead-lettered slice's records stale forever.
       records: staged ? [] : keep.map((i) => prepared.records[i]!).map((r) => ({ source: r.source, sessionId: r.session_id, recordId: r.record_id, revisionId: r.revision_id, revision: r.revision, digest: r.digest })),
-    }),
+    }, deps.guardLog),
   );
   mark("commit");
   // A replayed manifest is named too: an earlier attempt may have stored it and then lost its commit.

@@ -255,7 +255,7 @@ export function normalizedAudience(value: string): string | null {
  * rest is cancelled, never buffered). A declared Content-Length over the limit
  * is refused before reading.
  */
-async function readCapped(response: Response, limit: number): Promise<string | null> {
+export async function readCapped(response: Response, limit: number): Promise<string | null> {
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > limit) {
     await response.body?.cancel().catch(() => {});

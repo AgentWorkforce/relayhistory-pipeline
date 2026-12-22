@@ -49,12 +49,13 @@ import { batchIdConflict, BufferLockBusy, ClaimLockBusy, deliverBatch, deliverPr
 import { prepareForAdmission } from "./admission-core.ts";
 import { clientFields } from "./client-agent.ts";
 import { UPLOAD_DIRECT_OFF, uploadAdmissionStatus, type UploadDirectConfig } from "./upload-admission.ts";
-import { ADMISSION_ACCEPT_VALUE, ADMISSION_HEADER, ADMISSION_LEGACY_REPLAY, ADMISSION_QUEUED, abortPrivacyControl, admissionStatus, beginPrivacyControl, enqueueAdmission, settlePrivacyControl, witnessPrivacyJournal, type AdmissionMessage, type AsyncAdmissionMode, type SyncAdmissionFrozenReceiptMode } from "./async-admission.ts";
+import { ADMISSION_ACCEPT_VALUE, ADMISSION_HEADER, ADMISSION_LEGACY_REPLAY, ADMISSION_QUEUED, abortPrivacyControl, admissionStatus, beginPrivacyControl, enqueueAdmission, enqueueShepherdAdmission, settlePrivacyControl, witnessPrivacyJournal, type AdmissionMessage, type AsyncAdmissionMode, type SyncAdmissionFrozenReceiptMode } from "./async-admission.ts";
 import { LedgerUnavailableError, ORG_ADMISSION_HELD_CODE } from "./ledger.ts";
 import type { DbErrorDiagnosis } from "./db-error-class.ts";
 import { advertisedDeliveryLimits } from "./advertised-limits.ts";
 import { DeliveryBusyError, DeliveryError, MAX_DELIVERY_BYTES, type HistoryExportBatch } from "./vendor/delivery/delivery-contracts.ts";
 import { AcquisitionRefusedError } from "./acquisition-refusal.ts";
+import { validShepherdRequest } from "./shepherd-request.ts";
 import { parseDeliveryRequest, requireDeliveryAccount, prepareDelivery } from "./vendor/delivery/prepare.ts";
 import { decodeRecoveryEnvelope, RECOVERY_CONTENT_TYPE } from "./recovery-protocol.ts";
 import { parseTurnBatch, TURN_ORIGIN_ID } from "./turns.ts";
@@ -67,7 +68,13 @@ import { heartbeatProgress, ProgressError, readConnection, readSessionReceipt, r
  * `role` and `capturePolicy`: self-host only, from relaycontrol introspection (selfhost-auth.ts); the hosted
  * signed identity never carries them (capture-policy.ts).
  */
-export type IngestIdentity=VerifiedIdentity & {control?:OrderedControl;admission?:typeof ADMISSION_ACCEPT_VALUE} & CapturePolicySubject;
+export type IngestIdentity = VerifiedIdentity & CapturePolicySubject & {
+  control?: OrderedControl;
+  admission?: typeof ADMISSION_ACCEPT_VALUE;
+  /** Self-host only. Never decoded from a client-supplied identity header. */
+  shepherdBatch?: { sha256: string; bytes: number; exp: number };
+};
+const SHEPHERD_ADMITTED = JSON.stringify({ version: 1, state: "admitted" });
 
 export const SYNC_SCOPE = "rth:sync";
 export type ContentEncoding = "zstd" | "gzip";
@@ -738,6 +745,21 @@ export function createIngestApp(deps: IngestAppDeps) {
     }
     // The onboarding status reads are the only rth:read routes here; everything else needs rth:sync.
     const pathname = new URL(c.req.url).pathname;
+    // Verify the actual bounded wire bytes, after the pre-body privacy witness
+    // and before parsing or admitting anything. This is never a sync grant.
+    const subject = c.get("identity");
+    const grant = subject.shepherdBatch;
+    if (grant) {
+      if (pathname !== "/v1/delivery/batches" || c.req.method !== "POST" ||
+          subject.scopes.length !== 1 || subject.scopes[0] !== "shepherd:batch" ||
+          grant.bytes !== body.byteLength || grant.exp * 1000 <= Date.now() ||
+          createHash("sha256").update(body).digest("hex") !== grant.sha256)
+        return c.json(errorBody(c, "invalid_token", "invalid or expired token"), 401);
+      if (!subject.capturePolicy || c.req.header(CAPTURE_POLICY_REVISION_HEADER) !== String(subject.capturePolicy.revision))
+        return c.json(errorBody(c, "capture_policy_stale", "capture policy revision changed"), 409);
+      await next();
+      return;
+    }
     // The consent route takes a sync token (narrowing only) or a consent token (upload-consent.ts).
     // Hono's decoded path, the one routing matches (an encoded `/v1/upload-%63onsent` is this route too).
     if (c.req.path === UPLOAD_CONSENT_PATH) {
@@ -874,7 +896,10 @@ export function createIngestApp(deps: IngestAppDeps) {
     let lease: InflightGrant | undefined;
     try {
       await assertHttpAdmissionOpen(identity.orgId);
-      const batch = parse(await jsonOf(c, read), identity);
+      const input = await jsonOf(c, read);
+      if (identity.shepherdBatch && !validShepherdRequest(input))
+        throw new DeliveryError("invalid_delivery", 400, "expected one shepherd event");
+      const batch = parse(input, identity);
       // Capture policy (capture-policy.ts): self-host identities carry the org's policy. Report logs, enforce refuses.
       const violation = uploadPolicyViolation(identity, c.req.header(CAPTURE_POLICY_REVISION_HEADER), batch);
       if (violation) {
@@ -911,14 +936,42 @@ export function createIngestApp(deps: IngestAppDeps) {
       }
       if (queued) {
         const prepared = await prepareForAdmission(deps.deliver, tenant, batch, receivedAtMs);
+        // A fresh grant on the same bytes can recover a prior result. The
+        // receipt identifies the content, tenant, origin and batch. Never
+        // grant a separate admission-status read to a batch credential.
+        const outcome = async () => {
+          const status = await admissionStatus(deps.deliver.target.store, deps.deliver.target.keyRoot,
+            tenant, prepared.originId, prepared.receipt.receiptId, { shepherd: true });
+          // A refusal only settles one attempt. Other witnesses may still admit.
+          // Return a retryable result without enqueuing again or claiming success.
+          if (status.state === "refused") throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
+          if (status.state === "admitted") {
+            c.header(ADMISSION_HEADER, SHEPHERD_ADMITTED);
+            return c.json({ ...prepared.receipt, limits: { ...advertised, contentEncodings: contentEncodings() } });
+          }
+        };
+        if (identity.shepherdBatch) {
+          const prior = await outcome();
+          if (prior) return prior;
+        }
         try {
-          await enqueueAdmission({ store: deps.deliver.target.store, keyRoot: deps.deliver.target.keyRoot, enqueue: deps.asyncAdmission!.enqueue }, tenant, prepared, receivedAtMs, witness.seq, operator);
+          const enqueue = identity.shepherdBatch ? enqueueShepherdAdmission : enqueueAdmission;
+          await enqueue({ store: deps.deliver.target.store, keyRoot: deps.deliver.target.keyRoot, enqueue: deps.asyncAdmission!.enqueue }, tenant, prepared, receivedAtMs, witness.seq, operator);
         } catch (error) {
           if (error instanceof DeliveryError) throw error;
           throw new IngestUnavailable("admission_enqueue", "admission_enqueue_failed");
         }
         emit({ ...fields, outcome: "accepted_queued", count: prepared.records.length, duration_ms: Date.now() - started, bytes_raw: read.bytes });
         completed({ outcome: "accepted_queued" }, prepared.records.length);
+        if (identity.shepherdBatch) {
+          // Wait briefly for the consumer. A durable inbox PUT alone is not
+          // an admitted outcome. A pending caller retries with a new grant.
+          await new Promise(resolve => setTimeout(resolve, 300));
+          const result = await outcome();
+          if (result) return result;
+          c.header(ADMISSION_HEADER, ADMISSION_QUEUED);
+          return c.json({ receiptId: prepared.receipt.receiptId, state: "queued" }, 202);
+        }
         c.header(ADMISSION_HEADER, ADMISSION_QUEUED);
         return c.json({ ...prepared.receipt, limits: { ...advertised, contentEncodings: contentEncodings() } });
       }
@@ -947,9 +1000,10 @@ export function createIngestApp(deps: IngestAppDeps) {
       const consentGate = (deps.uploadConsent && deps.uploadConsent.enforcement !== "off") || operator
         ? async (dropped: ReadonlySet<string>, phase: "admit" | "commit") => { await checkUploadConsent(deps.uploadConsent, tenant, batch.origin_id, batch.records, { dropped, phase, route, ...(operator ? { operator } : {}) }, (f) => emit({ ...fields, ...f })); }
         : undefined;
-      const result = await deliverBatch({...deps.deliver,...(custody?{custody}:{}),...(consentGate?{consentGate}:{})}, { orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId }, batch);
+      const result = await deliverBatch({...deps.deliver,...(identity.shepherdBatch ? { guardLog: true as const } : {}),...(custody?{custody}:{}),...(consentGate?{consentGate}:{})}, { orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId }, batch);
       emit({ ...fields, outcome: result.outcome, count: result.stats.records, manifests: result.stats.manifests_written, deleted: result.stats.deleted_sessions, state: result.stats.replica, ...lockRetryFieldsOf(result), duration_ms: Date.now() - started, bytes_raw: read.bytes });
       completed({ outcome: result.outcome }, result.stats.records);
+      if (identity.shepherdBatch) c.header(ADMISSION_HEADER, SHEPHERD_ADMITTED);
       custodyHeader(c,result.custodyAck);
       return c.json({ ...result.receipt, limits: { ...result.receipt.limits, contentEncodings: contentEncodings() } });
     } catch (error) {
