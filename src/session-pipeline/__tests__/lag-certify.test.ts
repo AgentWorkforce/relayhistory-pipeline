@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { contentSha256Chain, type ManifestV1 } from "../../../packages/object-store/src/manifest.ts";
 import { streamManifestRecords } from "../../session-read-api/canonical-projection.ts";
 import { activity, decompress, direct, exportStreamScope, prefixFor, SCOPE, T0, type ExportedScope, type Line } from "../../session-read-api/__tests__/stream-fixture.ts";
-import { certifyLagSafe, chainPrefix, plainInsert, type LagCertifyIo, type LagSnapshot } from "../lag-certify.ts";
+import { certifyLagSafe, chainPrefix, plainInsert, readSources, type LagCertifyIo, type LagSnapshot } from "../lag-certify.ts";
 
 const lines = (from: number, to: number, machine = "m1"): Line[] =>
   Array.from({ length: to - from }, (_, i) => direct(machine, `e-${machine}-${from + i}`, T0 + (from + i) * 1_000));
@@ -33,8 +33,8 @@ async function rig(all: Line[]): Promise<Rig> {
 async function io(r: Rig, k: number, over: Partial<LagSnapshot> = {}, certified = true): Promise<LagCertifyIo & { writes: Array<[string, string]> }> {
   const sources: LagSnapshot["sources"] = {}, last: Record<string, [string, string]> = {};
   for (const [key, m] of r.manifests) {
-    sources[m.session.machine_id] = [key, m.raw.content_sha256];
-    last[m.session.machine_id] = [key, k < 0 ? m.raw.content_sha256 : await chainAt(m, k)];
+    sources[key] = [key, m.raw.content_sha256];
+    last[key] = [key, k < 0 ? m.raw.content_sha256 : await chainAt(m, k)];
   }
   const writes: Array<[string, string]> = [];
   return {
@@ -84,15 +84,15 @@ describe("certifyLagSafe", () => {
     const key = plain.x.keys[0]!;
     const fx = await io(plain, 2);
     const snap = (await fx.snapshot(key))!;
-    const machine = Object.keys(snap.sources)[0]!;
+    const pointer = Object.keys(snap.sources)[0]!;
     const cases: Array<[string, Partial<LagSnapshot>, Partial<LagCertifyIo>?]> = [
       ["canonical_changed", { canonicalId: "other" }],
       ["siblings_changed", { sources: { ...snap.sources, m9: ["96bulls/x/manifest.json", "a".repeat(64)] } }],
       ["siblings_changed", { sources: {} }],
-      ["moved", { sources: { [machine]: ["96bulls/elsewhere/manifest.json", snap.sources[machine]![1]] } }],
+      ["moved", { sources: { [pointer]: ["96bulls/elsewhere/manifest.json", snap.sources[pointer]![1]] } }],
       ["manifest_missing", {}, { manifest: async () => null }],
-      ["manifest_raced", { sources: { [machine]: [snap.sources[machine]![0], "b".repeat(64)] } }],
-      ["not_append", { last: { ...snap.last!, sources: { [machine]: [snap.sources[machine]![0], "c".repeat(64)] } } }],
+      ["manifest_raced", { sources: { [pointer]: [snap.sources[pointer]![0], "b".repeat(64)] } }],
+      ["not_append", { last: { ...snap.last!, sources: { [pointer]: [snap.sources[pointer]![0], "c".repeat(64)] } } }],
     ];
     for (const [reason, over, ioOver] of cases)
       expect(await certifyLagSafe(key, { ...fx, ...(ioOver ?? {}), snapshot: async () => ({ ...snap, ...over }) })).toMatchObject({ status: "refused", reason });
@@ -154,5 +154,24 @@ describe("chainPrefix / plainInsert", () => {
     expect(plainInsert({ ...base, operation: "delete" })).toBe(false);
     expect(plainInsert({ ...base, payload: null })).toBe(false);
     expect(plainInsert(activity("m1", "delivery:o", "delivery_event", "d", T0, {}).record)).toBe(false);
+  });
+});
+
+describe("pointer identity (review major 1)", () => {
+  test("readSources keys by manifest key: two pointers of one canonical session on ONE machine stay two; a collision is no map", async () => {
+    const r = await rig(lines(0, 6));
+    try {
+      const [key] = r.x.keys;
+      const m = r.manifests.get(key!)!;
+      // A second physical session of the same canonical session on the same machine: another manifest key.
+      const sibling = { key: "96bulls/org/v1/sibling/manifest.json", manifest: { ...m, raw: { ...m.raw, content_sha256: "d".repeat(64) } } };
+      expect(sibling.manifest.session.machine_id).toBe(m.session.machine_id);
+      expect(readSources([{ key: key!, manifest: m }, sibling])).toEqual({
+        [key!]: [key!, m.raw.content_sha256],
+        [sibling.key]: [sibling.key, "d".repeat(64)],
+      });
+      // The same key read twice cannot stand for two pointers: fail closed.
+      expect(readSources([{ key: key!, manifest: m }, { key: key!, manifest: m }])).toBeNull();
+    } finally { r.x.dispose(); }
   });
 });

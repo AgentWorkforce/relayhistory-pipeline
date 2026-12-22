@@ -150,7 +150,8 @@ With `SEARCH_INDEX_LAG_CERTIFY=true` too, a session handed to the large-scope la
 lane of its own. This takes seconds even for a large session, because it reads only the chunks added since the
 session's last complete search pass. It proves that the newer revisions only appended plain inserts:
 
-- the same canonical id, and the same machines at the same manifest keys;
+- the same canonical id, and the same live pointers, compared by manifest key (one machine can hold several live
+  pointers of one canonical session, so pointers are never compared by machine);
 - every manifest's `content_sha256` chain passes through the digest that pass recorded;
 - every new record is a first-revision upsert, with a payload, of a kind that never contends across origins.
 

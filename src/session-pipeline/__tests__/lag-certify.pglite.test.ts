@@ -129,6 +129,68 @@ describe("lag certification against HoopDb", () => {
     await r.hoop.pg.close();
   }, 120_000);
 
+  /**
+   * Review major 1: one canonical session with two live pointers on ONE machine (two physical session_ids; the
+   * session_index key includes session_id). A machine-keyed map kept one of them, so the sibling's rewrite or
+   * retraction went unseen and the primary's plain append was certified. Keyed by pointer identity, both refuse.
+   */
+  test("two physical sessions on one machine under one canonical: a sibling rewritten or retracted is never certified", async () => {
+    const sibling = "96bulls/org/v1/sibling-same-machine/manifest.json";
+    for (const change of ["rewritten", "retracted"] as const) {
+      const r = await rig();
+      await r.state.ensureSchema(r.db);
+      // The sibling: a second physical session of the same canonical session, on the same machine as the primary.
+      await r.hoop.pg.query("CREATE TEMP TABLE sib AS SELECT * FROM sessions.session_index WHERE manifest_key=$1", [x.keys[0]]);
+      await r.hoop.pg.query("UPDATE sib SET session_id=session_id || '-sibling', manifest_key=$1, canonical_session_id=$2, content_sha256=decode($3,'hex')",
+        [sibling, x.canonicalId, "a".repeat(64)]);
+      await r.hoop.pg.query("INSERT INTO sessions.session_index SELECT * FROM sib");
+      const machines = (await r.hoop.pg.query<{ n: string; m: string }>(
+        "SELECT count(*)::text n, count(DISTINCT machine_id)::text m FROM sessions.session_index WHERE coalesce(canonical_session_id,session_id)=$1 AND deleted_at IS NULL", [x.canonicalId])).rows[0]!;
+      expect(machines).toEqual({ n: "2", m: "1" });
+      // The complete pass covers both pointers (the primary at its first 3 chunks).
+      const manifest = (await x.reader.read(x.keys[0]!))!.manifest;
+      let i = 0, digest = "";
+      for await (const step of contentSha256Chain(manifest.raw.chunks)) if (++i === 3) { digest = step; break; }
+      await r.hoop.pg.query("UPDATE sessions.session_index SET content_sha256=decode($1,'hex') WHERE manifest_key=$2", [digest, x.keys[0]]);
+      await record(r, true);
+      const stored = (await row(r)).last_complete_sources as { sources: Record<string, unknown> };
+      // The sibling changes: rewritten at its key (another digest), or retracted (tombstoned).
+      if (change === "rewritten")
+        await r.hoop.pg.query("UPDATE sessions.session_index SET content_sha256=decode($1,'hex'), revision=revision+1 WHERE manifest_key=$2", ["b".repeat(64), sibling]);
+      else await r.hoop.pg.query("UPDATE sessions.session_index SET deleted_at=now() WHERE manifest_key=$1", [sibling]);
+      // The primary only appends plain inserts.
+      await r.hoop.pg.query("UPDATE sessions.session_index SET content_sha256=decode($1,'hex'), revision=revision+1 WHERE manifest_key=$2", [manifest.raw.content_sha256, x.keys[0]]);
+      const out = await certifyLagSafe(x.keys[0]!, io(r));
+      expect(out.status, change).toBe("refused");
+      expect((await row(r)).lag_safe_epoch, change).toBeNull();
+      // The complete pass recorded both pointers, by pointer identity.
+      expect(Object.keys(stored.sources).sort(), change).toEqual([x.keys[0]!, sibling].sort());
+      await r.hoop.pg.close();
+    }
+  }, 240_000);
+
+  test("a stored complete pass of the machine-keyed format is never proved against: re-certify after a new complete pass", async () => {
+    const r = await rig();
+    await r.state.ensureSchema(r.db);
+    await completeAtPrefix(r, 3);
+    // As the first, machine-keyed format stored it (no `v`), with a certificate it carried.
+    const v2 = (await row(r)).last_complete_sources as { canonical: string; sources: Record<string, [string, string]> };
+    const machine = (await r.hoop.pg.query<{ m: string }>("SELECT machine_id m FROM sessions.session_index WHERE manifest_key=$1", [x.keys[0]])).rows[0]!.m;
+    const old = { canonical: v2.canonical, sources: { [machine]: Object.values(v2.sources)[0] } };
+    await r.hoop.pg.query("UPDATE search_index.projection_state SET last_complete_sources=$1::jsonb, lag_safe_epoch=last_complete_epoch+1", [JSON.stringify(old)]);
+    expect(await r.tenant(SCOPE.orgId, SCOPE.workspaceId, (tx) => r.state.lastComplete!(tx, SCOPE))).toBeNull();
+    expect(await certifyLagSafe(x.keys[0]!, io(r))).toMatchObject({ status: "no_complete_pass" });
+    // Even handed the old map, the certificate UPDATE refuses the old format.
+    const lastEpoch = (await row(r)).last_complete_epoch as string;
+    expect(await r.tenant(SCOPE.orgId, SCOPE.workspaceId, (tx) => r.state.certify!(tx, SCOPE, lastEpoch, String(BigInt(lastEpoch) + 1n), old.sources as Record<string, [string, string]>))).toBe(false);
+    // An incomplete record clears the certificate the old format carried; a complete one writes the new format.
+    await record(r, false);
+    expect((await row(r)).lag_safe_epoch).toBeNull();
+    await record(r, true);
+    expect(((await row(r)).last_complete_sources as { v: number }).v).toBe(2);
+    await r.hoop.pg.close();
+  }, 120_000);
+
   test("without the flag the writer is byte-identical: no lag-safe column is written", async () => {
     const r = await rig();
     const plain = postgresSearchState({ backendId: BACKEND, fromMs: 0, reader: r.tenant });

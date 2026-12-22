@@ -6,8 +6,11 @@
  * The epoch the pointer stage bumps cannot tell growth from removal: a pointer move, an exporter re-export at the
  * same key, a canonical-id rewrite and record retractions inside appended chunks all bump it like an append. So a
  * certificate needs all of:
- *   (a) the same canonical id, and the same live machines at the same manifest keys as the complete pass covered
- *       (no tombstone, no move, no new or lost sibling);
+ *   (a) the same canonical id, and the same live pointers, by pointer identity (manifest key), as the complete pass
+ *       covered (no tombstone, no move, no new or lost sibling). One canonical session can have several live pointers
+ *       on ONE machine (session_index's key is org, workspace, harness, session_id, machine_id, and a canonical id
+ *       gathers several physical session_ids), so pointers are never keyed by machine: a machine-keyed map would keep
+ *       one of them and miss a sibling's rewrite or retraction;
  *   (b) every manifest's content_sha256 chain over its current chunks passes through the value the complete pass
  *       recorded (packages/object-store/src/manifest.ts contentSha256Chain): its chunks strictly extend those;
  *   (c) every record in the new chunks is a plain insert that the fold (relayhistory-transform.ts
@@ -18,7 +21,7 @@
  * LAG_CERTIFY_MAX_NEW_BYTES; time, LAG_CERTIFY_MAX_READ_MS) fails closed: the scope stays uncertified, partial,
  * exactly as before, never lagging. The same proof (proveAppend) serves D2 (search-index.ts lagComplete).
  *
- * The certificate binds the directory epoch it was proved for and the exact live pointers (machine, key, digest)
+ * The certificate binds the directory epoch it was proved for and the exact live pointers (manifest key, digest)
  * it read (postgres-search-state.ts certify): the UPDATE only lands while both are unchanged, and any later revision,
  * key, tombstone or canonical change bumps the epoch, so a stale certificate never covers a newer revision. Nothing
  * here logs content.
@@ -35,13 +38,20 @@ export const LAG_CERTIFY_MAX_READ_MS = 30_000;
 
 export interface LagScope { orgId: string; workspaceId: string; harness: string; sessionId: string }
 
+/**
+ * A scope's live pointers by pointer identity: manifest_key -> [manifest key, content_sha256 hex]. Keyed by the
+ * manifest key (as writeDirectoryEvents keys its sources), never by machine: one machine can hold several live
+ * pointers of one canonical session. Every producer fails closed when two pointers would collapse onto one key.
+ */
+export type PointerSources = Record<string, [string, string]>;
+
 /** The scope's live pointers and directory epoch, read in one snapshot. */
 export interface LagSnapshot {
   scope: LagScope;
   canonicalId: string;
   epoch: string;
-  /** machine_id -> [manifest key, content_sha256 hex] of the live pointers. */
-  sources: Record<string, [string, string]>;
+  /** manifest_key -> [manifest key, content_sha256 hex] of the live pointers (PointerSources). */
+  sources: PointerSources;
   last: LastComplete | null;
 }
 
@@ -53,7 +63,7 @@ export interface LagCertifyIo {
   /** The records of `chunks` of `manifest`, in order, digests verified. */
   records(manifest: ManifestV1, chunks: ManifestV1["raw"]["chunks"], scope: LagScope): AsyncIterable<RelayhistoryStreamRecord>;
   /** postgres-search-state.ts certify: true when the certificate was written. */
-  certify(scope: LagScope, lastEpoch: string, epoch: string, sources: Record<string, [string, string]>): Promise<boolean>;
+  certify(scope: LagScope, lastEpoch: string, epoch: string, sources: PointerSources): Promise<boolean>;
   maxNewBytes?: number;
   /** Default LAG_CERTIFY_MAX_READ_MS. */
   maxReadMs?: number;
@@ -83,8 +93,8 @@ export function plainInsert(record: RelayhistoryStreamRecord): boolean {
     (record.kind === CONVERGENCE_EVENT_KIND || isLegacyRelayhistoryRecord(record));
 }
 
-/** One side of an append proof: a scope's canonical id and its live pointers (machine -> [key, content_sha256 hex]). */
-export interface AppendSide { canonicalId: string; sources: Record<string, [string, string]> }
+/** One side of an append proof: a scope's canonical id and its live pointers (PointerSources). */
+export interface AppendSide { canonicalId: string; sources: PointerSources }
 export type AppendProof = { ok: true; manifests: number; newChunks: number; records: number } | { ok: false; reason: string };
 
 /**
@@ -102,16 +112,17 @@ async function proveAppendRead(scope: LagScope, before: AppendSide, now: AppendS
   const clock = io.now ?? Date.now;
   const deadline = clock() + (io.maxReadMs ?? LAG_CERTIFY_MAX_READ_MS);
   const late = () => clock() > deadline;
-  // (a) the same scope: canonical id, machines and keys.
+  // (a) the same scope: canonical id and the same pointers, by pointer identity.
   if (now.canonicalId !== before.canonicalId) return refuse("canonical_changed");
-  const machines = Object.keys(now.sources).sort(), was = Object.keys(before.sources).sort();
-  if (machines.length === 0 || machines.join("\u0000") !== was.join("\u0000")) return refuse("siblings_changed");
+  const pointers = Object.keys(now.sources).sort(), was = Object.keys(before.sources).sort();
+  if (pointers.length === 0 || pointers.join("\u0000") !== was.join("\u0000")) return refuse("siblings_changed");
   const budget = io.maxNewBytes ?? LAG_CERTIFY_MAX_NEW_BYTES;
   let bytes = 0, manifests = 0, newChunks = 0, records = 0;
-  for (const machine of machines) {
-    const [key, sha] = now.sources[machine]!;
-    const [lastKey, lastSha] = before.sources[machine]!;
-    if (key !== lastKey) return refuse("moved");
+  for (const pointer of pointers) {
+    const [key, sha] = now.sources[pointer]!;
+    const [lastKey, lastSha] = before.sources[pointer]!;
+    // A map whose entry names another key than its own is not a pointer-identity map: no proof.
+    if (key !== pointer || lastKey !== pointer) return refuse("moved");
     if (sha === lastSha) continue;
     if (late()) return refuse("append_read_budget");
     const manifest = await io.manifest(key);
@@ -149,9 +160,12 @@ export async function certifyLagSafe(manifestKey: string, io: LagCertifyIo): Pro
   return { status: "certified", scope, epoch: snap.epoch, manifests: proof.manifests, newChunks: proof.newChunks, records: proof.records };
 }
 
-/** The pointers a pass read, from the manifests it read: machine -> [key, the body's content_sha256]. */
-export function readSources(read: ReadonlyArray<{ key: string; manifest: ManifestV1 }>): Record<string, [string, string]> {
-  const out: Record<string, [string, string]> = {};
-  for (const { key, manifest } of read) out[manifest.session.machine_id] = [key, manifest.raw.content_sha256];
-  return out;
+/**
+ * The pointers a pass read, from the manifests it read: manifest key -> [key, the body's content_sha256]. Null when
+ * two reads collapse onto one key (the map would not stand for every pointer read): the caller has no proof.
+ */
+export function readSources(read: ReadonlyArray<{ key: string; manifest: ManifestV1 }>): PointerSources | null {
+  const out: PointerSources = {};
+  for (const { key, manifest } of read) out[key] = [key, manifest.raw.content_sha256];
+  return Object.keys(out).length === read.length ? out : null;
 }

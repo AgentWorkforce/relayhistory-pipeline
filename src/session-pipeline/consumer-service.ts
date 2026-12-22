@@ -71,7 +71,7 @@ import { RECONCILE_BODY_KEY, requeueBody } from "./s3-events.ts";
 import { assertStagedOutputFactsSchema, postgresOutputFactsStore } from "./output-facts-store.ts";
 import { defaultDecompress, searchIndexLimitsFromEnv, searchIndexStagedForIndex, searchIndexStagedStartup, searchIndexStreamStartup, type SearchIndexDeps } from "./search-index.ts";
 import { assertStagedReconcileSchema } from "./staged-reconcile.ts";
-import { certifyLagSafe, proveAppend, readSources, type LagCertifyIo, type LagScope } from "./lag-certify.ts";
+import { certifyLagSafe, proveAppend, readSources, type AppendProof, type LagCertifyIo, type LagScope, type PointerSources } from "./lag-certify.ts";
 import { assertLagCertifySchema, type postgresSearchState } from "./postgres-search-state.ts";
 import { streamManifestRecords } from "../session-read-api/canonical-projection.ts";
 import {
@@ -1166,11 +1166,14 @@ export function lagCompleteFor(
     // on this transaction, whose failure is the pass's own.
     const now = await lagSides(tx, pass.scope, pass.canonicalId);
     if (!(BigInt(now.epoch) > BigInt(pass.readEpoch))) return false;
+    // Two reads collapsing onto one pointer key is no map of what the pass read: no proof (siblings_changed).
     const read = readSources(pass.read);
-    const proof = await proveAppend(pass.scope, { canonicalId: pass.canonicalId, sources: read }, { canonicalId: pass.canonicalId, sources: now.sources }, io);
+    const proof: AppendProof = read ? await proveAppend(pass.scope, { canonicalId: pass.canonicalId, sources: read }, { canonicalId: pass.canonicalId, sources: now.sources }, io)
+      : { ok: false, reason: "siblings_changed" };
     // Ids and codes only.
     const ids = { org_id: pass.scope.orgId, workspace_id: pass.scope.workspaceId, harness: pass.scope.harness, session_id: pass.scope.sessionId };
     if (!proof.ok) { log.info("search index lag complete refused", { stage: "search-index", ...ids, reason: proof.reason }); return false; }
+    if (!read) return false;
     const written = await recordLagged(tx, pass.scope, { revision: pass.revision, rows: pass.rows, at: pass.at, canonicalSessionId: pass.canonicalId },
       { epoch: pass.readEpoch, sources: read }, { epoch: now.epoch, sources: now.sources });
     log.info(written ? "search index lag complete" : "search index lag complete refused",
@@ -1181,19 +1184,22 @@ export function lagCompleteFor(
 
 /**
  * The live pointers of a canonical session and its directory epoch, in ONE statement, so a pointer change shows in
- * both or in neither. A pointer without a digest cannot be proved: then the sources are empty (siblings_changed).
+ * both or in neither. Keyed by pointer identity (manifest key, lag-certify.ts PointerSources), never by machine: one
+ * machine can hold several live pointers of one canonical session. It fails closed (empty sources, which no proof
+ * accepts: siblings_changed) when a pointer has no digest or when two pointers would collapse onto one key.
  */
-export async function lagSides(q: Pick<SqlExecutor, "query">, scope: { orgId: string; workspaceId: string; harness: string }, canonicalId: string): Promise<{ epoch: string; sources: Record<string, [string, string]> }> {
-  const { rows } = await q.query<{ machine_id: string; manifest_key: string; sha: string | null; epoch: string }>(
-    `SELECT p.machine_id, p.manifest_key, encode(p.content_sha256,'hex') AS sha,
+export async function lagSides(q: Pick<SqlExecutor, "query">, scope: { orgId: string; workspaceId: string; harness: string }, canonicalId: string): Promise<{ epoch: string; sources: PointerSources }> {
+  const { rows } = await q.query<{ manifest_key: string; sha: string | null; epoch: string }>(
+    `SELECT p.manifest_key, encode(p.content_sha256,'hex') AS sha,
             coalesce((SELECT d.event_projection_epoch FROM sessions.session_directory d
                WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id=$4), 0)::text AS epoch
        FROM sessions.session_index p
       WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL`,
     [scope.orgId, scope.workspaceId, scope.harness, canonicalId]);
-  const sources: Record<string, [string, string]> = {};
-  for (const r of rows) if (r.sha) sources[r.machine_id] = [r.manifest_key, r.sha];
-  return { epoch: rows[0]?.epoch ?? "0", sources: rows.some((r) => !r.sha) ? {} : sources };
+  const sources: PointerSources = {};
+  for (const r of rows) if (r.sha) sources[r.manifest_key] = [r.manifest_key, r.sha];
+  const proved = rows.every((r) => r.sha) && Object.keys(sources).length === rows.length;
+  return { epoch: rows[0]?.epoch ?? "0", sources: proved ? sources : {} };
 }
 
 /**
