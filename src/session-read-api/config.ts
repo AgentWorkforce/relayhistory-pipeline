@@ -138,6 +138,21 @@ export function sessionPartialRetryableFlag(raw: string | undefined): boolean {
   return true;
 }
 
+/**
+ * READ_API_SESSION_OPEN_CANONICAL (self-host service only): GET /v1/sessions/:sessionId/events serves every
+ * session that has a live pointer from its canonical objects (the database pointer to S3), whatever the search
+ * backend, the session's age or the search index's state. Opening a session never waits on the indexer; only
+ * search does. Strict: unset, "" or "false" is off, exactly "true" is on, anything else throws, naming the
+ * variable and never its value. The entry gate is the caller's (lambda.ts sessionOpenCanonical).
+ */
+export const READ_API_SESSION_OPEN_CANONICAL = "READ_API_SESSION_OPEN_CANONICAL";
+
+export function sessionOpenCanonicalFlag(raw: string | undefined): boolean {
+  if (raw === undefined || raw === "" || raw === "false") return false;
+  if (raw !== "true") throw new Error(`session read api: ${READ_API_SESSION_OPEN_CANONICAL} must be unset, "", "true" or "false"`);
+  return true;
+}
+
 /** READ_API_BRIEF_SUMMARY_ENABLED / READ_API_LIST_SHORT_SUMMARY_ENABLED / READ_API_LIST_READINESS_ENABLED: only the exact string "true" enables, as coordinationOverlapsEnabled. */
 export function exactTrueFlag(raw: unknown): boolean {
   return raw === "true";
