@@ -90,6 +90,7 @@ import { AuthError } from "../session-read-api/app.ts";
 import { createIngestApp, IDENTITY_HEADER, SIGNATURE_HEADER, SYNC_SCOPE, UPLOAD_CONSENT_PATH, type IngestIdentity } from "./app.ts";
 import { ADMISSION_ACCEPT_VALUE, INBOX_NAMESPACE, type AdmissionMessage, type AdmissionTenantHint } from "./async-admission.ts";
 import { promoteUpload } from "./upload-admission.ts";
+import { parseUploadWitnessKey } from "./upload-inbox-contract.ts";
 import { assertWithinBudget, type DeliverDeps } from "./deliver.ts";
 import { selfhostAdmissionConsumer, type SelfhostAdmissionConsumer, type SelfhostAdmissionOptions, type SelfhostAdmissionStatus } from "./selfhost-admission.ts";
 import { sqlLedger } from "./ledger-sql.ts";
@@ -101,6 +102,7 @@ import type { Ledger, LedgerTenant } from "./ledger.ts";
 import type { SqlRun } from "./ledger-sql.ts";
 import { shepherdVerifier } from "./shepherd-batch.ts";
 import { bearerOf, relaycontrolIngestIdentity, selfhostIntrospector } from "./selfhost-auth.ts";
+import { createRthVerifier, RTH_ACCESS_TOKEN_PREFIX, rthVerifierConfig, type RthVerify } from "./rth-verifier.ts";
 import { SELFHOST_INGEST_ROLE, defaultAsyncMaxPerOrg, selfhostIngestConfig, selfhostLedgerLogCommit, type SelfhostIngestSettings } from "./selfhost-config.ts";
 import { LogStreams } from "./ledger-log-admit.ts";
 import { LogMaterializer } from "./ledger-log-materialize.ts";
@@ -187,6 +189,8 @@ export interface SelfhostIngestRuntime {
   routes: Readonly<Record<string, "GET" | "POST">>;
   /** Verifies one Authorization header value; throws AuthError to refuse. */
   verify(authorization: string | undefined): Promise<IngestIdentity>;
+  /** Optional hosted History verification for the issuer's read-only readiness query. */
+  verifyUploadReadiness?: RthVerify;
   /** Hands the verified identity to the app for exactly this Request object. */
   bind(request: Request, identity: IngestIdentity): void;
   ready(): Promise<boolean>;
@@ -207,6 +211,7 @@ export interface RuntimeParts {
    */
   ledgerHome?: { expect: string; required: boolean };
   verify: (authorization: string | undefined) => Promise<IngestIdentity>;
+  verifyUploadReadiness?: RthVerify;
   ready: () => Promise<boolean>;
   close: () => Promise<void>;
   /** ANALYTICS_SINK=collector: the batch-completed events' port (closed by `close`). Absent: none. */
@@ -370,6 +375,15 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
   const notify = async (message: AdmissionMessage, hint?: AdmissionTenantHint) => { if (message.key.startsWith(inboxRoot)) consumer.notify(message.key, hint); };
   // HISTORY_UPLOAD_DIRECT allowlist|on (selfhost-config.ts): the consumer's scan also promotes the upload inbox.
   const upload = settings.uploadDirect;
+  let uploadWitnessConfigured = false;
+  if (upload) {
+    try {
+      parseUploadWitnessKey(upload.witnessKey ?? "");
+      uploadWitnessConfigured = true;
+    } catch {
+      // Promotion retains its existing retry behavior. Readiness stays false.
+    }
+  }
   const uploadInbox = upload
     ? { batchSize: upload.scanBatch, concurrency: upload.promoteConcurrency, promote: (key: string) => promoteUpload(key, { config: upload.config, deliver, witnessKey: upload.witnessKey, enqueue: notify, ...(options.nowMs ? { nowMs: options.nowMs } : {}) }) }
     : undefined;
@@ -429,7 +443,7 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
       // journal's 503 (a disable needs no journal: the consumer's claim filters the session).
       selfhost: { identityOf: (request) => verified.get(request), reEnableRefusedByLedger: sessionSelection },
     },
-    ...(upload ? { uploadDirect: upload.config } : {}),
+    ...(upload ? { uploadDirect: upload.config, uploadWitnessConfigured } : {}),
     ...sessionErase,
     ...analytics,
     ...capturePolicyUploads,
@@ -439,6 +453,7 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
   return {
     app,
     verify: parts.verify,
+    ...(parts.verifyUploadReadiness ? { verifyUploadReadiness: parts.verifyUploadReadiness } : {}),
     // The opt-in is this deployment's config, stamped on the identity the wrapper verified; no request
     // header or body can set it (the identity header is stripped and never parsed here).
     bind: (request, identity) => void verified.set(request, mode === "on" ? { ...identity, admission: ADMISSION_ACCEPT_VALUE } : identity),
@@ -655,6 +670,8 @@ export const productionRuntime: RuntimeBuilder = async (settings, env) => {
     // LOCKER_PROVIDER=azure: write / read / list / delete with this pod's credential, or refuse in plain English.
     await assertLockerAzureReady("session-ingest", "read-write", env, main, settings.keyRoot);
     const verify = relaycontrolIngestIdentity(settings, selfhostIntrospector(settings, env));
+    const readinessAuth = settings.ledger === "s3" && settings.uploadDirect ? rthVerifierConfig(env) : undefined;
+    const verifyUploadReadiness = readinessAuth?.enabled ? createRthVerifier(readinessAuth, env) : undefined;
     const analytics = createAnalyticsSink(settings.analytics ?? ANALYTICS_OFF, "session-ingest", "service", {
       report: (counters) => log.warn("analytics export degraded", analyticsCounterFields(analytics.destination, counters)),
     });
@@ -669,6 +686,7 @@ export const productionRuntime: RuntimeBuilder = async (settings, env) => {
       hintSeal,
       ...(ledgerHome ? { ledgerHome } : {}),
       verify,
+      ...(verifyUploadReadiness ? { verifyUploadReadiness } : {}),
       ready: async () => {
         try {
           await run("SELECT 1", []);
@@ -764,11 +782,17 @@ export function selfhostIngestHttpServer(runtime: SelfhostIngestRuntime | null, 
         let identity: IngestIdentity | undefined;
         if (!erase) try {
           const token = bearerOf(req.headers.authorization);
+          // The readiness query alone may also take a hosted History (rth_) token; every other route keeps
+          // relaycontrol introspection, and a shepherd batch token is checked first on its one route.
+          const verifyUploadReadiness = path === SELFHOST_LIMITS_PATH && url.searchParams.get("directUpload") === "readiness"
+            ? runtime.verifyUploadReadiness : undefined;
           if (token?.startsWith("sh_hb_")) {
             if (!verifyBatch || req.method !== "POST" || req.url !== "/v1/delivery/batches" ||
                 req.headers["content-encoding"] !== undefined || req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json")
               throw new AuthError(401, "invalid_token", "invalid or expired token");
             identity = await verifyBatch(token);
+          } else if (verifyUploadReadiness && token?.startsWith(RTH_ACCESS_TOKEN_PREFIX)) {
+            identity = await verifyUploadReadiness(token);
           } else {
             identity = await runtime.verify(req.headers.authorization);
           }
