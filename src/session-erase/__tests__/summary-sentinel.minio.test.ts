@@ -42,7 +42,7 @@ describe.skipIf(!enabled)("summary sentinels on versioned MinIO", () => {
     };
     const eraser = createS3Eraser({ ...config });
     const locks = { summaryLocks: async <T>(_keys: readonly string[], work: () => Promise<T>) => work(), store: eraser,
-      preflight: s3SentinelPreflight(eraser, root, false) };
+      preflight: s3SentinelPreflight(eraser, root, false, "global") };
     // Legacy-shaped writes: single-part PutObject, plain MD5 ETags; a manifest and raw in two dirs, and a marker.
     for (const k of [`${dir}manifest.json`, `${dir2}manifest.json`, `${dir}raw/0000000001-0-abcd1234.ndjson.zst`, neighbour])
       expect((await s3("PUT", k, "synthetic")).ok).toBe(true);

@@ -108,18 +108,27 @@ export function withS3EraseTombstones(service: SessionEraseService, store: Objec
   };
 }
 
+/** The most tombstone HEADs one batch keeps in flight. */
+export const TOMBSTONE_HEAD_CONCURRENCY = 64;
+
 /** Refuses a batch with any tombstoned session (409 operator_session_erased); a store error fails closed (503). */
 export function s3EraseFenceGuard(store: ObjectStore, keyRoot: string): SessionWriteGuard {
   return async (tenant, sessions, work) => {
     if (sessions.length === 0) return work();
-    const found = await Promise.all(pairs(sessions).map(async ([source, sessionId]) => {
-      try { return (await store.head(objectKey(sessionEraseTombstoneKey(keyRoot, tenant, source, sessionId)))) !== undefined; }
-      catch (error) {
-        if (isObjectStoreError(error, "not_found")) return false;
-        throw new DeliveryError("delivery_unavailable", 503, "Durable delivery is temporarily unavailable");
+    // At most TOMBSTONE_HEAD_CONCURRENCY HEADs in flight (a batch can carry hundreds of sessions). Every pair is read;
+    // any read failure is a 503 (fail closed), as with the unbounded Promise.all this replaces.
+    const todo = pairs(sessions);
+    let next = 0, failed = false, hit = false;
+    const lane = async () => {
+      while (next < todo.length && !failed) {
+        const [source, sessionId] = todo[next++]!;
+        try { if ((await store.head(objectKey(sessionEraseTombstoneKey(keyRoot, tenant, source, sessionId)))) !== undefined) hit = true; }
+        catch (error) { if (!isObjectStoreError(error, "not_found")) failed = true; }
       }
-    }));
-    if (found.some(Boolean)) throw new DeliveryError("operator_session_erased", 409, "The session object namespace is permanently reserved by an operator erase");
+    };
+    await Promise.all(Array.from({ length: Math.min(TOMBSTONE_HEAD_CONCURRENCY, todo.length) }, lane));
+    if (failed) throw new DeliveryError("delivery_unavailable", 503, "Durable delivery is temporarily unavailable");
+    if (hit) throw new DeliveryError("operator_session_erased", 409, "The session object namespace is permanently reserved by an operator erase");
     return work();
   };
 }
