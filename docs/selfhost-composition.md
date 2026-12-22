@@ -314,10 +314,18 @@ Worker behind relayhistory (`worker.ts`). `SERVICE=session-ingest`
 (`src/session-ingest/selfhost-server.ts`, default off with
 `RELAYHISTORY_SELFHOST_INGEST`) serves the same app over node:http. Its exact
 behaviour is in `docs/session-ingest-design.md` ("Self-host"). It differs from
-the original sketch below in four ways:
+the original sketch below in these ways:
 
 - Port: it listens on `RELAYHISTORY_INGEST_PORT`, default 8081, not 8090.
 - Audience: introspection uses `aud = RELAYHISTORY_INGEST_ORIGIN`.
+- Optional [shepherd batch grants](contracts/shepherd-history-batch.md)
+  require `RELAYHISTORY_SELFHOST_SHEPHERD_BATCH=true` on enabled ingest.
+  Leave it off until Control enforces the shepherd pin and the gateway
+  verifies the grant before forwarding the unchanged JSON, bearer and
+  capture revision to `POST /v1/delivery/batches`. Ingest redeems the grant
+  directly through Control using its existing introspection service
+  credential. The gateway must forward `x-relay-admission` and the HTTP
+  status unchanged. No other service or route accepts the grant for reads.
 - Served routes: only `POST /v1/delivery/batches`, `POST /v1/turns/batches`
   and `GET /v1/delivery/limits`. The limits answer adds `sessionDeletion: false`
   and `sessionReset: false` at the top level (next to `maxRecords`,
@@ -402,11 +410,15 @@ the self-host server, which keeps publishing `maxRecords` 500. On the Worker it
 lowers only the advertised records-per-batch limit; the accepted limit stays 500.
 
 `SELFHOST_INGEST_ADMISSION=async` (default `sync`) moves the database off the
-upload request path: one create-only inbox PUT, then the hosted queued receipt,
+upload request path: for Desktop, one create-only inbox PUT, then the hosted queued receipt,
 with an in-process consumer that admits the inbox. It also serves
 `GET /v1/delivery/admission` (rule 4 already routes it here), and `/readyz`
-follows the consumer instead of the database. Every upload still makes one
-relaycontrol introspection call (unless `RELAYHISTORY_SELFHOST_INTROSPECT_POSITIVE_TTL_MS` is set). See `docs/selfhost-async-admission.md`. The original sketch:
+follows the consumer instead of the database. Desktop uploads use one
+relaycontrol introspection call unless `RELAYHISTORY_SELFHOST_INTROSPECT_POSITIVE_TTL_MS`
+is set. Shepherd grants are never cached and cannot read admission status.
+202 means queued, 200 with a verified admitted receipt confirms admission,
+and 422 is a permanent refusal. Never replay refused content automatically.
+See `docs/selfhost-async-admission.md`. The original sketch:
 
 1. Listen on its own port. 8090 is suggested, and the port is the router's
    upstream. It answers `GET /healthz`, default-off like read-api.

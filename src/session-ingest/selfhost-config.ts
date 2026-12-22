@@ -11,7 +11,9 @@
  *                                    startup error. Serves POST /v1/delivery/sessions/selection with enabled:false
  *                                    (per-session erase) and needs migration 043910 applied.
  *   RELAYHISTORY_SELFHOST_SHEPHERD_BATCH
- *                                    true enables single-use ChatGPT batch grants. Default false.
+ *                                    unset | "" | "false" (default: off) | exactly "true"; anything else is a
+ *                                    startup error when ingest is enabled. Accepts single-use ChatGPT grants
+ *                                    on POST /v1/delivery/batches only (docs/contracts/shepherd-history-batch.md).
  *   RELAYHISTORY_SELFHOST_HEARTBEAT_ACCEPT
  *                                    unset | "" | "false" (default: off, the route answers 501) | exactly "true";
  *                                    anything else is a startup error. Serves POST /v1/onboarding/heartbeat as an

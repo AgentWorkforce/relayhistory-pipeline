@@ -73,6 +73,7 @@ export type IngestIdentity = VerifiedIdentity & CapturePolicySubject & {
   /** Self-host only. Never decoded from a client-supplied identity header. */
   shepherdBatch?: { sha256: string; bytes: number; exp: number };
 };
+const SHEPHERD_ADMISSION_WAIT_MS = 300;
 const SHEPHERD_ADMITTED = JSON.stringify({ version: 1, state: "admitted" });
 
 export const SYNC_SCOPE = "rth:sync";
@@ -966,7 +967,7 @@ export function createIngestApp(deps: IngestAppDeps) {
         if (identity.shepherdBatch) {
           // Wait briefly for the consumer. A durable inbox PUT alone is not
           // an admitted outcome. A pending caller retries with a new grant.
-          await new Promise(resolve => setTimeout(resolve, 300));
+          await new Promise(resolve => setTimeout(resolve, SHEPHERD_ADMISSION_WAIT_MS));
           const result = await outcome();
           if (result) return result;
           c.header(ADMISSION_HEADER, ADMISSION_QUEUED);

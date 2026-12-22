@@ -259,14 +259,25 @@ Self-host runs without RelayAuth and without relayhistory-cloud, so there is no 
 
 | | hosted Worker | self-host SERVICE |
 |---|---|---|
-| identity | relayhistory's HMAC-signed `x-relay-ingest-identity` | the Desktop's own `sh_at_` bearer, introspected by relaycontrol on **every** request (`selfhost-auth.ts`, no positive cache unless `RELAYHISTORY_SELFHOST_INTROSPECT_POSITIVE_TTL_MS` sets one: default off, at most 60 s and never past `exp`, so the revocation lag is that TTL), `aud` = `RELAYHISTORY_INGEST_ORIGIN`, `rth:sync` required |
+| identity | relayhistory's HMAC-signed `x-relay-ingest-identity` | the Desktop's own `sh_at_` bearer, introspected by relaycontrol on **every** request (`selfhost-auth.ts`, no positive cache unless `RELAYHISTORY_SELFHOST_INTROSPECT_POSITIVE_TTL_MS` sets one: default off, at most 60 s and never past `exp`, so the revocation lag is that TTL), `aud` = `RELAYHISTORY_INGEST_ORIGIN`, `rth:sync` required for Desktop uploads. Optional shepherd grants are described below |
 | ledger | Hyperdrive, role `bulls96_session_ingest` | `pg.Pool` as `bulls96_session_ingest` (discrete fields from `RELAYHISTORY_INGEST_DATABASE_URL`, `SESSION_POSTGRES_TLS_PROFILE` required), admitted at startup only as a real login of that role (see "Startup admission") |
 | store | S3 srv-writer key, SSE-KMS | the Locker store (`src/shared/locker.ts`: MinIO keys, EKS Pod Identity, or GCS) under `INGEST_KEY_ROOT` (default `96bulls`) |
 | INGEST_FANOUT | Cloudflare Queue for batches over `INGEST_INLINE_MAX_SESSIONS` | **none**: a Node process has no subrequest budget, so every batch is written inline before the receipt. Nothing is staged, so there is no outbox to lose; an interrupted request leaves a pending claim that the Desktop's retry resumes |
 | acceptance | canonical or buffered | canonical only. Buffered, staging, the Neon replica, custody sources, privacy authority and `INGEST_SIGNING_KEY` are refused at startup |
 | routes | every `app.ts` route | `POST /v1/delivery/batches`, `POST /v1/turns/batches`, `GET /v1/delivery/limits` (plus `sessionDeletion: false`, `sessionReset: false`), `GET /healthz`, `GET /readyz`, and `POST /v1/onboarding/heartbeat` (204) only with `RELAYHISTORY_SELFHOST_HEARTBEAT_ACCEPT=true`. Any other `/v1` path is 501 `unsupported_by_backend` before auth |
 
-- **Auth comes before the body.** The wrapper verifies the bearer before it reads a body byte. A caller without a token or without `rth:sync` cannot make the edge buffer 2 MiB.
+- **Auth comes before the body.** The wrapper verifies the bearer before it reads a body byte. A batch requires `rth:sync` or the single-use grant below before buffering.
+- **Single-use shepherd uploads** (`RELAYHISTORY_SELFHOST_SHEPHERD_BATCH=true`,
+  default off). Only `POST /v1/delivery/batches` accepts a `sh_hb_` grant.
+  [Control owns pin enforcement](contracts/shepherd-history-batch.md#trust-boundary).
+  Ingest consumes the grant without caching, takes the normal privacy witness
+  for async delivery, then checks the raw body length, digest, expiry and
+  capture revision before accepting one ChatGPT upsert. The usual consent
+  and erase checks still apply. The writer sends the usual live hint at commit.
+  In async mode the edge checks for a prior outcome before enqueueing, then
+  waits 300 ms before checking again. Only an admitted receipt gets a 200.
+  A 202 permits retrying identical bytes with a fresh grant. A 422 is final
+  and must never trigger automatic replay of the rejected content.
 - **Header-spoofing proof.** `x-relay-ingest-identity` and `x-relay-ingest-signature` are never read; they are dropped before the app sees the request. The verified identity reaches the app only through a WeakMap keyed by the exact `Request` object, so the ingress needs no header stripping (`selfhost-server.pglite.test.ts`, the "causal" test).
 - **Startup admission** (`assertIngestRole`, the pattern of the acquisition installer's `assertInstallerLogin`; the rules of `supabase/bootstrap/session_ingest_verify.sql`). The edge refuses to start unless all of these hold:
   - Identity: `session_user` and `current_user` are both `bulls96_session_ingest`, and `current_setting('role')` is `none`. A privileged or member login that runs `SET ROLE bulls96_session_ingest` is refused. A superuser login that runs `SET SESSION AUTHORIZATION bulls96_session_ingest` makes `session_user` and `current_user` the role and leaves `role` at `none`, so this backend's `pg_stat_activity.usename`, which is fixed at authentication, must also be the role. On PG15 that is the only signal. On PostgreSQL 16+ (from `server_version_num`), `system_user` is non-NULL and is `<auth method>:bulls96_session_ingest`.
