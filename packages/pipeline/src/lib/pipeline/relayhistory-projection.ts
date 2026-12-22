@@ -114,6 +114,25 @@ function nullIfEmpty(value: string | null): string | null {
 }
 
 /**
+ * The event's task title. `trajectory` records keep their value exactly as before. Any other kind carries one only
+ * when its payload has a non-blank string `task_title` (Cloud's server-side History syncs send the session's title on
+ * every record, relayhistory-cloud's legacy `taskTitle`); otherwise null, so a row without it is unchanged and never
+ * blanks the session's title (the directory keeps the latest non-null title, session-directory-events.ts).
+ */
+function taskTitle(kind: string, payload: Json): string | null {
+  if (kind === "trajectory") return text(payload, "task_title");
+  // Only a real string: text() would stringify an object or a number into a "title".
+  const value = payload.task_title;
+  if (typeof value !== "string" || value.trim() === "") return null;
+  // At most TASK_TITLE_MAX code points: the directory refuses a longer title for the WHOLE session
+  // (session-directory-events.ts, session_directory.task_title CHECK), so a long one is cut, never fatal.
+  const points = [...value];
+  return points.length > TASK_TITLE_MAX ? points.slice(0, TASK_TITLE_MAX).join("") : value;
+}
+/** session_directory.task_title's bound (code points). */
+const TASK_TITLE_MAX = 200;
+
+/**
  * `lower(agent_name)` (0067): one code point to one code point, with no
  * Unicode normalization. `toLowerCase` alone is context-sensitive and full
  * mapping, so it differs on a word-final sigma and on U+0130, the only code
@@ -803,7 +822,7 @@ function activityEvent(
     generated_at: null,
     workflow_id: null,
     task_ref: {},
-    task_title: kind === "trajectory" ? text(p, "task_title") : null,
+    task_title: taskTitle(kind, p),
     task_description: null,
     task_status: null,
     content: contentText(kind, p),
