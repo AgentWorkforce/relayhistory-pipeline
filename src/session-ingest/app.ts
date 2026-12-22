@@ -55,6 +55,7 @@ import type { DbErrorDiagnosis } from "./db-error-class.ts";
 import { advertisedDeliveryLimits } from "./advertised-limits.ts";
 import { DeliveryBusyError, DeliveryError, MAX_DELIVERY_BYTES, type HistoryExportBatch } from "./vendor/delivery/delivery-contracts.ts";
 import { AcquisitionRefusedError } from "./acquisition-refusal.ts";
+import { validShepherdRequest } from "./shepherd-batch.ts";
 import { parseDeliveryRequest, requireDeliveryAccount, prepareDelivery } from "./vendor/delivery/prepare.ts";
 import { decodeRecoveryEnvelope, RECOVERY_CONTENT_TYPE } from "./recovery-protocol.ts";
 import { parseTurnBatch, TURN_ORIGIN_ID } from "./turns.ts";
@@ -895,14 +896,10 @@ export function createIngestApp(deps: IngestAppDeps) {
     let lease: InflightGrant | undefined;
     try {
       await assertHttpAdmissionOpen(identity.orgId);
-      const batch = parse(await jsonOf(c, read), identity);
-      if (identity.shepherdBatch) {
-        const [record] = batch.records;
-        if (batch.origin_id !== "relay-events:chatgpt" || batch.records.length !== 1 || !record ||
-            record.source !== "chatgpt" || !/^chatgpt-[a-f0-9]{64}$/.test(record.session_id ?? "") ||
-            record.operation !== "upsert" || !["history", "session_event"].includes(record.kind))
-          throw new DeliveryError("invalid_delivery", 400, "expected one shepherd event");
-      }
+      const input = await jsonOf(c, read);
+      if (identity.shepherdBatch && !validShepherdRequest(input))
+        throw new DeliveryError("invalid_delivery", 400, "expected one shepherd event");
+      const batch = parse(input, identity);
       // Capture policy (capture-policy.ts): self-host identities carry the org's policy. Report logs, enforce refuses.
       const violation = uploadPolicyViolation(identity, c.req.header(CAPTURE_POLICY_REVISION_HEADER), batch);
       if (violation) {
@@ -945,7 +942,9 @@ export function createIngestApp(deps: IngestAppDeps) {
         const outcome = async () => {
           const status = await admissionStatus(deps.deliver.target.store, deps.deliver.target.keyRoot,
             tenant, prepared.originId, prepared.receipt.receiptId);
-          if (status.state === "refused") throw new DeliveryError("admission_refused", 422, "batch admission refused");
+          // A refusal only settles one attempt. Other witnesses may still admit.
+          // Return a retryable result without enqueuing again or claiming success.
+          if (status.state === "refused") throw new DeliveryError("admission_unconfirmed", 503, "batch admission unconfirmed");
           if (status.state === "admitted") {
             c.header(ADMISSION_HEADER, SHEPHERD_ADMITTED);
             return c.json({ ...prepared.receipt, limits: { ...advertised, contentEncodings: contentEncodings() } });
