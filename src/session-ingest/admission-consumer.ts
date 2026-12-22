@@ -159,7 +159,8 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
       // Only the deliverPrepared path supplies this evidence. A log append, old
       // consumer or frozen receipt can use identical outcome codes without a commit.
       const proof = prepared.originId === SHEPHERD_ORIGIN && delivery &&
-        delivery.outcome !== "accepted_buffered" && delivery.outcome !== "accepted_staged" ? { committed: true as const } : {};
+        (delivery.outcome === "accepted" || delivery.outcome === "replay" ||
+          delivery.outcome === "replay_fast" || delivery.outcome === "accepted_all_deleted") ? { committed: true as const } : {};
       await writeOutcome(store, dir, { v: 1, state, code, atMs: now, ...proof });
       await tombstoneInbox(store, key);
     } catch (error) {
