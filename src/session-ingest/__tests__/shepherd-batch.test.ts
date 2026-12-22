@@ -8,12 +8,14 @@ import { fenceAuthorityKey } from "../ledger-s3.ts";
 import type { SelfhostAdmissionConsumer } from "../selfhost-admission.ts";
 import { selfhostIngestHttpServer, selfhostIngestRuntime } from "../selfhost-server.ts";
 import { selfhostIngestConfig } from "../selfhost-config.ts";
-import { shepherdVerifier, validShepherdRequest } from "../shepherd-batch.ts";
+import { shepherdVerifier } from "../shepherd-batch.ts";
+import { validShepherdRequest } from "../shepherd-request.ts";
 import { TENANT, batch, record, scratchStore } from "./support.ts";
 
 const close: Array<() => unknown> = [];
 afterEach(async () => { for (const cleanup of close.splice(0).reverse()) await cleanup(); });
 const config = { origin: "https://history.example.test", introspectUrl: "https://control.example.test", introspectSecret: "test-only" };
+const env = { RELAYHISTORY_SELFHOST_SHEPHERD_SECRET: randomBytes(24).toString("base64url") };
 const route = "/v1/delivery/batches";
 const token = () => "sh_hb_" + randomBytes(32).toString("base64url");
 const origin_id = "relay-events:chatgpt";
@@ -57,14 +59,14 @@ async function setup(mode: "sync" | "async" | "off") {
   const send = async (url: string | Request | URL, init?: RequestInit) => {
     expect(String(url)).toBe(config.introspectUrl + "/internal/v1/auth/shepherd-history-introspect");
     expect(init?.redirect).toBe("manual");
-    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer " + config.introspectSecret);
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer " + env.RELAYHISTORY_SELFHOST_SHEPHERD_SECRET);
     const parsed = JSON.parse(String(init?.body));
     expect(parsed).toEqual({token: parsed.token, aud: config.origin});
     if (used.has(parsed.token)) return Response.json({active:false});
     used.add(parsed.token);
     return Response.json(verdict);
   };
-  const server = selfhostIngestHttpServer(runtime, mode === "off" ? undefined : shepherdVerifier(config, {}, send as typeof fetch));
+  const server = selfhostIngestHttpServer(runtime, mode === "off" ? undefined : shepherdVerifier(config, env, send as typeof fetch));
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   close.push(() => { server.closeAllConnections(); server.close(); });
   const root = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
@@ -76,6 +78,15 @@ async function setup(mode: "sync" | "async" | "off") {
 }
 
 describe("single-use shepherd batch grants", () => {
+  test("the verifier cannot fall back to the general introspection credential", () => {
+    const general = randomBytes(32).toString("hex");
+    for (const value of [undefined, "", "x".repeat(31), "x".repeat(31)+" ", general, " "+general+" ", general+"\r\nunsafe"]) {
+      const settings = { ...config, introspectSecret: general };
+      const vars = { RELAYHISTORY_SELFHOST_SHEPHERD_SECRET: value };
+      expect(() => shepherdVerifier(settings, vars)).toThrow("RELAYHISTORY_SELFHOST_SHEPHERD_SECRET");
+    }
+  });
+
   test("default off, fail closed on a flag typo, no other route or encoding", async () => {
     expect(() => selfhostIngestConfig({ RELAYHISTORY_SELFHOST_INGEST: "true", RELAYHISTORY_SELFHOST_SHEPHERD_BATCH: "yes" }))
       .toThrow("RELAYHISTORY_SELFHOST_SHEPHERD_BATCH");
@@ -126,7 +137,7 @@ describe("single-use shepherd batch grants", () => {
       [new Response(null, { status: 302 }), 503],
       [new Response(" ".repeat(32768) + '{"active":false}'), 503],
     ] as const) {
-      const verify = shepherdVerifier(config, {}, (async () => response) as typeof fetch);
+      const verify = shepherdVerifier(config, env, (async () => response) as typeof fetch);
       await expect(verify(token())).rejects.toMatchObject({ status });
     }
   });
@@ -134,7 +145,7 @@ describe("single-use shepherd batch grants", () => {
   test("canonical origin and workspace vocabulary match Control", async () => {
     const s = await setup("sync");
     s.verdict.aud = config.origin + "/";
-    const verify = shepherdVerifier(config, {}, (async () => Response.json(s.verdict)) as typeof fetch);
+    const verify = shepherdVerifier(config, env, (async () => Response.json(s.verdict)) as typeof fetch);
     for (const workspace of ["team.prod","team:prod"]) {
       s.verdict.workspace = workspace;
       expect((await verify(token())).workspaceId).toBe(workspace);

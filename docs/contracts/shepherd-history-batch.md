@@ -9,7 +9,14 @@ or status permissions.
 The bearer is `sh_hb_` followed by 43 base64url characters. An upstream
 gateway must inspect the grant with `stage: "gate"` before forwarding the
 unaltered request. Ingest always authenticates independently using the
-existing Control service credential. It sends `{token, aud}` to
+dedicated `RELAYHISTORY_SELFHOST_SHEPHERD_SECRET` bearer credential.
+Provision the matching ingest credential in Control before enabling the flag.
+Startup rejects a missing credential, fewer than 32 printable ASCII bytes,
+embedded whitespace or reuse of `RELAYCONTROL_INTROSPECT_SECRET` after trimming.
+Ordinary introspection retains its own credential. With the flag off the
+dedicated credential is ignored.
+
+Ingest sends `{token, aud}` to
 `POST /internal/v1/auth/shepherd-history-introspect` for atomic consumption.
 No caching, redirects, retry or fallback to user authentication is permitted.
 

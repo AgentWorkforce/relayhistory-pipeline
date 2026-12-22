@@ -12,6 +12,8 @@
  *                                    (per-session erase) and needs migration 043910 applied.
  *   RELAYHISTORY_SELFHOST_SHEPHERD_BATCH
  *                                    true enables single-use ChatGPT batch grants. Default false.
+ *   RELAYHISTORY_SELFHOST_SHEPHERD_SECRET
+ *                                    Required only for those grants. Distinct from RELAYCONTROL_INTROSPECT_SECRET.
  *   RELAYHISTORY_SELFHOST_HEARTBEAT_ACCEPT
  *                                    unset | "" | "false" (default: off, the route answers 501) | exactly "true";
  *                                    anything else is a startup error. Serves POST /v1/onboarding/heartbeat as an
@@ -173,6 +175,7 @@
  *                                    default max(1, floor(concurrency / 2)), so one org never holds more than half
  *                                    the consumer. Set without the flag (or without async admission): refused.
  */
+import { shepherdSecret } from "./shepherd-secret.ts";
 import { UPLOAD_CONSENT_VAR, uploadConsentEnforcement, type UploadConsentEnforcement } from "./upload-consent.ts";
 import { INGEST_LEDGER_VAR, ingestLedgerMode } from "./ledger-s3.ts";
 import { LEDGER_HOME_GUARD_VAR, ledgerHomeGuard } from "./ledger-store.ts";
@@ -622,6 +625,7 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
   const introspectUrl = need(env, "RELAYCONTROL_INTROSPECT_URL");
   assertDestinationUrl("RELAYCONTROL_INTROSPECT_URL", introspectUrl, policy);
   const introspectSecret = need(env, "RELAYCONTROL_INTROSPECT_SECRET");
+  if (shepherdBatch === "true") shepherdSecret(env, introspectSecret);
   // The self-host service never inherits the hosted Supabase pin by omission.
   if (!env.SESSION_POSTGRES_TLS_PROFILE) throw new Error(`96bulls: ${SELFHOST_INGEST_FLAG}=true needs SESSION_POSTGRES_TLS_PROFILE set explicitly`);
   const ssl = postgresTlsOptions(env);

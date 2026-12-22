@@ -55,7 +55,7 @@ import type { DbErrorDiagnosis } from "./db-error-class.ts";
 import { advertisedDeliveryLimits } from "./advertised-limits.ts";
 import { DeliveryBusyError, DeliveryError, MAX_DELIVERY_BYTES, type HistoryExportBatch } from "./vendor/delivery/delivery-contracts.ts";
 import { AcquisitionRefusedError } from "./acquisition-refusal.ts";
-import { validShepherdRequest } from "./shepherd-batch.ts";
+import { validShepherdRequest } from "./shepherd-request.ts";
 import { parseDeliveryRequest, requireDeliveryAccount, prepareDelivery } from "./vendor/delivery/prepare.ts";
 import { decodeRecoveryEnvelope, RECOVERY_CONTENT_TYPE } from "./recovery-protocol.ts";
 import { parseTurnBatch, TURN_ORIGIN_ID } from "./turns.ts";
