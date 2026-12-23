@@ -515,7 +515,10 @@ export class LiveTail {
     for (const r of folded) {
       if (r.kind !== CONVERGENCE_EVENT_KIND) { activity.push(r); continue; }
       const s = owner.get(JSON.stringify([r.origin_id, r.record_id]))!;
-      groups.set(s, [...(groups.get(s) ?? []), r]);
+      // Append in place: copying the list per record was quadratic in the session's direct records.
+      const list = groups.get(s);
+      if (list) list.push(r);
+      else groups.set(s, [r]);
     }
     const passes: Array<[Source, RelayhistoryStreamRecord[]]> = [...groups];
     if (activity.length && sources[0]) passes.push([sources[0], activity]);

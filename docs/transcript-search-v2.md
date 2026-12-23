@@ -49,6 +49,7 @@ backends. ClickHouse and OpenSearch v1 reject relevance with `param_mode`.
 | `SEARCH_INDEX_OPENSEARCH_INDEX_PREFIX` | Existing shared deployment prefix, default `relayhistory`. |
 | `SEARCH_INDEX_OPENSEARCH_NUMBER_OF_SHARDS` | V2 primary shards, default `3`. Set before bootstrap and keep the value for future bootstrap runs. |
 | `SEARCH_INDEX_OPENSEARCH_ERASE_BOTH_VERSIONS` | Set `true` on v1 writers and the v1 operator eraser before v2 exists. A v2 writer or eraser already checks both indices. |
+| `SEARCH_INDEX_OPENSEARCH_EXACT_TRIGRAMS` | Readers on v2: `true` answers exact q of 3+ code points from the trigram phrase fields instead of the wildcard fields (same matches, much cheaper over long ranges). Default `false`. |
 | `SEARCH_INDEX_POSTGRES_BACKEND_ID` | Keep the same base value in the reader and each writer. V2 appends `.v2` to isolate its projection state, progress and retry records. |
 | `READ_API_COMPLETE_SINCE` | Use the same supported history floor for each writer and its corresponding reader. |
 

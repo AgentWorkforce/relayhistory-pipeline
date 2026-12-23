@@ -19,6 +19,7 @@ import { sha256Hex } from "../../packages/object-store/src/crypto.ts";
 import { computeContentSha256, manifestKey, objectKey, rawChunkKey, type ChunkEntry } from "../../packages/object-store/src/index.ts";
 import { serviceCanonicalDeps } from "../../src/session-read-api/service-canonical.ts";
 import { canonicalEventPage } from "../../src/session-read-api/canonical-events.ts";
+import { startLoopLag } from "../../src/shared/loop-lag.ts";
 
 const { values: args } = parseArgs({ options: {
   chunks: { type: "string", default: "2765" }, "chunk-bytes": { type: "string", default: "22000" },
@@ -85,6 +86,8 @@ const env = { LOCKER_BUCKET: "bucket", LOCKER_ENDPOINT: "http://127.0.0.1:9", LO
   LOCKER_SECRET_ACCESS_KEY: "synthetic-secret-key", PIPELINE_KEY_PREFIX: "96bulls", PIPELINE_ORG_FROM_PREFIX: "true",
   READ_API_CANONICAL_SCOPE_BYTES: "512MiB", READ_API_CANONICAL_SCOPE_EVENTS: "4000000", READ_API_CANONICAL_FETCH_CONCURRENCY: args.concurrency!, ...extra };
 const deps = (await serviceCanonicalDeps(env, run, fetcher))!;
+// How long the open held the event loop: what every other request on the process waited (shared/loop-lag.ts).
+const lag = startLoopLag({ intervalMs: 10, capacity: 100_000 });
 try {
   for (let round = 1; round <= Number(args.rounds) + 1; round++) {
     if (round > Number(args.rounds)) {
@@ -100,6 +103,7 @@ try {
     }
     gets.chunk = 0; gets.other = 0;
     const open = performance.now();
+    const lagFrom = lag.now();
     const signal = () => new AbortController().signal;
     const timed = async (name: string, work: () => Promise<unknown>) => { const s = performance.now(); await work(); return [name, Math.round(performance.now() - s)] as const; };
     // A dashboard open: events page 1, then its message ids (a second source read), alongside turns.
@@ -112,6 +116,7 @@ try {
       { orgId: "org_1", workspaceId: "ws_1", sessionId: "sess_1", source: "codex", order: "asc", limit: 200, cursor: undefined } as never, undefined, { followGeneration: true });
     const page_ms = Math.round(performance.now() - page);
     console.log(JSON.stringify({ round, page1_after_open_ms: page_ms, page_events: events.events.length }));
-    console.log(JSON.stringify({ round, open_ms: Math.round(performance.now() - open), steps: Object.fromEntries(results.flat()), gets: { ...gets }, rss_mb: Math.round(process.memoryUsage().rss / 1048576), heap_mb: (Bun.gc(true), Math.round(heapSize() / 1048576)) }));
+    const stall = lag.window(lagFrom);
+    console.log(JSON.stringify({ round, open_ms: Math.round(performance.now() - open), loop_lag_max_ms: stall.maxMs, loop_lag_total_ms: stall.totalMs, steps: Object.fromEntries(results.flat()), gets: { ...gets }, rss_mb: Math.round(process.memoryUsage().rss / 1048576), heap_mb: (Bun.gc(true), Math.round(heapSize() / 1048576)) }));
   }
-} finally { await rm(root, { recursive: true, force: true }); }
+} finally { lag.stop(); await rm(root, { recursive: true, force: true }); }

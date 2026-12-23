@@ -97,6 +97,13 @@ export function openSearchConfigFromInput(input: SearchFactoryInput): OpenSearch
   if (eraseBoth !== undefined && eraseBoth !== "true" && eraseBoth !== "false") {
     throw new Error("SEARCH_INDEX_OPENSEARCH_ERASE_BOTH_VERSIONS must be true or false");
   }
+  const exactTrigrams = value("EXACT_TRIGRAMS");
+  if (exactTrigrams !== undefined && exactTrigrams !== "true" && exactTrigrams !== "false") {
+    throw new Error("SEARCH_INDEX_OPENSEARCH_EXACT_TRIGRAMS must be true or false");
+  }
+  if (exactTrigrams === "true" && indexVersion !== "2") {
+    throw new Error("SEARCH_INDEX_OPENSEARCH_EXACT_TRIGRAMS=true needs SEARCH_INDEX_OPENSEARCH_INDEX_VERSION=2");
+  }
   const timeout = value("REQUEST_TIMEOUT_MS");
   if (timeout !== undefined && (!/^[1-9][0-9]{0,5}$/.test(timeout) || Number(timeout) > MAX_OPENSEARCH_TIMEOUT_MS)) {
     throw new Error(`SEARCH_INDEX_OPENSEARCH_REQUEST_TIMEOUT_MS must be an integer from 1 to ${MAX_OPENSEARCH_TIMEOUT_MS} (ms)`);
@@ -141,6 +148,7 @@ export function openSearchConfigFromInput(input: SearchFactoryInput): OpenSearch
     ...(indexVersion !== undefined ? { indexVersion: indexVersion === "2" ? 2 : 1 } : {}),
     ...(shards !== undefined ? { numberOfShards: Number(shards) } : {}),
     ...(eraseBoth !== undefined ? { eraseBothVersions: eraseBoth === "true" } : {}),
+    ...(exactTrigrams === "true" ? { exactTrigrams: true } : {}),
     ...(timeout !== undefined ? { requestTimeoutMs: Number(timeout) } : {}),
     ...(bulkMaxBytes !== undefined ? { bulkMaxBytes } : {}),
     ...(ca !== undefined ? { ca } : {}),

@@ -88,6 +88,7 @@ import { sqlRelayfacts } from "./relayfacts.ts";
 import pg from "pg";
 import { MESSAGE_ORIGIN_LABELS_VAR, messageOriginLabelsEnabled } from "../../packages/pipeline/src/lib/pipeline/message-origin.ts";
 import { log } from "../shared/log.ts";
+import { processLoopLag } from "../shared/loop-lag.ts";
 import { awsJsonCall, lambdaCredentials } from "../session-pipeline/aws-json.ts";
 import { postgresConnectionString, postgresTlsOptions } from "../shared/postgres-tls.ts";
 import { composeSearchService, searchSecret, type SearchComposition } from "../shared/search-composition.ts";
@@ -901,6 +902,10 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     ...(partialRetryable ? { sessionPartialRetryable: true } : {}),
     ...(openCanonical ? { sessionOpenCanonical: true } : {}),
     ...(searchTimeout !== undefined ? { timeoutMs: searchTimeout } : {}),
+    // Failure-line diagnostics (read-timing.ts): the read pool's state always; the loop-lag sampler on the
+    // long-lived service only (a frozen Lambda between invocations would read as a stall).
+    poolStats: () => ({ total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount }),
+    ...(entry === "service" ? { loopLag: processLoopLag() } : {}),
     ...(laggingMaxAgeMs !== undefined ? { laggingMaxAgeMs } : {}),
     ...outputDeps,
     ...digestDeps,

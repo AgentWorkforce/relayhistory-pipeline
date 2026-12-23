@@ -28,6 +28,7 @@ import {
 } from "../../packages/object-store/src/index.ts";
 import { type ManifestReader } from "../../packages/pipeline/src/lib/pipeline/adapter.ts";
 import { boundedPrefetch, readChunkBody } from "./bounded-prefetch.ts";
+import { loopYielder } from "../shared/loop-yield.ts";
 import type { ChunkBodies } from "./canonical-snapshot-cache.ts";
 import {
   toIndexRow,
@@ -40,7 +41,7 @@ import {
   type CatalogProjectionRow,
 } from "../hoopdb/session-directory-catalog.ts";
 import {
-  directoryEventsFromProjection,
+  DirectoryEventsBuilder,
   type DirectoryEvents,
   type DirectoryEventInput,
 } from "../hoopdb/session-directory-events.ts";
@@ -170,6 +171,9 @@ export async function* streamManifestRecords(
   const tooLarge = (entry: (typeof chunks)[number]["entry"]) =>
     entry.stored_bytes > MAX_CHUNK_BYTES ||
     (entry.stored_raw_bytes ?? entry.bytes) > MAX_CHUNK_BYTES;
+  // Cached or prefetched bodies settle at once, so without this the whole read (and the consumer's work per record)
+  // would run as one uninterrupted macrotask: yield to the loop every LOOP_YIELD_BUDGET_MS (shared/loop-yield.ts).
+  const slices = loopYielder();
   // An oversized chunk is never fetched (null); the loop refuses it at its position.
   const bodies = boundedPrefetch(chunks, fetchConcurrency, ({ entry, key }, stop) =>
     tooLarge(entry) ? Promise.resolve(null) : readChunkBody(store, key, manifest.raw.scrub, maximum, entry.stored_bytes, stop,
@@ -183,6 +187,7 @@ export async function* streamManifestRecords(
           false,
         );
       observe?.chunk(entry);
+      await slices.maybeYield();
       let stored: Uint8Array | null;
       try {
         stored = (await bodies.next()).value ?? null;
@@ -249,6 +254,7 @@ export async function* streamManifestRecords(
               false,
             );
           records += 1;
+          if ((records & 255) === 0) await slices.maybeYield();
           yield parseRelayhistoryRecord(line);
         }
     }
@@ -602,6 +608,10 @@ export async function readCanonicalScope(
   }
 
   deps.admitParts?.(parts);
+  // The passes below are synchronous over every record (fold, owners, projection, directory metadata); let other
+  // requests run between them (shared/loop-yield.ts), so one large session never holds the process for all of them.
+  const slices = loopYielder();
+  await slices.maybeYield();
 
   // Legacy evidence skips delivery acceptance and owner binding. The shared
   // gate is also used by streamCanonicalScope, so whole and streamed reads
@@ -633,7 +643,10 @@ export async function readCanonicalScope(
     for (const r of all) {
       if (r.kind === CONVERGENCE_EVENT_KIND) {
         const part = owner.get(`${r.origin_id}${SEP}${r.record_id}`)!;
-        direct.set(part, [...(direct.get(part) ?? []), r]);
+        // Append in place: copying the list per record was quadratic (100k direct records held the loop ~20 s).
+        const list = direct.get(part);
+        if (list) list.push(r);
+        else direct.set(part, [r]);
       } else activity.push(r);
     }
     groups = [...direct].map(([part, records]) => ({ records, part }));
@@ -655,6 +668,7 @@ export async function readCanonicalScope(
     }
   }
 
+  await slices.maybeYield();
   const ownerByEvent = new Map<string, { userId: string; sessionId: string }>();
   for (const part of parts)
     for (const record of part.records) {
@@ -681,6 +695,7 @@ export async function readCanonicalScope(
   const metadataByKey = new Map<string, Json>();
   const catalogRows: CatalogProjectionRow[] = [];
   for (const { records, part } of groups) {
+    await slices.maybeYield();
     const projected = projectEventRows(
       records,
       scope,
@@ -728,14 +743,23 @@ export async function readCanonicalScope(
     reasons.push("canonical_session_mismatch");
   }
   let metadata: DirectoryEvents | null = null;
+  await slices.maybeYield();
   try {
-    metadata = directoryEventsFromProjection([...metadataByKey.values()]);
+    // directoryEventsFromProjection, row by row, yielding between slices (two hashes per row: the longest pass).
+    const builder = new DirectoryEventsBuilder();
+    let added = 0;
+    for (const row of metadataByKey.values()) {
+      builder.add(row);
+      if ((++added & 255) === 0) await slices.maybeYield();
+    }
+    metadata = builder.finish();
   } catch {
     complete = false;
     reasons.push("directory_event_metadata_invalid");
   }
   // Both locators were selected from metadataByKey. Fetch only those rows:
   // display materialization never scans/copies the full transcript a second time.
+  await slices.maybeYield();
   let displayValues: ReturnType<typeof canonicalDirectoryValues> = [];
   let displayOmitted: string | null = null;
   if (limits.directoryValues && metadata) {

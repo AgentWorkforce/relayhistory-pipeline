@@ -11,6 +11,7 @@
 import { ClickHouseError, type ClickHouseClient } from "../session-pipeline/vendor/search-index/clickhouse.ts";
 import { SearchIndexError, assertPosition, comparePositions, compareSearchCursors, validSearchScore, type SearchCursor, type SearchHit } from "@rhc/search-index/contracts.ts";
 import type { SearchServiceBinding } from "../session-pipeline/search-adapter.ts";
+import type { ReadTiming } from "./read-timing.ts";
 import { encodeBufferedCursor, encodeCursor, encodeRelevanceCursor, type EventPosition } from "./cursor.ts";
 import type { BufferedSearchGate, DropReason } from "./buffered-search-gate.ts";
 import {
@@ -161,6 +162,8 @@ export interface PageDeps {
   laggingMaxAgeMs?: number;
   /** READ_API_BUFFERED_SEARCH_GATE on: every buffered-origin row passes the R2 privacy gate (ClickHouse binding only). */
   bufferedGate?: BufferedSearchGate;
+  /** The request's timing (read-timing.ts): each deadline step and the index query's backend hops, for its failure log. */
+  timing?: ReadTiming;
 }
 
 export async function readEventPage(deps: PageDeps, input: EventQuery): Promise<EventPage> {
@@ -386,11 +389,12 @@ export class DeadlineTimeoutError extends SearchIndexError {
 async function deadline<T>(deps: PageDeps, step: DeadlineStep, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  deps.timing?.stepStarted(step);
   try {
     return await Promise.race([work(controller.signal), new Promise<never>((_, reject) => {
       timer = setTimeout(() => { controller.abort(); reject(new DeadlineTimeoutError(step)); }, deps.timeoutMs ?? 3000);
     })]);
-  } finally { clearTimeout(timer); }
+  } finally { clearTimeout(timer); deps.timing?.stepEnded(step); }
 }
 
 async function adapterPartials(deps: PageDeps, orgId: string, workspaceId: string, sessionId?: string) {
@@ -430,7 +434,7 @@ async function readAdapterPage(deps: PageDeps, input: EventQuery): Promise<Event
     ...(input.mode === "relevance" ? { mode: input.mode } : {}),
     sinceMs: input.sinceMs, untilMs: input.untilMs, order: input.order, cursor: input.cursor,
     limit: input.limit, ...(input.maxContent === undefined ? {} : { maxContentChars: input.maxContent + 1 }),
-  }, { signal }));
+  }, { signal, ...(deps.timing ? { trace: deps.timing } : {}) }));
   if (!page || !Array.isArray(page.hits) || page.hits.length > input.limit) throw new SearchIndexError("unavailable", true);
   const ranked = input.mode === "relevance";
   const compare = (a: SearchCursor, b: SearchCursor) => compareSearchCursors(a, b, input.order);

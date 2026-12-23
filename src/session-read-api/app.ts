@@ -90,6 +90,8 @@ import { captureSafely, type AnalyticsPort } from "../shared/analytics.ts";
 import { bodyLimit } from "hono/body-limit";
 import { ClickHouseError, type ClickHouseClient } from "../session-pipeline/vendor/search-index/clickhouse.ts";
 import { SearchIndexError } from "@rhc/search-index/contracts.ts";
+import { ReadTiming, type PoolStats } from "./read-timing.ts";
+import type { LoopLag } from "../shared/loop-lag.ts";
 import type { SearchServiceBinding } from "../session-pipeline/search-adapter.ts";
 import { CursorError, decodeBackendCursor, decodeCursor, decodeRelevanceCursor, relevanceFingerprint } from "./cursor.ts";
 import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace, partialSessionsState, readBufferedEventPage, readEventPage, type Liveness, DeadlineTimeoutError } from "./page.ts";
@@ -244,6 +246,13 @@ export interface ReadApiDeps {
    */
   analytics?: AnalyticsPort;
   timeoutMs?: number;
+  /**
+   * The process's event-loop lag sampler (shared/loop-lag.ts; the self-host service wires it). With it a failure
+   * log line carries loop_lag_max_ms / loop_lag_total_ms for the request's own window (read-timing.ts).
+   */
+  loopLag?: LoopLag;
+  /** The read pool's connections and queued acquisitions, logged on a failure (read-timing.ts pool_*). */
+  poolStats?: () => PoolStats;
   /**
    * READ_API_LAGGING_AS_COMPLETE (self-host service only, lambda.ts laggingAsComplete): the max age in ms of a
    * certified lag-safe complete pass that may answer for a session whose pointers moved since (page.ts PageDeps).
@@ -708,6 +717,11 @@ function attestWorkspace(c: Context, identity: VerifiedIdentity): void {
 /** A SearchIndexError detail that may be logged: identifier tokens joined by `:` (shared/log.ts SEARCH_ERROR_DETAIL). */
 const SEARCH_ERROR_DETAIL = /^[a-z0-9_.:]+$/;
 
+/** The request's per-step and per-hop timing (read-timing.ts) for its failure line; {} outside a timed request. */
+function timingFields(c: Context): Record<string, number | string> {
+  return (c.get("readTiming") as ReadTiming | undefined)?.fields() ?? {};
+}
+
 export function createReadApi(deps: ReadApiDeps) {
   if (Boolean(deps.ch) === Boolean(deps.adapter)) throw new Error("read API requires exactly one search service binding");
   if (deps.bufferedSearchGate && !deps.ch) throw new Error("buffered search gate requires the ClickHouse binding");
@@ -717,6 +731,8 @@ export function createReadApi(deps: ReadApiDeps) {
       correlationId: string;
       /** Date.now() when the request entered the log middleware. */
       requestStarted: number;
+      /** The request's per-step and per-hop timing (read-timing.ts), logged only on a failure. */
+      readTiming: ReadTiming;
       /** Date.now() right after the bearer verified: where a live stream's time starts. */
       authorizedAt: number;
       /** READ_API_OWNER_BUFFERED_PHASE_LOG=1: the events route's owner-buffered phase times, added to the request line. */
@@ -731,6 +747,7 @@ export function createReadApi(deps: ReadApiDeps) {
     c.set("correlationId", correlationId);
     const started = Date.now();
     c.set("requestStarted", started);
+    c.set("readTiming", new ReadTiming(deps.loopLag, deps.poolStats));
     await next();
     c.header("Cache-Control", "private, no-store");
     c.header("X-Sessions-Read-Backend", "96bulls");
@@ -901,6 +918,8 @@ export function createReadApi(deps: ReadApiDeps) {
           reason: error.reason,
           status: 501,
           ...canonicalReasonCodeFields(error.details),
+          // A canonical read's deadline (`*_canonical_deadline`): where the time went.
+          ...(error.reason?.endsWith("_deadline") ? timingFields(c) : {}),
           correlation_id: correlationId,
         });
       return c.json({ error: { code: error.code, message: error.message, ...(error.reason ? { reason: error.reason } : {}) }, correlationId }, error.status as never);
@@ -927,12 +946,13 @@ export function createReadApi(deps: ReadApiDeps) {
       : undefined;
     // A read deadline's timeout names the step it guarded (page.ts DeadlineStep), so a 503 says which stalled.
     const step = error instanceof DeadlineTimeoutError ? error.step : undefined;
-    log({ route: c.req.routePath, reason: "unavailable", error_code: (error as { name?: string })?.name ?? "error", ...(detail ? { error_detail: detail } : {}), ...(step ? { error_step: step } : {}), status: 503, correlation_id: correlationId });
+    log({ route: c.req.routePath, reason: "unavailable", error_code: (error as { name?: string })?.name ?? "error", ...(detail ? { error_detail: detail } : {}), ...(step ? { error_step: step } : {}), ...timingFields(c), status: 503, correlation_id: correlationId });
     return c.json({ error: { code: "backend_unavailable", message: "read backend unavailable" }, correlationId }, 503);
   };
 
-  const pageDeps = () => ({ ch: deps.ch, adapter: deps.adapter, completeSinceMs: deps.completeSinceMs, liveness: deps.liveness, timeoutMs: deps.timeoutMs, bufferedGate: deps.bufferedSearchGate,
-    ...(deps.laggingMaxAgeMs !== undefined ? { laggingMaxAgeMs: deps.laggingMaxAgeMs } : {}) });
+  const pageDeps = (c?: Context) => ({ ch: deps.ch, adapter: deps.adapter, completeSinceMs: deps.completeSinceMs, liveness: deps.liveness, timeoutMs: deps.timeoutMs, bufferedGate: deps.bufferedSearchGate,
+    ...(deps.laggingMaxAgeMs !== undefined ? { laggingMaxAgeMs: deps.laggingMaxAgeMs } : {}),
+    ...(c?.get("readTiming") ? { timing: c.get("readTiming") as ReadTiming } : {}) });
 
   if (deps.operatorErased) app.use("/v1/sessions/:sessionId/*", async (c, next) => {
     // The workspace-wide summary search is a literal sub-path, not a session: never treat "summaries" as a
@@ -965,7 +985,7 @@ export function createReadApi(deps: ReadApiDeps) {
 
   /** Gate telemetry: two integer counts only (checked, and the per-reason drops summed), never ids or content. */
   async function gatedPage(c: Context, input: EventQuery) {
-    const page = await readEventPage(pageDeps(), input);
+    const page = await readEventPage(pageDeps(c), input);
     if (page.buffered && page.buffered.checked > 0)
       log({ route: c.req.routePath, reason: "buffered_gate", buffered_checked: page.buffered.checked, buffered_dropped: droppedTotal(page.buffered.dropped), correlation_id: c.get("correlationId") });
     return page;
@@ -982,6 +1002,8 @@ export function createReadApi(deps: ReadApiDeps) {
     identity: VerifiedIdentity, sessionId: string, source: string | undefined, continuing: boolean,
     /** The same sessionStart answer when the owner-buffered events branch already asked it (one call per request). */
     known?: Awaited<ReturnType<Liveness["sessionStart"]>>,
+    /** The request, whose timing (read-timing.ts) records the partials step. */
+    c?: Context,
   ): Promise<"empty" | "ok" | { incomplete: SearchIncomplete }> {
     const start = known ?? (await deps.liveness.sessionStart(identity.orgId, identity.workspaceId, sessionId, source));
     if (start.pointers > 0 && start.live === 0) return "empty";
@@ -990,7 +1012,7 @@ export function createReadApi(deps: ReadApiDeps) {
       if (start.createdAtMs < deps.completeSinceMs) throw unsupported("history_floor");
     }
     if (continuing) return "ok";
-    const partials = await partialSessionsState(pageDeps(), identity.orgId, sessionId, identity.workspaceId);
+    const partials = await partialSessionsState(pageDeps(c), identity.orgId, sessionId, identity.workspaceId);
     if (partials.sessions.length > 0) throw unsupported("session_partial");
     return partials.lagging.length > 0 ? { incomplete: { reason: "lagging", sessions: partials.lagging } } : "ok";
   }
@@ -1257,11 +1279,15 @@ export function createReadApi(deps: ReadApiDeps) {
         if (!(openStart.live > 0)) throw new HttpError(404, "not_found", "Session not found", "session_source_missing");
         const fenced = () => hostedFenced(identity, openSource, openForms);
         let page;
+        const timing = c.get("readTiming") as ReadTiming | undefined;
+        timing?.stepStarted("canonical");
         try {
           page = await canonicalEventPage(deps.canonicalEvents, deps.liveness,
             { orgId: identity.orgId, workspaceId: identity.workspaceId, sessionId, source: openSource, order, limit, maxContent, cursor: undefined }, objectCursor ? rawCursor : undefined,
             { followGeneration: true });
+          timing?.stepEnded("canonical");
         } catch (error) {
+          timing?.stepEnded("canonical");
           // A fence that committed during the failed read wins over any error, an unexpected one included: no
           // retry hint that the session is still there.
           if (await fenced()) throw new HttpError(404, "not_found", "Session not found");
@@ -1274,7 +1300,7 @@ export function createReadApi(deps: ReadApiDeps) {
           // longer hint and its own log reason (alert on it). Transient faults keep the 1 s hint.
           const missing = error.details.includes(CANONICAL_SOURCE_MISSING);
           log({ route: c.req.routePath, reason: missing ? "session_open_canonical_source_missing" : "session_open_canonical_retry",
-            canonical_reason: error.reason, correlation_id: c.get("correlationId") });
+            canonical_reason: error.reason, ...timingFields(c), correlation_id: c.get("correlationId") });
           c.header("Retry-After", missing ? String(SESSION_OPEN_SOURCE_MISSING_RETRY_S) : "1");
           throw new HttpError(503, "backend_unavailable", "the session's objects could not be read; retry", `events_canonical_${error.reason}`);
         }
@@ -1289,7 +1315,7 @@ export function createReadApi(deps: ReadApiDeps) {
         if (start.live > 0 && start.createdAtMs !== null && (start.createdAtMs < deps.completeSinceMs || objectCursor)) {
           if (cursor) throw unsupported("canonical_cursor_required");
           const check = async () => {
-            if ((await partialSessions(pageDeps(), identity.orgId, sessionId, identity.workspaceId)).length > 0)
+            if ((await partialSessions(pageDeps(c), identity.orgId, sessionId, identity.workspaceId)).length > 0)
               throw unsupported("session_partial");
           };
           // Recheck completeness on every page and after the generation-fenced
@@ -1333,7 +1359,7 @@ export function createReadApi(deps: ReadApiDeps) {
         if (eligible && served !== undefined) {
           if (cursor) throw cursorTransition();
           const check = async () => {
-            if ((await partialSessions(pageDeps(), identity.orgId, sessionId, identity.workspaceId)).length > 0)
+            if ((await partialSessions(pageDeps(c), identity.orgId, sessionId, identity.workspaceId)).length > 0)
               throw unsupported("session_partial");
           };
           await check();
@@ -1357,7 +1383,7 @@ export function createReadApi(deps: ReadApiDeps) {
         if (objectCursor) throw cursorTransition();
       }
       if (objectCursor) throw unsupported("canonical_cursor_scope");
-      const gate = await sessionGate(identity, sessionId, source, cursor !== undefined, start);
+      const gate = await sessionGate(identity, sessionId, source, cursor !== undefined, start, c);
       if (gate === "empty")
         return c.json({ sessionId, events: [], nextCursor: null, correlationId: c.get("correlationId") });
       const page = await gatedPage(
@@ -1504,7 +1530,7 @@ export function createReadApi(deps: ReadApiDeps) {
 
       if (sessionId !== undefined) {
         base.limit = clampLimit(single(c, "limit"), EVENTS_DEFAULT_LIMIT, EVENTS_MAX_LIMIT);
-        const gate = await sessionGate(identity, sessionId, source, cursor !== undefined && mode === "exact");
+        const gate = await sessionGate(identity, sessionId, source, cursor !== undefined && mode === "exact", undefined, c);
         if (gate === "empty")
           return c.json({ events: [], nextCursor: null, correlationId: c.get("correlationId") });
         const page = await gatedPage(c, base);
@@ -1544,7 +1570,7 @@ export function createReadApi(deps: ReadApiDeps) {
       // excluded: that answer is session_partial_unbounded and may hold stale rows.
       let incomplete: SearchIncomplete | undefined;
       if (deps.searchSkipsPartialSessions === true) {
-        const partials = await partialSessionsInWorkspace(pageDeps(), identity.orgId, identity.workspaceId, "skip");
+        const partials = await partialSessionsInWorkspace(pageDeps(c), identity.orgId, identity.workspaceId, "skip");
         if (partials.overflow) {
           if (mode === "relevance") throw unsupported("session_partial_unbounded");
           incomplete = { reason: "session_partial_unbounded" };
@@ -1555,7 +1581,7 @@ export function createReadApi(deps: ReadApiDeps) {
         }
         else if (partials.lagging) incomplete = { reason: "lagging", sessions: partials.lagging };
       } else if (cursor === undefined || mode === "relevance") {
-        const partials = await partialSessionsInWorkspace(pageDeps(), identity.orgId, identity.workspaceId, "refuse");
+        const partials = await partialSessionsInWorkspace(pageDeps(c), identity.orgId, identity.workspaceId, "refuse");
         if (partials.overflow) throw unsupported("session_partial_unbounded");
         if (partials.sessions.length > 0) throw unsupported("session_partial");
         if (partials.lagging) incomplete = { reason: "lagging", sessions: partials.lagging };

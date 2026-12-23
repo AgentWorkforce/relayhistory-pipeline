@@ -188,6 +188,22 @@ export interface SearchCallContext {
    * waits) and refuses the request unsent unless its whole per-request timeout fits.
    */
   readonly requestGate?: () => number;
+  /**
+   * Optional per-hop timing (diagnostics only): a backend that sends requests names each hop as it starts, and
+   * the caller times them on its own clock. Phases are fixed names, never data. A backend may ignore it.
+   */
+  readonly trace?: SearchTrace;
+}
+
+/**
+ * The hops of one backend request, in order: credentials, sign, gate (the requestGate check), send (dispatch
+ * until the response headers), body, parse; then done. `retry_wait` is a backoff sleep between attempts.
+ * A failed hop is left open: the caller sees the hop it was in when it failed or its deadline fired.
+ */
+export const SEARCH_HOP_PHASES = ["credentials", "sign", "gate", "send", "body", "parse", "retry_wait", "done"] as const;
+export type SearchHopPhase = typeof SEARCH_HOP_PHASES[number];
+export interface SearchTrace {
+  hop(phase: SearchHopPhase): void;
 }
 
 export interface SearchIndexAdapter {

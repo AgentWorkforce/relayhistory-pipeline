@@ -332,6 +332,7 @@ components retain their existing timing checks.
 | `SEARCH_INDEX_OPENSEARCH_INDEX_VERSION` | `1`, `2` | `1` serves the existing index. `2` selects the versioned wildcard and relevance index. See [the v2 rollout](transcript-search-v2.md). |
 | `SEARCH_INDEX_OPENSEARCH_NUMBER_OF_SHARDS` | integer, 1 to 1024 | V2 primary shards, default `3` |
 | `SEARCH_INDEX_OPENSEARCH_ERASE_BOTH_VERSIONS` | `true`, `false` | Enable on v1 writers and erasers during coexistence. V2 always erases both. |
+| `SEARCH_INDEX_OPENSEARCH_EXACT_TRIGRAMS` | `true`, `false` | `false` (unchanged). V2 readers only (refused without `INDEX_VERSION=2`): an exact-mode q of 3 or more code points matches by the ordered trigram phrase on `content_trigrams` / `title_trigrams` instead of an unanchored `wildcard` on the wildcard-type fields, whose candidates are each verified against a doc value of up to 65,536 chars. Same matches (the conformance suite runs both); far cheaper for common needles over long ranges. Shorter q keeps the wildcard |
 | `SEARCH_INDEX_OPENSEARCH_AUTH` | `none`, `basic`, `sigv4` | `none`; `basic` and `sigv4` need an `https` or loopback URL; `sigv4` signs for service `es` with EKS Pod Identity credentials (service entries only) |
 | `SEARCH_INDEX_OPENSEARCH_AWS_REGION` | AWS region name | required for `sigv4` |
 | `SEARCH_INDEX_OPENSEARCH_USERNAME` | string without `:` | required for `basic` |

@@ -24,6 +24,10 @@
  * A failed `_bulk` write also names its item count and body bytes, and for
  * failed items the first failing item's status and error type names
  * (e.g. `http_429:bulk_items_812:bulk_bytes_4190000`).
+ *
+ * A caller's `context.trace` (contracts.ts SearchTrace) is told each hop of every request by its fixed name
+ * (credentials, sign, gate, send, body, parse, done; retry_wait between write retries) and times them itself.
+ * Nothing else reaches it: no URL, body, header or status.
  */
 import {
   LEGACY_CONTENT_PREFIX_CHARS,
@@ -81,6 +85,14 @@ export interface OpenSearchSearchIndexConfig {
   readonly numberOfShards?: number;
   /** V1 erases v2 as well during coexistence. V2 always checks both copies. */
   readonly eraseBothVersions?: boolean;
+  /**
+   * V2 only (SEARCH_INDEX_OPENSEARCH_EXACT_TRIGRAMS; default off = unchanged): an exact q of 3 or more code points
+   * matches by the ordered trigram phrase on content_trigrams / title_trigrams, the exact-substring form already
+   * used past WILDCARD_MAX_LITERAL_BYTES, instead of an unanchored `wildcard` on the wildcard-type fields (whose
+   * every trigram candidate is verified against a doc value of up to SEARCH_CONTENT_CHARS). Shorter q keeps the
+   * wildcard: a phrase needs at least one trigram.
+   */
+  readonly exactTrigrams?: boolean;
   readonly auth?: OpenSearchAuth;
   /** PEM CA bundle (contents, not a path) trusted for an https URL. Bun runtime only. */
   readonly ca?: string;
@@ -255,8 +267,9 @@ function relevanceQuery(q: string) {
 /** The wildcard automaton has a work limit. For long literals, the ordered
  * sequence of overlapping, adjacent trigrams is itself the exact substring.
  * The tokenizer indexes punctuation and whitespace alongside letters. */
-function v2ExactFilter(folded: string) {
-  const long = new TextEncoder().encode(folded).length > WILDCARD_MAX_LITERAL_BYTES;
+function v2ExactFilter(folded: string, exactTrigrams = false) {
+  // The literal_trigrams tokenizer counts code points (ensureSchema probes an astral one).
+  const long = new TextEncoder().encode(folded).length > WILDCARD_MAX_LITERAL_BYTES || (exactTrigrams && [...folded].length >= 3);
   const phrase = { query: folded, analyzer: LITERAL_TRIGRAMS };
   const should = long
     ? [{ match_phrase: { content_trigrams: phrase } }, { match_phrase: { title_trigrams: phrase } }]
@@ -501,6 +514,10 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
   const indexVersion = config.indexVersion ?? 1;
   if (indexVersion !== 1 && indexVersion !== 2) throw new SearchIndexError("invalid_argument", false, "index_version");
   const v2 = indexVersion === 2;
+  const exactTrigrams = config.exactTrigrams === true;
+  if (config.exactTrigrams !== undefined && typeof config.exactTrigrams !== "boolean") throw new SearchIndexError("invalid_argument", false, "exact_trigrams");
+  // The trigram fields exist only on v2: refuse rather than silently keep the wildcard.
+  if (exactTrigrams && !v2) throw new SearchIndexError("invalid_argument", false, "exact_trigrams_needs_v2");
   const legacyIndex = `${prefix}-transcript-events`;
   const secondIndex = `${legacyIndex}-v2`;
   const index = v2 ? secondIndex : legacyIndex;
@@ -569,6 +586,7 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
     options: { ndjson?: string; accept?: number[] } = {},
   ): Promise<Reply> {
     if (context?.signal?.aborted) throw new SearchIndexError("aborted");
+    const trace = context?.trace;
     const timeout = AbortSignal.timeout(timeoutMs);
     const signal = context?.signal ? AbortSignal.any([context.signal, timeout]) : timeout;
     const headers: Record<string, string> = { accept: "application/json" };
@@ -585,6 +603,9 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
     if (sigv4) {
       signed = new Headers(headers);
       try {
+        trace?.hop("credentials");
+        const credentials = await sigv4.credentials();
+        trace?.hop("sign");
         await signRequest({
           method,
           url: new URL(`${base}/${path}`),
@@ -592,7 +613,7 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
           payloadSha256: await sha256Hex(payload ?? ""),
           region: sigv4.region,
           service: "es",
-          credentials: await sigv4.credentials(),
+          credentials,
         });
       } catch {
         // The credential source's message is not ours to echo.
@@ -601,10 +622,12 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
     }
     // The caller's protected-deadline gate LAST, after signing and credential waits, immediately before dispatch:
     // the whole per-request timeout must fit, or the request is refused unsent (every retry and index passes here).
+    trace?.hop("gate");
     if (context?.requestGate && !(context.requestGate() >= timeoutMs)) throw new SearchIndexError("unavailable", true, "deadline");
     let response: Response;
     let text: string;
     try {
+      trace?.hop("send");
       response = await doFetch(`${base}/${path}`, {
         method,
         headers: signed ?? headers,
@@ -613,6 +636,7 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
         signal,
         ...(config.ca !== undefined ? { tls: { ca: config.ca } } : {}),
       });
+      trace?.hop("body");
       text = method === "HEAD" ? "" : await response.text();
     } catch (error) {
       if (context?.signal?.aborted) throw new SearchIndexError("aborted");
@@ -620,6 +644,7 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
       throw new SearchIndexError("unavailable", true, "network");
     }
     let parsed: unknown;
+    trace?.hop("parse");
     if (text) {
       try {
         parsed = JSON.parse(text);
@@ -627,6 +652,7 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
         parsed = undefined;
       }
     }
+    trace?.hop("done");
     const status = response.status;
     if ((status >= 200 && status < 300) || options.accept?.includes(status)) return { status, headers: response.headers, body: parsed };
     const type = (parsed as { error?: { type?: unknown } } | undefined)?.error?.type;
@@ -835,6 +861,7 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
         let pending = await deletedOnly(await bulk(batch));
         for (const delay of TOMBSTONE_RETRY_DELAYS_MS) {
           if (pending.length === 0) return;
+          context?.trace?.hop("retry_wait");
           await (config.sleep ?? abortableSleep)(delay, context?.signal);
           await request("POST", `${index}/_refresh`, undefined, context);
           pending = await deletedOnly(await bulk(pending));
@@ -976,7 +1003,7 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
       const ranked = query.mode === "relevance";
       if (ranked && !v2) throw new SearchIndexError("unsupported", false, "relevance_mode");
       const folded = ranked ? undefined : query.q?.toLowerCase();
-      if (folded !== undefined) filter.push(v2 ? v2ExactFilter(folded) : qFilter(folded));
+      if (folded !== undefined) filter.push(v2 ? v2ExactFilter(folded, exactTrigrams) : qFilter(folded));
       const excluded = query.excludeSessionIds?.length ? [...query.excludeSessionIds] : undefined;
       const cursor = query.cursor;
       const after = cursor

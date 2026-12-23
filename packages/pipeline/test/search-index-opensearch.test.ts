@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createOpenSearchCapableSearchIndexRegistry, openSearchConfigFromInput } from "../src/adapters/defaults.js";
 import { syntheticDoc } from "../src/search-index/conformance.js";
-import { SearchIndexError, matchesQuery } from "../src/search-index/contracts.js";
+import { SEARCH_HOP_PHASES, SearchIndexError, matchesQuery, type SearchHopPhase } from "../src/search-index/contracts.js";
 import {
   DEFAULT_OPENSEARCH_BULK_MAX_BYTES,
   OPENSEARCH_MAPPINGS,
@@ -896,6 +896,38 @@ describe("v2 transcript index", () => {
     expect(long).toEqual([{ match_phrase: { content_trigrams: phrase } }, { match_phrase: { title_trigrams: phrase } }]);
   });
 
+  it("exactTrigrams (v2): an exact q of 3+ code points is the trigram phrase; shorter q keeps the wildcard; off is unchanged", async () => {
+    const { fetch, calls } = fake(() => json(200, { hits: { hits: [] } }));
+    const on = createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, exactTrigrams: true, fetch });
+    for (const q of ["Needle", "abc", "a😀", "ab", "a😀b"]) await on.query({ tenant, q, order: "desc", limit: 1 });
+    const should = (i: number) => JSON.parse(calls[i]!.body!).query.bool.filter[2].bool.should;
+    const phrase = (query: string) => [{ match_phrase: { content_trigrams: { query, analyzer: "literal_trigrams" } } }, { match_phrase: { title_trigrams: { query, analyzer: "literal_trigrams" } } }];
+    expect(should(0)).toEqual(phrase("needle"));
+    expect(should(1)).toEqual(phrase("abc"));
+    // Two code points (one astral): no trigram, so the wildcard stays.
+    expect(should(2)[0].wildcard.content_prefix_folded.value).toBe(wildcardLiteral("a😀"));
+    expect(should(3)[0].wildcard.content_prefix_folded.value).toBe(wildcardLiteral("ab"));
+    expect(should(4)).toEqual(phrase("a😀b"));
+    // Relevance mode is untouched by the knob.
+    await on.query({ tenant, q: "needle", mode: "relevance", order: "desc", limit: 1 });
+    expect(calls[5]!.body).not.toContain("content_trigrams");
+    const off = fake(() => json(200, { hits: { hits: [] } }));
+    await createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, fetch: off.fetch }).query({ tenant, q: "Needle", order: "desc", limit: 1 });
+    expect(JSON.parse(off.calls[0]!.body!).query.bool.filter[2].bool.should[0].wildcard.content_prefix_folded.value).toBe(wildcardLiteral("needle"));
+  });
+
+  it("exactTrigrams is refused on v1 and when not a boolean; the env knob is strict and needs index version 2", () => {
+    const err = (f: () => unknown) => { try { f(); } catch (e) { return e; } return undefined; };
+    expect((err(() => createOpenSearchSearchIndex({ url: BASE, exactTrigrams: true })) as SearchIndexError).detail).toBe("exact_trigrams_needs_v2");
+    expect((err(() => createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, exactTrigrams: "yes" as never })) as SearchIndexError).detail).toBe("exact_trigrams");
+    const env = { SEARCH_INDEX_OPENSEARCH_URL: BASE, SEARCH_INDEX_OPENSEARCH_INDEX_VERSION: "2" };
+    expect(openSearchConfigFromInput({ env: { ...env, SEARCH_INDEX_OPENSEARCH_EXACT_TRIGRAMS: "true" } }).exactTrigrams).toBe(true);
+    expect(openSearchConfigFromInput({ env: { ...env, SEARCH_INDEX_OPENSEARCH_EXACT_TRIGRAMS: "false" } }).exactTrigrams).toBeUndefined();
+    expect(openSearchConfigFromInput({ env }).exactTrigrams).toBeUndefined();
+    expect(() => openSearchConfigFromInput({ env: { ...env, SEARCH_INDEX_OPENSEARCH_EXACT_TRIGRAMS: "1" } })).toThrow(/must be true or false/);
+    expect(() => openSearchConfigFromInput({ env: { SEARCH_INDEX_OPENSEARCH_URL: BASE, SEARCH_INDEX_OPENSEARCH_EXACT_TRIGRAMS: "true" } })).toThrow(/needs SEARCH_INDEX_OPENSEARCH_INDEX_VERSION=2/);
+  });
+
   it("erases both physical copies, accepts a missing secondary, and targets v2 for exact deletes", async () => {
     const { fetch, calls } = fake(call => call.url.includes(`/${INDEX}/`)
       ? json(404, { error: { type: "index_not_found_exception" } })
@@ -911,5 +943,47 @@ describe("v2 transcript index", () => {
     const denied = createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, fetch: fake(call =>
       call.url.includes(`/${INDEX}/`) ? json(403, { error: { reason: "private" } }) : json(200, { deleted: 0 })).fetch });
     await rejects(denied.eraseScope(scope), "unavailable", "http_403");
+  });
+});
+
+describe("opensearch per-hop trace (SearchCallContext.trace)", () => {
+  const credentials = async () => ({ accessKeyId: "AKIDEXAMPLE", secretAccessKey: "sekret", sessionToken: "tok" });
+  const hits = () => json(200, { timed_out: false, _shards: { failed: 0 }, hits: { hits: [] } });
+
+  it("names every hop of a signed query in order, and done after the reply is parsed", async () => {
+    const phases: SearchHopPhase[] = [];
+    const adapter = createOpenSearchSearchIndex({ url: "https://search.example.com", fetch: fake(hits).fetch, auth: { kind: "sigv4", region: "us-west-2", credentials } });
+    await adapter.query({ tenant, order: "asc", limit: 5 }, { trace: { hop: (p) => phases.push(p) } });
+    expect(phases).toEqual(["credentials", "sign", "gate", "send", "body", "parse", "done"]);
+    for (const p of phases) expect(SEARCH_HOP_PHASES).toContain(p);
+  });
+
+  it("unsigned: no credentials or sign hop", async () => {
+    const phases: SearchHopPhase[] = [];
+    await createOpenSearchSearchIndex({ url: BASE, fetch: fake(hits).fetch }).query({ tenant, order: "asc", limit: 5 }, { trace: { hop: (p) => phases.push(p) } });
+    expect(phases).toEqual(["gate", "send", "body", "parse", "done"]);
+  });
+
+  it("a failure leaves the hop it failed in open: send on a hung fetch aborted by the caller, credentials on a credential failure", async () => {
+    const phases: SearchHopPhase[] = [];
+    const hung: FetchLike = (_url, init) => new Promise((_, reject) => init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))));
+    const controller = new AbortController();
+    const pending = createOpenSearchSearchIndex({ url: BASE, fetch: hung }).query({ tenant, order: "asc", limit: 5 }, { signal: controller.signal, trace: { hop: (p) => phases.push(p) } });
+    await new Promise((r) => setTimeout(r, 5));
+    controller.abort();
+    await rejects(pending, "aborted");
+    expect(phases).toEqual(["gate", "send"]);
+
+    const failed: SearchHopPhase[] = [];
+    const failing = createOpenSearchSearchIndex({ url: "https://search.example.com", fetch: fake(hits).fetch, auth: { kind: "sigv4", region: "us-west-2", credentials: async () => { throw new Error("credential-endpoint-detail"); } } });
+    await rejects(failing.query({ tenant, order: "asc", limit: 5 }, { trace: { hop: (p) => failed.push(p) } }), "unavailable", "credentials");
+    expect(failed).toEqual(["credentials"]);
+  });
+
+  it("no trace: unchanged (the request shape is the same either way)", async () => {
+    const plain = fake(hits), traced = fake(hits);
+    await createOpenSearchSearchIndex({ url: BASE, fetch: plain.fetch }).query({ tenant, order: "asc", limit: 5 });
+    await createOpenSearchSearchIndex({ url: BASE, fetch: traced.fetch }).query({ tenant, order: "asc", limit: 5 }, { trace: { hop: () => {} } });
+    expect(traced.calls).toEqual(plain.calls);
   });
 });

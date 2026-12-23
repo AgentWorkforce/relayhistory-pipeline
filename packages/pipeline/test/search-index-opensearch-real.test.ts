@@ -12,10 +12,10 @@ const url = process.env.SEARCH_INDEX_OPENSEARCH_TEST_URL;
 const dialect = (process.env.SEARCH_INDEX_OPENSEARCH_TEST_DIALECT || "opensearch") as OpenSearchDialect;
 const label = `${dialect} (real server)`;
 
-function disposable() {
+function disposable(v2: { exactTrigrams?: boolean } = {}) {
   const prefix = `conformance-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const config = { url: url!, dialect, indexPrefix: prefix, requestTimeoutMs: 60_000 };
-  const adapter = createOpenSearchSearchIndex({ ...config, indexVersion: 2 });
+  const adapter = createOpenSearchSearchIndex({ ...config, indexVersion: 2, ...v2 });
   const legacy = createOpenSearchSearchIndex(config);
   return {
     adapter, legacy, name: `${prefix}-transcript-events-v2`,
@@ -33,6 +33,8 @@ if (!url) {
   });
 } else {
   searchIndexConformance(label, async () => disposable());
+  // SEARCH_INDEX_OPENSEARCH_EXACT_TRIGRAMS: the trigram phrase must answer every exact query exactly as the wildcard does.
+  searchIndexConformance(`${label}, exact trigrams`, async () => disposable({ exactTrigrams: true }));
 
   describe(`opensearch adapter parity beyond the suite: ${label}`, () => {
     let target: ReturnType<typeof disposable>;
