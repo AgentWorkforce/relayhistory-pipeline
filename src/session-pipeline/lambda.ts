@@ -176,7 +176,7 @@ export interface LambdaEnv {
   /** SEARCH_INDEX_PREREAD_ENABLED=true: read a legacy ClickHouse whole scope before its search lock. Default off. */
   searchPreReadEnabled?: boolean;
   /**
-   * SEARCH_INDEX_CHUNK_CACHE_BYTES (1MiB..8GiB, MiB/GiB suffix): stored chunk bodies kept by content address for the
+   * SEARCH_INDEX_CHUNK_CACHE_BYTES (1MiB..1024MiB here, MiB/GiB suffix): stored chunk bodies kept by content address for the
    * life of the execution environment (searchChunkBodies), so a warm invocation's pass re-fetches only a session's new
    * chunks. Absent (default): every chunk is fetched.
    */
@@ -252,6 +252,9 @@ export function lambdaEnv(env: NodeJS.ProcessEnv = process.env, composition?: Se
   let searchChunkCacheBytes: number | undefined;
   try { searchChunkCacheBytes = cacheBytes(env, "SEARCH_INDEX_CHUNK_CACHE_BYTES"); }
   catch (error) { throw new Error(`session pipeline: ${(error as Error).message}`); }
+  // The Lambda's own bound, whoever sets the variable (the stack's searchChunkCacheMiB, or a direct override).
+  if (searchChunkCacheBytes !== undefined && searchChunkCacheBytes > LAMBDA_CHUNK_CACHE_MAX_BYTES)
+    throw new Error("session pipeline: SEARCH_INDEX_CHUNK_CACHE_BYTES must be at most 1024MiB on the Lambda");
   const legacyReadSource = legacyReadSourceFromEnv(env);
   const neonExit = neonExitProfile(env);
   assertNoNeonEdge(neonExit, "the session pipeline", {
@@ -682,6 +685,12 @@ export function lambdaAnalysisDeps(env: Pick<LambdaEnv, "bucket" | "region" | "k
  * the verified bodies it read between invocations. One per process; the first budget it is built with wins.
  */
 let chunkBodiesSingleton: ChunkBodies | undefined;
+/**
+ * The most SEARCH_INDEX_CHUNK_CACHE_BYTES may be on the Lambda: a third of its 3008 MiB, which must still hold a whole
+ * read's records and rows beside the kept bodies. The stack's searchChunkCacheMiB has the same bound; this one also
+ * holds for a value set on the function directly. The self-host consumer keeps 1MiB..8GiB.
+ */
+export const LAMBDA_CHUNK_CACHE_MAX_BYTES = 1024 * 1024 * 1024;
 export function searchChunkBodies(maxBytes: number): ChunkBodies {
   return (chunkBodiesSingleton ??= new ChunkBodies(maxBytes));
 }

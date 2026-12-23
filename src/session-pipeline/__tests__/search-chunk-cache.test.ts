@@ -47,6 +47,13 @@ describe("SEARCH_INDEX_CHUNK_CACHE_BYTES wiring", () => {
       for (const rt of [off, a, b]) await (rt.deps.pointer.db as unknown as { end(): Promise<void> }).end();
     }
   });
+  test("Lambda: a direct override above 1024MiB fails init, whatever set it; 1024MiB is accepted", () => {
+    expect(lambdaEnv({ ...base, SEARCH_INDEX_CHUNK_CACHE_BYTES: "1024MiB" }).searchChunkCacheBytes).toBe(1024 * MiB);
+    expect(lambdaEnv({ ...base, SEARCH_INDEX_CHUNK_CACHE_BYTES: "1GiB" }).searchChunkCacheBytes).toBe(1024 * MiB);
+    for (const raw of ["1025MiB", "2GiB", "8GiB", String(1024 * MiB + 1)])
+      expect(() => lambdaEnv({ ...base, SEARCH_INDEX_CHUNK_CACHE_BYTES: raw }))
+        .toThrow("session pipeline: SEARCH_INDEX_CHUNK_CACHE_BYTES must be at most 1024MiB on the Lambda");
+  });
   test("Lambda: a malformed budget fails init, naming the variable", () => {
     expect(() => lambdaEnv({ ...base, SEARCH_INDEX_CHUNK_CACHE_BYTES: "64MB" }))
       .toThrow("session pipeline: SEARCH_INDEX_CHUNK_CACHE_BYTES must be a whole number of bytes (optional MiB or GiB suffix) in 1MiB..8GiB");
