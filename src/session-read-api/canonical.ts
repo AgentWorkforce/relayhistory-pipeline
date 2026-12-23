@@ -84,12 +84,18 @@ export interface CanonicalDeps {
    */
   pinLaggingPointer?: boolean;
   /**
-   * Self-host only (serviceCanonicalDeps, READ_API_CANONICAL_FETCH_CONCURRENCY, 1..16):
+   * Self-host only (serviceCanonicalDeps, READ_API_CANONICAL_FETCH_CONCURRENCY, 1..64):
    * chunk bodies prefetched in flight per manifest (bounded-prefetch.ts), consumed and
    * checked strictly in order. Unset (every hosted Worker/Lambda caller): 1, the
    * sequential read, exactly as before.
    */
   fetchConcurrency?: number;
+  /**
+   * Self-host only (serviceCanonicalDeps, READ_API_CANONICAL_CHUNK_CACHE_BYTES): stored chunk bodies kept by content
+   * address (canonical-snapshot-cache.ts ChunkBodies), so a new generation fetches only its new chunks. Every
+   * per-chunk check still runs on a kept body. Unset (every hosted Worker/Lambda caller): every chunk is fetched.
+   */
+  chunkBodies?: import("./canonical-snapshot-cache.ts").ChunkBodies;
   /** share-transcript only: the ownership proof over every stored record (SearchIndexDeps.admitParts). */
   admitParts?: Parameters<typeof readCanonicalScope>[2]["admitParts"];
 }
@@ -217,12 +223,16 @@ export function canonicalSnapshot(
    * READ_API_CANONICAL_SCOPE_BYTES / _EVENTS, validated there at startup).
    * Absent: CANONICAL_SCOPE_BYTES / CANONICAL_SCOPE_EVENTS, as before.
    */
-  options: { directoryValues?: boolean; scopeBytes?: number; scopeEvents?: number } = {},
+  options: {
+    directoryValues?: boolean; scopeBytes?: number; scopeEvents?: number;
+    /** Self-host snapshot cache only (service-canonical.ts): told the raw bytes of every chunk a successful read read. */
+    scopeRawBytes?: (bytes: number) => void;
+  } = {},
 ) {
   return snapshotWithLimits(
     deps, identity,
     options.scopeBytes ?? CANONICAL_SCOPE_BYTES, options.scopeEvents ?? CANONICAL_SCOPE_EVENTS,
-    MAX_POINTERS, 500000, options.directoryValues === true ? "optional" : undefined,
+    MAX_POINTERS, 500000, options.directoryValues === true ? "optional" : undefined, options.scopeRawBytes,
   );
 }
 /** Trusted Node producer only. Never called by the raw Worker request path. */
@@ -234,6 +244,7 @@ async function snapshotWithLimits(
   deps: CanonicalDeps, identity: CanonicalIdentity,
   maxScopeBytes: number, maxScopeEvents: number, maxPointersExclusive: number, maxRows: number,
   directoryValues: "required" | "optional" | undefined,
+  scopeRawBytes?: (bytes: number) => void,
 ) {
   const pointers = checkedCanonicalPointers(await deps.pointers(identity), identity, deps, maxPointersExclusive),
     version = canonicalSourceGeneration(pointers, identity);
@@ -273,6 +284,7 @@ async function snapshotWithLimits(
           : (deps.prefix.PIPELINE_KEY_PREFIX ?? ""),
       decompress: deps.decompress,
       ...(deps.fetchConcurrency !== undefined ? { fetchConcurrency: deps.fetchConcurrency } : {}),
+      ...(deps.chunkBodies ? { chunkBodies: deps.chunkBodies } : {}),
       ...(deps.admitParts ? { admitParts: deps.admitParts } : {}),
       reader: {
         ...reader,
@@ -326,6 +338,7 @@ async function snapshotWithLimits(
   const fresh = checkedCanonicalPointers(await deps.pointers(identity), identity, deps, maxPointersExclusive);
   if (canonicalSourceGeneration(fresh, identity) !== version)
     throw new CanonicalReadError("source_generation_changed");
+  scopeRawBytes?.((result.readManifests ?? []).reduce((n, { manifest }) => n + manifest.raw.chunks.reduce((b, c) => b + Math.max(c.bytes, c.stored_raw_bytes ?? 0), 0), 0));
   const legacy = canonicalLegacy(result.records, identity);
   // Live relay session turns (canonical-turns.ts) replace the legacy row of the same key.
   const live = canonicalLiveTurns(result.records, identity);

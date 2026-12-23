@@ -10,21 +10,21 @@ import { computeContentSha256, manifestKey, objectKey, rawChunkKey, type ChunkEn
 import { CANONICAL_FETCH_CONCURRENCY_MAX, CANONICAL_FETCH_CONCURRENCY_MIN, canonicalFetchConcurrency, serviceCanonicalDeps } from "../service-canonical.ts";
 
 const concurrency = (v: string | undefined) => canonicalFetchConcurrency(v === undefined ? {} : { READ_API_CANONICAL_FETCH_CONCURRENCY: v });
-const MESSAGE = "session read api: READ_API_CANONICAL_FETCH_CONCURRENCY must be a whole number in 1..16";
+const MESSAGE = "session read api: READ_API_CANONICAL_FETCH_CONCURRENCY must be a whole number in 1..64";
 
 describe("canonicalFetchConcurrency", () => {
   test("unset or empty: 1, the sequential read", () => {
     expect(CANONICAL_FETCH_CONCURRENCY_MIN).toBe(1);
-    expect(CANONICAL_FETCH_CONCURRENCY_MAX).toBe(16);
+    expect(CANONICAL_FETCH_CONCURRENCY_MAX).toBe(64);
     expect(concurrency(undefined)).toBe(1);
     expect(concurrency("")).toBe(1);
   });
 
-  test.each([["1", 1], ["8", 8], ["16", 16]])("%p is accepted as %p", (raw, want) => {
+  test.each([["1", 1], ["8", 8], ["16", 16], ["64", 64]])("%p is accepted as %p", (raw, want) => {
     expect(concurrency(raw)).toBe(want);
   });
 
-  test.each(["0", "17", "abc", "8.5", "-1", "08", "+8", " 8", "8 ", "1e1", "0x8", "100", " ", "Infinity", "NaN"])(
+  test.each(["0", "65", "99", "abc", "8.5", "-1", "08", "+8", " 8", "8 ", "1e1", "0x8", "100", " ", "Infinity", "NaN"])(
     "%j fails startup, naming the variable and range without echoing the value",
     (raw) => {
       let message = "";
@@ -113,7 +113,7 @@ describe("serviceCanonicalDeps wires the concurrency into every per-request cano
     else { expect(state.peak).toBeGreaterThan(1); expect(state.peak).toBeLessThanOrEqual(want); }
   });
 
-  test.each(["0", "17", "abc", "8.5"])("%p refuses startup", async (raw) => {
+  test.each(["0", "65", "abc", "8.5"])("%p refuses startup", async (raw) => {
     await expect(serviceCanonicalDeps({ ...env, READ_API_CANONICAL_FETCH_CONCURRENCY: raw }, run)).rejects.toThrow(MESSAGE);
   });
 

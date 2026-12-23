@@ -28,6 +28,7 @@ import {
 } from "../../packages/object-store/src/index.ts";
 import { type ManifestReader } from "../../packages/pipeline/src/lib/pipeline/adapter.ts";
 import { boundedPrefetch, readChunkBody } from "./bounded-prefetch.ts";
+import type { ChunkBodies } from "./canonical-snapshot-cache.ts";
 import {
   toIndexRow,
   type IndexRow,
@@ -65,6 +66,8 @@ interface SearchIndexDeps {
   decompress: (stored: Uint8Array, maxBytes: number) => Uint8Array;
   /** Self-host READ_API_CANONICAL_FETCH_CONCURRENCY (CanonicalDeps.fetchConcurrency); absent: 1, sequential. */
   fetchConcurrency?: number;
+  /** Self-host READ_API_CANONICAL_CHUNK_CACHE_BYTES (CanonicalDeps.chunkBodies); absent: every chunk is fetched. */
+  chunkBodies?: ChunkBodies;
   /** MESSAGE_ORIGIN_LABELS_ENABLED on an index writer (projectedToNeonRow). Absent: off. */
   originLabels?: boolean;
   /**
@@ -115,9 +118,10 @@ export async function readManifestRecords(
   maxRecords = Number.POSITIVE_INFINITY,
   maximum?: number,
   fetchConcurrency = 1,
+  chunkBodies?: ChunkBodies,
 ): Promise<RelayhistoryStreamRecord[]> {
   const rows: RelayhistoryStreamRecord[] = [];
-  for await (const row of streamManifestRecords(manifest, store, prefix, decompress, maxRecords, maximum, fetchConcurrency))
+  for await (const row of streamManifestRecords(manifest, store, prefix, decompress, maxRecords, maximum, fetchConcurrency, undefined, chunkBodies))
     rows.push(row);
   return rows;
 }
@@ -151,6 +155,8 @@ export async function* streamManifestRecords(
   maximum?: number,
   fetchConcurrency = 1,
   observe?: ChunkReadObserver,
+  /** Self-host stored-body cache (bounded-prefetch.ts readChunkBody); every check below still runs on a kept body. */
+  chunkBodies?: ChunkBodies,
 ): AsyncGenerator<RelayhistoryStreamRecord> {
   assertReaderScrubMarker(manifest.raw.scrub, maximum);
   if (manifest.raw.format !== "ndjson")
@@ -166,7 +172,8 @@ export async function* streamManifestRecords(
     (entry.stored_raw_bytes ?? entry.bytes) > MAX_CHUNK_BYTES;
   // An oversized chunk is never fetched (null); the loop refuses it at its position.
   const bodies = boundedPrefetch(chunks, fetchConcurrency, ({ entry, key }, stop) =>
-    tooLarge(entry) ? Promise.resolve(null) : readChunkBody(store, key, manifest.raw.scrub, maximum, entry.stored_bytes, stop));
+    tooLarge(entry) ? Promise.resolve(null) : readChunkBody(store, key, manifest.raw.scrub, maximum, entry.stored_bytes, stop,
+      chunkBodies ? { bodies: chunkBodies, storedSha256: entry.stored_sha256 } : undefined));
   try {
     for (const { entry } of chunks) {
       if (tooLarge(entry))
@@ -565,6 +572,7 @@ export async function readCanonicalScope(
         limits.maxScopeEvents - parsedRecords,
         deps.readerMaxRuleset,
         deps.fetchConcurrency,
+        deps.chunkBodies,
       );
       parsedRecords += records.length;
       parts.push({ manifest, records, userId: manifestUserId(manifest) });

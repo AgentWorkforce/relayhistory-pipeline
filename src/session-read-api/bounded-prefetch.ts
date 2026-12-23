@@ -20,6 +20,8 @@
 import { readCapped } from "../../packages/pipeline/src/lib/pipeline/adapter.ts";
 import { readerChunkBody } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
 import type { ObjectKey, ObjectStore } from "../../packages/object-store/src/index.ts";
+import { createHash } from "node:crypto";
+import { ChunkBodies } from "./canonical-snapshot-cache.ts";
 
 export async function* boundedPrefetch<K, V>(
   keys: readonly K[],
@@ -59,11 +61,27 @@ export async function* boundedPrefetch<K, V>(
  */
 export async function readChunkBody(
   store: ObjectStore, key: ObjectKey, marker: unknown, maximum: number | undefined, limit: number, stop: AbortSignal,
+  /**
+   * Self-host only (service-canonical.ts READ_API_CANONICAL_CHUNK_CACHE_BYTES): stored bodies by content address
+   * (canonical-snapshot-cache.ts ChunkBodies). A kept body is returned instead of a GET; the caller still checks it
+   * exactly as a fetched one. A fetched body is kept only when its stored digest matches. Absent, or with a reader
+   * maximum (each object's own scrub metadata is then checked on every GET, which a kept body would skip): unchanged.
+   */
+  cache?: { bodies: ChunkBodies; storedSha256: string },
 ): Promise<Uint8Array | null> {
+  const cacheKey = cache && maximum === undefined ? ChunkBodies.key(key, cache.storedSha256, marker, maximum) : undefined;
+  const kept = cacheKey !== undefined ? cache!.bodies.get(cacheKey) : undefined;
+  if (kept && kept.byteLength <= limit) {
+    stop.throwIfAborted();
+    return kept;
+  }
   const object = await store.getObject(key);
   if (stop.aborted) {
     await object.body.cancel().catch(() => {});
     stop.throwIfAborted();
   }
-  return readCapped(await readerChunkBody(object, marker, maximum), limit);
+  const body = await readCapped(await readerChunkBody(object, marker, maximum), limit);
+  if (body && cacheKey !== undefined && createHash("sha256").update(body).digest("hex") === cache!.storedSha256)
+    cache!.bodies.set(cacheKey, body);
+  return body;
 }
