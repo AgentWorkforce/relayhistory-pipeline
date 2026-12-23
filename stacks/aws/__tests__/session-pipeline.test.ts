@@ -1401,8 +1401,8 @@ describe("session pipeline: search chunk cache (SEARCH_INDEX_CHUNK_CACHE_BYTES)"
       expect(JSON.stringify(envOf({ ...cfg, searchChunkCacheMiB: undefined } as SessionPipelineInputs))).toBe(JSON.stringify(envOf(cfg)));
     }
   });
-  it("an integer 1..8192 renders exactly the variable in MiB, which the Lambda parses back", () => {
-    for (const n of [1, 512, 8192]) {
+  it("an integer 1..1024 renders exactly the variable in MiB, which the Lambda parses back", () => {
+    for (const n of [1, 512, 1024]) {
       const cfg = { searchIndex: true, searchChunkCacheMiB: n } as SessionPipelineInputs;
       expect(refusedBy(cfg)).toBe("");
       const env = envOf(cfg);
@@ -1412,9 +1412,9 @@ describe("session pipeline: search chunk cache (SEARCH_INDEX_CHUNK_CACHE_BYTES)"
       expect(rest).toEqual(envOf({ searchIndex: true }));
     }
   });
-  it("refuses a value outside 1..8192, a non-integer, and the cache without the search stage", () => {
-    for (const bad of [0, -1, 8193, 1.5, "512", true, null, {}])
-      expect(refusedBy({ searchIndex: true, searchChunkCacheMiB: bad })).toMatch(/searchChunkCacheMiB must be an integer from 1 to 8192/);
+  it("refuses a value outside 1..1024 (a third of the Lambda's memory), a non-integer, and the cache without the search stage", () => {
+    for (const bad of [0, -1, 1025, 2048, 8192, 1.5, "512", true, null, {}])
+      expect(refusedBy({ searchIndex: true, searchChunkCacheMiB: bad })).toMatch(/searchChunkCacheMiB must be an integer from 1 to 1024/);
     expect(refusedBy({ searchChunkCacheMiB: 512 })).toMatch(/searchChunkCacheMiB requires searchIndex: true/);
   });
 });

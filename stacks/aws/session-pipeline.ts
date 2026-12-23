@@ -160,10 +160,12 @@ export interface SessionPipelineInputs {
    */
   searchDebounceSeconds?: number;
   /**
-   * Default off (absent). An integer from 1 to 8192 renders SEARCH_INDEX_CHUNK_CACHE_BYTES=<n>MiB: the Lambda keeps
+   * Default off (absent). An integer from 1 to 1024 renders SEARCH_INDEX_CHUNK_CACHE_BYTES=<n>MiB: the Lambda keeps
    * verified stored chunk bodies by content address for the life of its execution environment, so a warm invocation's
    * search pass fetches only the chunks it has not kept (lambda.ts searchChunkBodies; every per-chunk check still
-   * runs). Count it against the function's memory size. Needs `searchIndex: true`. The way back is to omit it.
+   * runs). At most 1024: a third of the function's 3008 MiB, which must still hold a whole read's records and rows
+   * (the 64 MiB / 256 MiB source bounds, several times over) beside the kept bodies. Needs `searchIndex: true`. The
+   * way back is to omit it.
    */
   searchChunkCacheMiB?: number;
   /**
@@ -464,8 +466,8 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
   if (v.searchDebounceSeconds !== undefined && !(Number.isInteger(v.searchDebounceSeconds) && (v.searchDebounceSeconds as number) >= 1 && (v.searchDebounceSeconds as number) <= 900))
     refuse("transcriptStore.sessionPipeline.searchDebounceSeconds must be an integer from 1 to 900 (omit for off)");
   if (v.searchDebounceSeconds !== undefined && v.searchIndex !== true) refuse("transcriptStore.sessionPipeline.searchDebounceSeconds requires searchIndex: true");
-  if (v.searchChunkCacheMiB !== undefined && !(Number.isInteger(v.searchChunkCacheMiB) && (v.searchChunkCacheMiB as number) >= 1 && (v.searchChunkCacheMiB as number) <= 8192))
-    refuse("transcriptStore.sessionPipeline.searchChunkCacheMiB must be an integer from 1 to 8192 (omit for off)");
+  if (v.searchChunkCacheMiB !== undefined && !(Number.isInteger(v.searchChunkCacheMiB) && (v.searchChunkCacheMiB as number) >= 1 && (v.searchChunkCacheMiB as number) <= 1024))
+    refuse("transcriptStore.sessionPipeline.searchChunkCacheMiB must be an integer from 1 to 1024 (omit for off)");
   if (v.searchChunkCacheMiB !== undefined && v.searchIndex !== true) refuse("transcriptStore.sessionPipeline.searchChunkCacheMiB requires searchIndex: true");
   if (v.pointerPreRead !== undefined && typeof v.pointerPreRead !== "boolean") refuse("transcriptStore.sessionPipeline.pointerPreRead must be a boolean");
   if (v.pointerSkipOriginBucket !== undefined && typeof v.pointerSkipOriginBucket !== "boolean") refuse("transcriptStore.sessionPipeline.pointerSkipOriginBucket must be a boolean");

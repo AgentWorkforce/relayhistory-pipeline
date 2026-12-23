@@ -1,6 +1,7 @@
 /**
- * Self-host only (service-canonical.ts): two process-wide caches that make a large session open fast without
- * dropping any check the canonical read makes.
+ * Two process-wide caches that make a large session open fast without dropping any check the canonical read makes.
+ * SharedSnapshots is used only by the self-host read API (service-canonical.ts). ChunkBodies is used there and by
+ * the search indexer (session-pipeline Lambda and self-host consumer, SEARCH_INDEX_CHUNK_CACHE_BYTES).
  *
  * SharedSnapshots: one canonical read per (identity, source generation), shared by every request that asks for it.
  *   A dashboard open asks for the same snapshot three or more times at once (events page 1, its message ids, turns,
