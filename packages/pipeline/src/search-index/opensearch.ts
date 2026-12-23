@@ -666,7 +666,9 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
 
   async function searchHits(body: Record<string, unknown>, context?: SearchCallContext) {
     const reply = await request("POST", `${index}/_search`, body, context);
-    const result = reply.body as { timed_out?: unknown; _shards?: { failed?: unknown }; hits?: { hits?: { _source?: Source; sort?: unknown[] }[] } } | undefined;
+    const result = reply.body as { took?: unknown; timed_out?: unknown; _shards?: { failed?: unknown }; hits?: { hits?: { _source?: Source; sort?: unknown[] }[] } } | undefined;
+    // The engine's own query time, before any check below can refuse the reply: a slow or partial answer names it.
+    if (typeof result?.took === "number" && Number.isSafeInteger(result.took) && result.took >= 0) context?.trace?.took?.(result.took);
     const hits = result?.hits?.hits;
     if (!Array.isArray(hits)) invalidReply();
     // A partial result (a shard failed or timed out) would page with gaps.

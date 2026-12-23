@@ -980,10 +980,47 @@ describe("opensearch per-hop trace (SearchCallContext.trace)", () => {
     expect(failed).toEqual(["credentials"]);
   });
 
+  it("reports the engine's own took to the trace (integers only), even for a partial reply it then refuses", async () => {
+    const seen: number[] = [];
+    const trace = { hop: () => {}, took: (ms: number) => seen.push(ms) };
+    const reply = (body: unknown) => fake(() => json(200, body)).fetch;
+    await createOpenSearchSearchIndex({ url: BASE, fetch: reply({ took: 42, hits: { hits: [] } }) }).query({ tenant, order: "asc", limit: 5 }, { trace });
+    await rejects(createOpenSearchSearchIndex({ url: BASE, fetch: reply({ took: 8001, timed_out: true, hits: { hits: [] } }) }).query({ tenant, order: "asc", limit: 5 }, { trace }), "unavailable", "partial_results");
+    for (const took of [1.5, -1, "42", null]) await createOpenSearchSearchIndex({ url: BASE, fetch: reply({ took, hits: { hits: [] } }) }).query({ tenant, order: "asc", limit: 5 }, { trace });
+    expect(seen).toEqual([42, 8001]);
+  });
+
   it("no trace: unchanged (the request shape is the same either way)", async () => {
     const plain = fake(hits), traced = fake(hits);
     await createOpenSearchSearchIndex({ url: BASE, fetch: plain.fetch }).query({ tenant, order: "asc", limit: 5 });
     await createOpenSearchSearchIndex({ url: BASE, fetch: traced.fetch }).query({ tenant, order: "asc", limit: 5 }, { trace: { hop: () => {} } });
     expect(traced.calls).toEqual(plain.calls);
+  });
+});
+
+describe("the read API's workspace search body (v1, 90-day window, skip-mode exclusions)", () => {
+  it("is one _search on the one index, one bounded must_not, and the exact-literal wildcard pair; the exclusion list does not grow with the window", async () => {
+    const day = 86_400_000, now = Date.parse("2026-12-23T10:39:00Z");
+    const excluded = Array.from({ length: 1000 }, (_, i) => `session-${String(i).padStart(28, "0")}`);
+    const bodies: Record<string, unknown>[] = [];
+    for (const days of [1, 90]) {
+      const { fetch, calls } = fake(() => json(200, { hits: { hits: [] } }));
+      await createOpenSearchSearchIndex({ url: BASE, fetch }).query({ tenant, q: "Live Session Sync", sinceMs: now - days * day, order: "desc", limit: 50, excludeSessionIds: excluded });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toBe(`${BASE}/${INDEX}/_search`);
+      expect(calls[0]!.body!.length).toBeLessThan(48 * 1024);
+      bodies.push(JSON.parse(calls[0]!.body!));
+    }
+    const [narrow, wide] = bodies as any[];
+    expect(wide.track_total_hits).toBe(false);
+    expect(wide.size).toBe(51);
+    expect(wide.query.bool.must_not).toEqual([{ terms: { session_id: excluded } }]);
+    expect(wide.query.bool.filter[3]).toEqual({ bool: { should: [
+      { wildcard: { content_prefix_folded: { value: "*live session sync*" } } },
+      { wildcard: { task_title_folded: { value: "*live session sync*" } } },
+    ], minimum_should_match: 1 } });
+    // Only the range differs between a 1-day and a 90-day search.
+    expect({ ...wide.query.bool, filter: wide.query.bool.filter.filter((f: any) => !f.range) })
+      .toEqual({ ...narrow.query.bool, filter: narrow.query.bool.filter.filter((f: any) => !f.range) });
   });
 });

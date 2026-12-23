@@ -92,6 +92,7 @@ import { ClickHouseError, type ClickHouseClient } from "../session-pipeline/vend
 import { SearchIndexError } from "@rhc/search-index/contracts.ts";
 import { ReadTiming, type PoolStats } from "./read-timing.ts";
 import type { LoopLag } from "../shared/loop-lag.ts";
+import { CANONICAL_REASON_VALUES } from "../shared/log.ts";
 import type { SearchServiceBinding } from "../session-pipeline/search-adapter.ts";
 import { CursorError, decodeBackendCursor, decodeCursor, decodeRelevanceCursor, relevanceFingerprint } from "./cursor.ts";
 import { TenantMismatchError, keyOf, partialSessions, partialSessionsInWorkspace, partialSessionsState, readBufferedEventPage, readEventPage, type Liveness, DeadlineTimeoutError } from "./page.ts";
@@ -717,6 +718,9 @@ function attestWorkspace(c: Context, identity: VerifiedIdentity): void {
 /** A SearchIndexError detail that may be logged: identifier tokens joined by `:` (shared/log.ts SEARCH_ERROR_DETAIL). */
 const SEARCH_ERROR_DETAIL = /^[a-z0-9_.:]+$/;
 
+/** A successful index step at or past this fraction of the read deadline logs a `search_slow` line with its timing. */
+export const SLOW_SEARCH_FRACTION = 0.5;
+
 /** The request's per-step and per-hop timing (read-timing.ts) for its failure line; {} outside a timed request. */
 function timingFields(c: Context): Record<string, number | string> {
   return (c.get("readTiming") as ReadTiming | undefined)?.fields() ?? {};
@@ -986,6 +990,12 @@ export function createReadApi(deps: ReadApiDeps) {
   /** Gate telemetry: two integer counts only (checked, and the per-reason drops summed), never ids or content. */
   async function gatedPage(c: Context, input: EventQuery) {
     const page = await readEventPage(pageDeps(c), input);
+    // A search that answered but used half its deadline or more: the same timing a 503 would carry, so a slow
+    // window (a long range, a common needle) is visible before it starts to time out.
+    const timing = c.get("readTiming") as ReadTiming | undefined;
+    const indexMs = timing?.stepMs("index");
+    if (indexMs !== undefined && indexMs >= (deps.timeoutMs ?? 3000) * SLOW_SEARCH_FRACTION)
+      log({ route: c.req.routePath, reason: "search_slow", status: 200, ...timing!.fields(), correlation_id: c.get("correlationId") });
     if (page.buffered && page.buffered.checked > 0)
       log({ route: c.req.routePath, reason: "buffered_gate", buffered_checked: page.buffered.checked, buffered_dropped: droppedTotal(page.buffered.dropped), correlation_id: c.get("correlationId") });
     return page;
@@ -1300,7 +1310,7 @@ export function createReadApi(deps: ReadApiDeps) {
           // longer hint and its own log reason (alert on it). Transient faults keep the 1 s hint.
           const missing = error.details.includes(CANONICAL_SOURCE_MISSING);
           log({ route: c.req.routePath, reason: missing ? "session_open_canonical_source_missing" : "session_open_canonical_retry",
-            canonical_reason: error.reason, ...timingFields(c), correlation_id: c.get("correlationId") });
+            canonical_reason: CANONICAL_REASON_VALUES.has(error.reason) ? error.reason : "other", ...timingFields(c), correlation_id: c.get("correlationId") });
           c.header("Retry-After", missing ? String(SESSION_OPEN_SOURCE_MISSING_RETRY_S) : "1");
           throw new HttpError(503, "backend_unavailable", "the session's objects could not be read; retry", `events_canonical_${error.reason}`);
         }

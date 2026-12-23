@@ -8,6 +8,7 @@
  *                        running is measured up to the snapshot
  *   os_<hop>_ms          the search backend's hops (contracts.ts SearchHopPhase), summed over its requests
  *   os_presend_ms        index step start until its first request was dispatched (credentials, signing, waits)
+ *   os_took_ms           the engine's own query time (OpenSearch `took`) of the last search it answered
  *   os_attempts          requests dispatched; os_retries: backoff sleeps between attempts
  *   os_phase             the hop the backend was in at the snapshot: `done` means it had answered and parsed
  *   loop_lag_max_ms      the longest event-loop stall during the request (shared/loop-lag.ts)
@@ -36,7 +37,7 @@ export interface PoolStats {
 export const READ_TIMING_COUNT_FIELDS = [
   ...TIMED_STEPS.map((s) => `step_${s}_ms`),
   ...SEARCH_HOP_PHASES.filter((p) => p !== "done").map((p) => `os_${p}_ms`),
-  "os_presend_ms", "os_attempts", "os_retries",
+  "os_presend_ms", "os_took_ms", "os_attempts", "os_retries",
   "loop_lag_max_ms", "loop_lag_total_ms",
   "pool_total", "pool_idle", "pool_waiting",
   "elapsed_ms",
@@ -55,6 +56,7 @@ export class ReadTiming implements SearchTrace {
   private retries = 0;
   private firstSend: number | undefined;
   private indexStart: number | undefined;
+  private tookMs: number | undefined;
 
   constructor(
     private readonly lag?: LoopLag,
@@ -92,6 +94,17 @@ export class ReadTiming implements SearchTrace {
     this.phase = { name: phase, start: t };
   }
 
+  /** SearchTrace: the engine's own query time of a search it answered. */
+  took(ms: number): void {
+    this.tookMs = ms;
+  }
+
+  /** A step's elapsed time so far (summed over its runs), or undefined if it never ran. */
+  stepMs(step: TimedStep): number | undefined {
+    const s = this.steps.get(step);
+    return s ? ms(s.done + (s.open !== undefined ? this.now() - s.open : 0)) : undefined;
+  }
+
   /** The bounded log fields as of now (a running step or hop counts up to now). */
   fields(): Record<string, number | string> {
     const t = this.now();
@@ -106,6 +119,7 @@ export class ReadTiming implements SearchTrace {
         if (total > 0 || this.hops.has(p) || this.phase.name === p) out[`os_${p}_ms`] = ms(total);
       }
       out.os_attempts = this.attempts;
+      if (this.tookMs !== undefined) out.os_took_ms = ms(this.tookMs);
       if (this.retries > 0) out.os_retries = this.retries;
       if (this.indexStart !== undefined && this.firstSend !== undefined) out.os_presend_ms = ms(this.firstSend - this.indexStart);
     }

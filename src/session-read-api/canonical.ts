@@ -57,7 +57,7 @@ export class CanonicalReadError extends Error {
   }
 }
 /** A reason code token: snake_case only, so no id, key, path or free text can pass. */
-export const REASON_CODE = /^[a-z][a-z0-9_]{0,63}$/u;
+const REASON_CODE = /^[a-z][a-z0-9_]{0,63}$/u;
 /**
  * Log fields for the codes behind a refusal (CanonicalReadError.details), e.g.
  * `{ reason_codes: "manifest_missing,scope_too_large" }`: deduplicated, in order,

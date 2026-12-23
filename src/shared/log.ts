@@ -66,7 +66,7 @@ const SEARCH_JOBS_RUN_FIELDS = ["job_failed", "catch_up_visited", "catch_up_enqu
 export const READ_TIMING_FIELDS = [
   "step_coverage_ms", "step_partials_ms", "step_partials_scan_ms", "step_index_ms", "step_canonical_ms",
   "os_credentials_ms", "os_sign_ms", "os_gate_ms", "os_send_ms", "os_body_ms", "os_parse_ms", "os_retry_wait_ms",
-  "os_presend_ms", "os_attempts", "os_retries",
+  "os_presend_ms", "os_took_ms", "os_attempts", "os_retries",
   "loop_lag_max_ms", "loop_lag_total_ms",
   "pool_total", "pool_idle", "pool_waiting",
   "elapsed_ms",
@@ -76,8 +76,8 @@ export const ALLOWED_LOG_FIELDS = new Set([
   ...SEARCH_JOBS_RUN_FIELDS,
   // A read API failure's per-hop timing (READ_TIMING_FIELDS, bounded counts) and the search hop it was in (OS_PHASE_VALUES).
   ...READ_TIMING_FIELDS, "os_phase",
-  // The session open's canonical retry line (session-read-api/app.ts): the CanonicalReadError reason, a snake_case
-  // code only (CANONICAL_REASON_SHAPE, as canonical.ts REASON_CODE).
+  // The session open's canonical retry line (session-read-api/app.ts): the CanonicalReadError reason, a closed set
+  // (CANONICAL_REASON_VALUES; app.ts sends anything else as `other`).
   "canonical_reason",
   // The staged run summary line: the pass was answered from a cached size refusal (search-index.ts StagedRefusals).
   "cached_refusal",
@@ -263,6 +263,20 @@ export const QUEUE_ORIGIN_VALUES: ReadonlySet<string> = new Set(["s3", "requeue"
 export const CAPTURE_POLICY_MODE_VALUES: ReadonlySet<string> = new Set(["report", "enforce"]);
 /** `error_step` mirrors session-read-api page.ts DeadlineStep (pinned equal in log.test.ts). */
 export const ERROR_STEP_VALUES: ReadonlySet<string> = new Set(["coverage", "partials", "partials_scan", "index"]);
+/**
+ * `canonical_reason`: every literal CanonicalReadError reason in the read API, plus `other` (read-timing.test.ts scans
+ * the source and pins each literal here). A reason built at runtime is logged as `other` (app.ts canonicalReason).
+ */
+export const CANONICAL_REASON_VALUES: ReadonlySet<string> = new Set([
+  "analysis_cache_unavailable", "analysis_wakeup", "authorization", "canonical_projection_incomplete",
+  "canonical_unavailable", "chunk_bound", "chunk_digest_mismatch", "chunk_invalid", "chunk_missing", "cursor",
+  "cursor_scope", "deadline", "event_invalid", "forbidden", "legacy_evidence_invalid", "manifest_invalid",
+  "manifest_mismatch", "manifest_unscrubbed", "metadata_bound", "metadata_parse", "metadata_unavailable",
+  "not_configured", "object_missing", "parameter", "pointer_bound", "pointer_invalid", "pointer_namespace_mismatch",
+  "pointer_namespace_unqualified", "prefix_mismatch", "route", "row_bound", "source_generation_changed",
+  "storage_namespace_invalid", "tenant_mismatch", "timing_turns_unknown", "too_large", "transcript_json_invalid",
+  "other",
+]);
 /** `os_phase` mirrors search-index contracts.ts SEARCH_HOP_PHASES (pinned equal in log.test.ts). */
 export const OS_PHASE_VALUES: ReadonlySet<string> = new Set(["credentials", "sign", "gate", "send", "body", "parse", "retry_wait", "done"]);
 const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
@@ -273,20 +287,19 @@ const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["lock_retry_outcome", LOCK_RETRY_OUTCOME_VALUES], ["queue_origin", QUEUE_ORIGIN_VALUES],
   ["summary_path", SUMMARY_PATH_VALUES], ["upload_ts_source", UPLOAD_TS_SOURCE_VALUES],
   ["capture_policy_mode", CAPTURE_POLICY_MODE_VALUES], ["error_step", ERROR_STEP_VALUES],
-  ["os_phase", OS_PHASE_VALUES],
+  ["os_phase", OS_PHASE_VALUES], ["canonical_reason", CANONICAL_REASON_VALUES],
 ]);
 /** Shaped fields: emitted only when the string matches its pattern AND the scrubber leaves it unchanged (else
  * dropped). `client_version` is a release version (client-agent.ts CLIENT_VERSION, pinned equal in
  * ingest-refusal-log.test.ts): never a token, hostname or hex id. */
 export const CLIENT_VERSION_SHAPE = /^[0-9]{1,5}(?:\.[0-9]{1,5}){1,3}(?:-[0-9A-Za-z.]{1,16})?$/;
 export const LOG_TAG_SHAPE = /^[0-9a-f]{8}$/;
-/** `canonical_reason`: a snake_case reason code (session-read-api/canonical.ts REASON_CODE, pinned equal in read-timing.test.ts). */
-export const CANONICAL_REASON_SHAPE = /^[a-z][a-z0-9_]{0,63}$/u;
+
 /** `error_frame`: a function name only (db-error-class.ts FRAME_NAME, pinned equal); never a path, line or text. */
 export const FRAME_NAME_SHAPE = /^(?=.{1,64}$)[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,3}$/;
 /** Boolean fields: emitted only when the value is `true` or `false` (else dropped), so they can never carry text or an id. */
 export const BOOLEAN_FIELDS: ReadonlySet<string> = new Set(["same_origin"]);
-const SHAPED_FIELDS: ReadonlyMap<string, RegExp> = new Map([["client_version", CLIENT_VERSION_SHAPE], ["receipt_tag", LOG_TAG_SHAPE], ["attempt_tag", LOG_TAG_SHAPE], ["error_frame", FRAME_NAME_SHAPE], ["canonical_reason", CANONICAL_REASON_SHAPE]]);
+const SHAPED_FIELDS: ReadonlyMap<string, RegExp> = new Map([["client_version", CLIENT_VERSION_SHAPE], ["receipt_tag", LOG_TAG_SHAPE], ["attempt_tag", LOG_TAG_SHAPE], ["error_frame", FRAME_NAME_SHAPE]]);
 
 /**
  * The one field rule shared by log lines (logLine/emit) and span attributes (telemetry.ts

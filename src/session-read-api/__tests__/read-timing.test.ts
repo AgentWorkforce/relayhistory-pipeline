@@ -8,11 +8,13 @@ import { describe, expect, test } from "bun:test";
 import { SEARCH_HOP_PHASES, type SearchIndexAdapter } from "@rhc/search-index/contracts.ts";
 import { createOpenSearchSearchIndex, type FetchLike } from "@rhc/search-index/opensearch.ts";
 import { createReadApi, type ReadApiDeps } from "../app.ts";
-import { CanonicalReadError, REASON_CODE } from "../canonical.ts";
+import { CanonicalReadError } from "../canonical.ts";
 import type { Liveness } from "../page.ts";
 import { READ_TIMING_COUNT_FIELDS, ReadTiming, type PoolStats } from "../read-timing.ts";
 import type { SearchServiceBinding } from "../../session-pipeline/search-adapter.ts";
-import { CANONICAL_REASON_SHAPE, OS_PHASE_VALUES, READ_TIMING_FIELDS, logLine } from "../../shared/log.ts";
+import { CANONICAL_REASON_VALUES, OS_PHASE_VALUES, READ_TIMING_FIELDS, logLine } from "../../shared/log.ts";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { LoopLag } from "../../shared/loop-lag.ts";
 
 const tenant = { orgId: "org-a", workspaceId: "ws-a" };
@@ -70,11 +72,22 @@ describe("ReadTiming", () => {
     expect(Object.keys(broken.fields())).toEqual(["elapsed_ms"]);
   });
 
-  test("the log allowlist mirrors the emitted fields; os_phase mirrors the hop names; canonical_reason the reason-code shape", () => {
+  test("the log allowlist mirrors the emitted fields; os_phase mirrors the hop names", () => {
     expect([...READ_TIMING_FIELDS].sort()).toEqual([...READ_TIMING_COUNT_FIELDS].sort());
     expect([...OS_PHASE_VALUES].sort()).toEqual([...SEARCH_HOP_PHASES].sort());
-    expect(CANONICAL_REASON_SHAPE.source).toBe(REASON_CODE.source);
-    expect(CANONICAL_REASON_SHAPE.flags).toBe(REASON_CODE.flags);
+  });
+
+  test("canonical_reason is a closed set holding every literal CanonicalReadError reason in the read API", () => {
+    // The read API and the hosted read Worker (packages/session-read-worker), which share CanonicalReadError.
+    const dirs = [join(import.meta.dir, ".."), join(import.meta.dir, "../../../packages/session-read-worker/src")];
+    const literals = new Set<string>();
+    for (const dir of dirs) for (const file of readdirSync(dir).filter((f) => f.endsWith(".ts"))) {
+      for (const m of readFileSync(join(dir, file), "utf8").matchAll(/new CanonicalReadError\(\s*"([a-z0-9_]+)"/g)) literals.add(m[1]!);
+    }
+    expect(literals.size).toBeGreaterThan(15);
+    expect(literals.has("deadline")).toBe(true);
+    for (const reason of literals) expect([reason, CANONICAL_REASON_VALUES.has(reason)]).toEqual([reason, true]);
+    expect(CANONICAL_REASON_VALUES.has("other")).toBe(true);
   });
 
   test("the real logLine keeps whole non-negative counts and closed values only", () => {
@@ -85,7 +98,9 @@ describe("ReadTiming", () => {
     for (const phase of SEARCH_HOP_PHASES) expect(logged({ os_phase: phase }).os_phase).toBe(phase);
     for (const bad of ["Send", "send ", "", "q=needle", 3]) expect("os_phase" in logged({ os_phase: bad })).toBe(false);
     expect(logged({ canonical_reason: "deadline" }).canonical_reason).toBe("deadline");
-    for (const bad of ["Deadline", "a b", "org-a/ws-a", "x".repeat(65), 7]) expect("canonical_reason" in logged({ canonical_reason: bad })).toBe(false);
+    expect(logged({ canonical_reason: "other" }).canonical_reason).toBe("other");
+    // Snake_case alone is not enough: ids or query words in reason shape are dropped.
+    for (const bad of ["session_123", "needle", "secret_query", "Deadline", "a b", "org-a/ws-a", "x".repeat(65), 7]) expect([bad, "canonical_reason" in logged({ canonical_reason: bad })]).toEqual([bad, false]);
   });
 });
 
@@ -138,6 +153,17 @@ describe("a search deadline 503 carries the request's timing", () => {
     expect(line.step_index_ms).toBeUndefined();
   });
 
+  test("a slow but successful search logs search_slow with its timing and the engine's own took", async () => {
+    const slow: FetchLike = async () => { await new Promise((r) => setTimeout(r, 20)); return new Response(JSON.stringify({ took: 17, timed_out: false, _shards: { failed: 0 }, hits: { hits: [] } }), { status: 200 }); };
+    // The rig's deadline is 30 ms: a 20 ms index step is past SLOW_SEARCH_FRACTION (half) of it.
+    const { get, logs } = rig({ fetch: slow, lag: fakeLag(0, 0), poolStats: pool({ total: 2, idle: 2, waiting: 0 }) });
+    expect((await get()).status).toBe(200);
+    const line = logs.find((l) => l.reason === "search_slow")!;
+    expect(line).toMatchObject({ status: 200, os_phase: "done", os_took_ms: 17, os_attempts: 1, pool_waiting: 0 });
+    expect(line.step_index_ms as number).toBeGreaterThanOrEqual(15);
+    expect(logged(line)).toMatchObject({ reason: "search_slow", os_took_ms: 17, step_index_ms: line.step_index_ms });
+  });
+
   test("a successful search logs no timing (only the request line, unchanged)", async () => {
     const { get, logs } = rig({ lag: fakeLag(1, 1), poolStats: pool({ total: 1, idle: 1, waiting: 0 }) });
     expect((await get()).status).toBe(200);
@@ -146,6 +172,22 @@ describe("a search deadline 503 carries the request's timing", () => {
 });
 
 describe("the session open's canonical retry line carries the request's timing", () => {
+  test("a reason outside the closed set is logged as other, never as itself", async () => {
+    const floor = Date.parse("2026-11-08T22:02:00Z");
+    const adapter: SearchServiceBinding = { index: { backend: "opensearch", async query() { return { hits: [] }; } } as unknown as SearchIndexAdapter,
+      state: { async fromMs() { return floor; }, async record() {}, async partials() { return { sessions: [], overflow: false }; } } };
+    const logs: Record<string, unknown>[] = [];
+    const r = await createReadApi({
+      verify: async () => ({ ...tenant, userId: "u", scopes: ["rth:read"] }), adapter, completeSinceMs: floor,
+      liveness: { ...liveness, async sessionStart() { return { pointers: 1, live: 1, createdAtMs: floor + 86_400_000 }; } },
+      selfhost: { login: async () => { throw Error("not used"); } }, directoryWorkspaces: new Set(["ws-a"]), sessionOpenCanonical: true,
+      canonicalEvents: { source: async () => { throw new CanonicalReadError("session_secret_123"); } }, log: (f) => logs.push(f),
+    }).request("/v1/sessions/new/events?workspace=ws-a&source=claude", { headers: { authorization: "Bearer synthetic" } });
+    expect(r.status).toBe(503);
+    expect(logs.find((l) => l.reason === "session_open_canonical_retry")).toMatchObject({ canonical_reason: "other" });
+    expect(JSON.stringify(logs)).not.toContain("session_secret_123");
+  });
+
   test("a canonical deadline: step_canonical_ms, loop lag, pool and canonical_reason, kept by logLine", async () => {
     const floor = Date.parse("2026-11-08T22:02:00Z");
     const adapter: SearchServiceBinding = { index: { backend: "opensearch", async query() { return { hits: [] }; } } as unknown as SearchIndexAdapter,

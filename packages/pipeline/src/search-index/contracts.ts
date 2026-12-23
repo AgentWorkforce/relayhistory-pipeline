@@ -204,6 +204,8 @@ export const SEARCH_HOP_PHASES = ["credentials", "sign", "gate", "send", "body",
 export type SearchHopPhase = typeof SEARCH_HOP_PHASES[number];
 export interface SearchTrace {
   hop(phase: SearchHopPhase): void;
+  /** The backend's own query time for a search it answered (OpenSearch `took`), whole ms. Optional. */
+  took?(ms: number): void;
 }
 
 export interface SearchIndexAdapter {
