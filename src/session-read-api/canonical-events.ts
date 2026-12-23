@@ -11,6 +11,14 @@ import { decodeBackendCursor, decodeCursor, encodeCursor } from "./cursor.ts";
 import type { EventQuery } from "./queries.ts";
 
 export const CANONICAL_CURSOR_PREFIX = "b96c1:";
+type EventRow = ReturnType<typeof eventRowFromIndex>;
+/**
+ * The converted event rows of one snapshot's row array, by identity and labelling. With the self-host snapshot cache
+ * (service-canonical.ts) every page of a generation is cut from the same array, so the conversion (and its per-row
+ * checks) runs once per generation; without it each read returns a fresh array and this never hits. Weakly held, so
+ * a snapshot evicted from the cache takes its rows with it.
+ */
+const convertedRows = new WeakMap<readonly unknown[], { key: string; rows: EventRow[] }>();
 /** Log-only CanonicalReadError detail: the source has a live pointer but no snapshot object. */
 export const CANONICAL_SOURCE_MISSING = "source_missing";
 export interface CanonicalEventsDeps {
@@ -65,7 +73,9 @@ export async function canonicalEventPage(deps: CanonicalEventsDeps, liveness: Pi
     if (!/^[a-f0-9]{64}$/.test(snapshot.generation) ||
         generation !== undefined && generation !== snapshot.generation && options.followGeneration !== true)
       throw new CanonicalReadError("source_generation_changed");
-    const rows = snapshot.rows.filter(r => r.table === "convergence_events").map(({ row }) => {
+    const memoKey = JSON.stringify([identity.orgId, identity.workspaceId, identity.source, identity.sessionId, deps.originLabels === true]);
+    const memo = convertedRows.get(snapshot.rows);
+    const rows = memo?.key === memoKey ? memo.rows : snapshot.rows.filter(r => r.table === "convergence_events").map(({ row }) => {
       if (row.session_id !== identity.sessionId || row.source !== identity.source ||
           (row.org_id !== undefined && row.org_id !== identity.orgId) ||
           (row.workspace_id !== undefined && row.workspace_id !== identity.workspaceId))
@@ -76,6 +86,7 @@ export async function canonicalEventPage(deps: CanonicalEventsDeps, liveness: Pi
         throw new CanonicalReadError("event_invalid");
       return converted;
     });
+    if (memo?.key !== memoKey) convertedRows.set(snapshot.rows, { key: memoKey, rows });
     // Recheck erasure after object IO. A tombstone always wins over content.
     const erased = await liveness.erased(identity.orgId, identity.workspaceId, [{ source: identity.source, sessionId: identity.sessionId }]);
     if (erased.has(keyOf(identity))) return { events: [], nextCursor: null, erasedDropped: rows.length };

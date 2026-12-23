@@ -58,7 +58,23 @@
  *                             at most N bodies (each capped at its declared stored_bytes) are held at once. A session
  *                             of ~100 chunks at ~30 ms per object (GCS) needs ~8 to fit the 3000 ms deadline.
  *                             Malformed or out of range fails startup, naming the variable (never clamped). Read only
- *                             here, so never on the hosted Worker/Lambda, which stay sequential.
+ *                             here, so never on the hosted Worker/Lambda, which stay sequential. Up to 64: a session
+ *                             of 2,765 small chunks at ~25 ms per S3 GET needs ~64 to read in about a second.
+ *   READ_API_CANONICAL_SNAPSHOT_CACHE_BYTES           shared snapshots (canonical-snapshot-cache.ts SharedSnapshots): a
+ *                             byte budget (plain integer or MiB/GiB suffix, 1MiB..8GiB) charged with each kept
+ *                             snapshot's raw scope bytes (sum of its chunks' raw bytes; a kept snapshot's rows take
+ *                             about 4 to 6 times that in memory: size the pod limit for it). Set: the
+ *                             timing, turns, message-id, metadata/catalog and events reads of one (identity, source
+ *                             generation) share one canonical read, which runs under its own
+ *                             READ_API_CANONICAL_BUILD_DEADLINE_MS instead of the first request's deadline, and the
+ *                             finished snapshot is served to every request whose own pointer read yields the same
+ *                             generation. Unset or empty: every request reads on its own (byte-identical).
+ *   READ_API_CANONICAL_CHUNK_CACHE_BYTES              stored chunk bodies kept by content address (ChunkBodies), same
+ *                             syntax and range. Set: a new generation of a session fetches only its new chunks; every
+ *                             per-chunk check still runs on a kept body. Unset or empty: every chunk is fetched.
+ *   READ_API_CANONICAL_BUILD_DEADLINE_MS              the longest one shared read may run (with the snapshot cache
+ *                             only), a whole number in 3000..300000; default 120000. Malformed or out of range fails
+ *                             startup for all three, naming the variable (never clamped).
  *
  * The store is built by src/shared/locker.ts buildLockerStore, the builder
  * every other service uses, so credentials, provider selection and egress rules
@@ -85,7 +101,8 @@
 import { readerMaxRuleset } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
 import { zstdDecompressSync } from "node:zlib";
 import { cachedProvider } from "../../packages/object-store/src/core.ts";
-import { CANONICAL_SCOPE_BYTES, CANONICAL_SCOPE_EVENTS, canonicalSnapshot, canonicalSourceGeneration, type CanonicalIdentity, type CanonicalDeps } from "./canonical.ts";
+import { CANONICAL_SCOPE_BYTES, CANONICAL_SCOPE_EVENTS, canonicalSnapshot, canonicalSourceGeneration, checkedCanonicalPointers, type CanonicalIdentity, type CanonicalDeps } from "./canonical.ts";
+import { ChunkBodies, SharedSnapshots } from "./canonical-snapshot-cache.ts";
 import { canonicalTranscriptSnapshot, type CanonicalTranscript } from "./canonical-transcript.ts";
 import type { TenantRunner } from "./liveness.ts";
 import { sqlCanonicalPointers, type CanonicalRows } from "./session-timing-source.ts";
@@ -168,8 +185,8 @@ export function canonicalDeadlineMs(env: NodeJS.ProcessEnv): number | undefined 
   return value;
 }
 
-/** READ_API_CANONICAL_FETCH_CONCURRENCY bounds: 1 (sequential, the default) up to 16 chunk fetches in flight. */
-export const CANONICAL_FETCH_CONCURRENCY_MIN = 1, CANONICAL_FETCH_CONCURRENCY_MAX = 16;
+/** READ_API_CANONICAL_FETCH_CONCURRENCY bounds: 1 (sequential, the default) up to 64 chunk fetches in flight. */
+export const CANONICAL_FETCH_CONCURRENCY_MIN = 1, CANONICAL_FETCH_CONCURRENCY_MAX = 64;
 
 /**
  * The self-host canonical chunk-fetch concurrency (see the header): 1 when unset or empty (sequential, unchanged).
@@ -184,6 +201,40 @@ export function canonicalFetchConcurrency(env: NodeJS.ProcessEnv): number {
   if (!Number.isSafeInteger(value) || value < CANONICAL_FETCH_CONCURRENCY_MIN || value > CANONICAL_FETCH_CONCURRENCY_MAX)
     throw new Error(`session read api: READ_API_CANONICAL_FETCH_CONCURRENCY must be a whole number in ${CANONICAL_FETCH_CONCURRENCY_MIN}..${CANONICAL_FETCH_CONCURRENCY_MAX}`);
   return value;
+}
+
+/** READ_API_CANONICAL_SNAPSHOT_CACHE_BYTES / READ_API_CANONICAL_CHUNK_CACHE_BYTES bounds. */
+export const CANONICAL_CACHE_BYTES_MIN = MiB, CANONICAL_CACHE_BYTES_MAX = 8 * 1024 * MiB;
+/** READ_API_CANONICAL_BUILD_DEADLINE_MS bounds and default. */
+export const CANONICAL_BUILD_DEADLINE_MS_MIN = 3000, CANONICAL_BUILD_DEADLINE_MS_MAX = 300_000, CANONICAL_BUILD_DEADLINE_MS_DEFAULT = 120_000;
+/** Shared reads running at once; past it a request reads on its own under its own deadline, as without the cache. */
+export const CANONICAL_SHARED_BUILDS_MAX = 4;
+
+/**
+ * The self-host canonical caches (see the header): each budget undefined when unset or empty (that cache is off).
+ * Throws at startup on a malformed or out-of-range value, naming the variable and its range (not the value); never
+ * clamps.
+ */
+export function canonicalCaches(env: NodeJS.ProcessEnv): { snapshotBytes?: number; chunkBytes?: number; buildDeadlineMs: number } {
+  const bytes = (name: string): number | undefined => {
+    const raw = env[name];
+    if (raw === undefined || raw === "") return undefined;
+    const m = /^([1-9][0-9]{0,12})(MiB|GiB)?$/u.exec(raw);
+    const value = m ? Number(m[1]) * (m[2] === "GiB" ? 1024 * MiB : m[2] === "MiB" ? MiB : 1) : NaN;
+    if (!Number.isSafeInteger(value) || value < CANONICAL_CACHE_BYTES_MIN || value > CANONICAL_CACHE_BYTES_MAX)
+      throw new Error(`session read api: ${name} must be a whole number of bytes (optional MiB or GiB suffix) in 1MiB..8GiB`);
+    return value;
+  };
+  const snapshotBytes = bytes("READ_API_CANONICAL_SNAPSHOT_CACHE_BYTES"), chunkBytes = bytes("READ_API_CANONICAL_CHUNK_CACHE_BYTES");
+  const raw = env.READ_API_CANONICAL_BUILD_DEADLINE_MS;
+  let buildDeadlineMs = CANONICAL_BUILD_DEADLINE_MS_DEFAULT;
+  if (raw !== undefined && raw !== "") {
+    const m = /^([1-9][0-9]{0,12})$/u.exec(raw);
+    buildDeadlineMs = m ? Number(m[1]) : NaN;
+    if (!Number.isSafeInteger(buildDeadlineMs) || buildDeadlineMs < CANONICAL_BUILD_DEADLINE_MS_MIN || buildDeadlineMs > CANONICAL_BUILD_DEADLINE_MS_MAX)
+      throw new Error(`session read api: READ_API_CANONICAL_BUILD_DEADLINE_MS must be a whole number of milliseconds in ${CANONICAL_BUILD_DEADLINE_MS_MIN}..${CANONICAL_BUILD_DEADLINE_MS_MAX}`);
+  }
+  return { ...(snapshotBytes !== undefined ? { snapshotBytes } : {}), ...(chunkBytes !== undefined ? { chunkBytes } : {}), buildDeadlineMs };
 }
 
 /** A query on a dead connection never settles (statement_timeout is the server's): a share read must still end at its deadline. */
@@ -242,24 +293,53 @@ export async function serviceCanonicalDeps(
   const deadline = deadlineMs !== undefined ? { deadlineMs } : {};
   // Self-host only; 1 (unset) leaves CanonicalDeps without the field: the sequential read, as before.
   const fetchConcurrency = canonicalFetchConcurrency(env);
+  // Self-host only, both off when unset (see the header and canonical-snapshot-cache.ts).
+  const caches = canonicalCaches(env);
+  const chunkBodies = caches.chunkBytes !== undefined ? new ChunkBodies(caches.chunkBytes) : undefined;
+  type Source = CanonicalRows & { generation: string; exists: boolean };
+  const snapshots = caches.snapshotBytes !== undefined
+    ? new SharedSnapshots<Source>({ maxBytes: caches.snapshotBytes, buildDeadlineMs: caches.buildDeadlineMs, maxBuilds: CANONICAL_SHARED_BUILDS_MAX })
+    : undefined;
   function deps(signal: AbortSignal): CanonicalDeps {
     // Every object read of this request is aborted at the route's deadline.
     const bounded: typeof fetch = (input, init) => fetcher(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
     const raw = buildLockerStore(env, { fetch: bounded, ...(credentials ? { credentials } : {}), ...(gcsToken ? { gcsToken } : {}) });
-    return { readerMaxRuleset: maximum, store: raw.store, provider: raw.provider, bucket: raw.bucket, prefix, pointers: checkedPointers, decompress, ...(pinLaggingPointer ? { pinLaggingPointer } : {}), ...(fetchConcurrency > 1 ? { fetchConcurrency } : {}) };
+    return { readerMaxRuleset: maximum, store: raw.store, provider: raw.provider, bucket: raw.bucket, prefix, pointers: checkedPointers, decompress, ...(pinLaggingPointer ? { pinLaggingPointer } : {}), ...(fetchConcurrency > 1 ? { fetchConcurrency } : {}), ...(chunkBodies ? { chunkBodies } : {}) };
   }
   // One view of the watched manifests for the whole process, so viewers of a session share its reads. Each read
   // carries its own deadline (SharedManifests), and no request's abort can end another viewer's.
   const manifests = sharedManifests(deps(new AbortController().signal));
   // One share-transcript fence read; the slot backstop adds it up (shareFinalBackstopMs).
   const fenceMs = deadlineMs ?? CANONICAL_DEADLINE_MS_MIN;
-  async function source(identity: CanonicalIdentity, signal: AbortSignal): Promise<CanonicalRows & { generation: string; exists: boolean }> {
-    const snapshot = await canonicalSnapshot(deps(signal), identity, scope);
+  async function read(identity: CanonicalIdentity, signal: AbortSignal): Promise<{ value: Source; rawBytes: number }> {
+    let rawBytes = 0;
+    const snapshot = await canonicalSnapshot(deps(signal), identity, snapshots ? { ...scope, scopeRawBytes: (n) => { rawBytes = n; } } : scope);
     if (snapshot.legacyDroppedReason)
       log.warn("canonical legacy evidence dropped", {
         reason: snapshot.legacyDroppedReason,
       });
-    return { rows: snapshot.rows, legacyCoverage: snapshot.legacyCoverage, generation: snapshot.generation, exists: snapshot.exists };
+    return { value: { rows: snapshot.rows, legacyCoverage: snapshot.legacyCoverage, generation: snapshot.generation, exists: snapshot.exists }, rawBytes };
+  }
+  const snapshotKey = (identity: CanonicalIdentity, generation: string) =>
+    JSON.stringify([identity.orgId, identity.workspaceId, identity.source, identity.sessionId, generation]);
+  async function source(requested: CanonicalIdentity, signal: AbortSignal): Promise<Source> {
+    if (!snapshots) return (await read(requested, signal)).value;
+    // canonicalSourceGeneration hashes the identity object as given, key order included, and each route builds it in
+    // its own order. Shared reads use one order, the events route's (canonical-events.ts), so its cursors keep their
+    // generation and every route's request for the same pointers is the same key.
+    const identity: CanonicalIdentity = { orgId: requested.orgId, workspaceId: requested.workspaceId, sessionId: requested.sessionId, source: requested.source };
+    // The request's own tenant-bound pointer read decides which generation it may be served (the authorization
+    // boundary): a refused pointer set refuses exactly as canonicalSnapshot would; no live pointer reads as before.
+    const bound = deps(signal);
+    const pointers = checkedCanonicalPointers(await bound.pointers(identity), identity, bound);
+    const group = snapshotKey(identity, "");
+    // No live pointer (erased, deleted): nothing is served from memory, and what was kept of it is let go.
+    if (pointers.length === 0) { snapshots.drop(group); return (await read(identity, signal)).value; }
+    return snapshots.get(group, snapshotKey(identity, canonicalSourceGeneration(pointers, identity)), async (shared) => {
+      const built = await read(identity, shared);
+      // A source that moved while it was read is kept under the generation it really is.
+      return { value: built.value, cost: built.rawBytes, key: snapshotKey(identity, built.value.generation) };
+    }, signal);
   }
   return {
     transcriptSource: (identity, signal) => canonicalTranscriptSnapshot(deps(signal), identity, signal),

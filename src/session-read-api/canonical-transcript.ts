@@ -76,7 +76,8 @@ export async function canonicalTranscriptSnapshot(deps: CanonicalDeps, identity:
     const tooLarge = (entry: (typeof chunks)[number]["entry"]) => entry.stored_bytes > CANONICAL_SCOPE_BYTES || (entry.stored_raw_bytes ?? entry.bytes) > CANONICAL_SCOPE_BYTES;
     const bodies = boundedPrefetch(chunks, deps.fetchConcurrency ?? 1, async ({ entry, key }, stop) => {
       signal?.throwIfAborted();
-      return tooLarge(entry) ? null : readChunkBody(deps.store, key, manifest.raw.scrub, deps.readerMaxRuleset, entry.stored_bytes, stop);
+      return tooLarge(entry) ? null : readChunkBody(deps.store, key, manifest.raw.scrub, deps.readerMaxRuleset, entry.stored_bytes, stop,
+        deps.chunkBodies ? { bodies: deps.chunkBodies, storedSha256: entry.stored_sha256 } : undefined);
     });
     try {
       for (const { entry } of chunks) {

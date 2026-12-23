@@ -1,0 +1,163 @@
+/**
+ * Self-host only (service-canonical.ts): two process-wide caches that make a large session open fast without
+ * dropping any check the canonical read makes.
+ *
+ * SharedSnapshots: one canonical read per (identity, source generation), shared by every request that asks for it.
+ *   A dashboard open asks for the same snapshot three or more times at once (events page 1, its message ids, turns,
+ *   timing), and every later page asks again. Each of those used to read and validate the whole manifest on its own
+ *   (2,765 chunk GETs for a 61 MB session, every time). Now the first request starts one read, the others join it,
+ *   and the finished snapshot is kept in a byte-bounded LRU. The read is not tied to the request that started it:
+ *   it runs under its own build deadline, so a session slower than one request's deadline still finishes, and the
+ *   retry the 503 asks for (Retry-After: 1) is served from the cache instead of starting over.
+ *
+ *   Whole-manifest validation still runs, unchanged, once per generation: the cached value is exactly what
+ *   canonicalSnapshot returned after every check passed (pointer/manifest identity, prefix, hash chain, every chunk's
+ *   stored and raw digest, scrub markers, record counts, scope bounds, the fold and the directory metadata, and its
+ *   own before/after pointer recheck). A request is served a cached snapshot only when its own tenant-bound pointer
+ *   read (the authorization boundary) yields the same source generation, which hashes the identity and every live
+ *   pointer tuple (manifest key, revision, raw-chain digest, machine, user, bucket, provider, format). A new upload,
+ *   an erasure or a pointer move changes the generation, so it is never served stale; per-request checks after the
+ *   read (erasure tombstones, operator fences) still run on every request. A failed read is never cached.
+ *
+ * ChunkBodies: stored chunk bodies by content address. A chunk key names the chunk's raw SHA-256 and its manifest
+ *   entry names its stored SHA-256, so the bytes behind (key, stored_sha256) never change. A body is kept only after
+ *   its stored digest matched; every read of a kept body still runs the reader's own checks on it (stored size and
+ *   digest, bounded zstd, raw digest, UTF-8, record counts). What it saves is the GET: the next generation of a live
+ *   session fetches only its new chunks. The scrub marker and reader maximum are part of the cache key, so a kept
+ *   body is only returned where the same object-metadata scrub check already passed.
+ *
+ * Both are bounded by bytes and evict least recently used first. Neither is used by the hosted Worker or Lambda,
+ * nor by share-transcript (its ownership proof must see every stored record of its own read).
+ */
+
+/** A finished, cacheable read: its value and what it is charged against the byte budget. */
+export interface Built<T> {
+  value: T;
+  /** Bytes charged; a value costing more than the whole budget is returned but not kept. */
+  cost: number;
+  /** The key the value really belongs to, when the read observed a newer generation than it was asked for. */
+  key?: string;
+}
+
+export interface SharedSnapshotsOptions {
+  /** Byte budget of finished snapshots (estimated cost, see Built.cost). */
+  maxBytes: number;
+  /** The longest one shared read may run, whoever is waiting for it. */
+  buildDeadlineMs: number;
+  /** Reads running at once; past it a request reads on its own, unshared, under its own signal (as before). */
+  maxBuilds: number;
+}
+
+type Entry<T> = { value: T; cost: number; group: string };
+
+/** Rejects when `signal` aborts, without cancelling `work` (other waiters may still want it). */
+function until<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(signal.reason ?? new Error("aborted"));
+    signal.addEventListener("abort", stop, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+  });
+}
+
+export class SharedSnapshots<T> {
+  readonly #done = new Map<string, Entry<T>>();
+  readonly #running = new Map<string, Promise<T>>();
+  #bytes = 0;
+  constructor(readonly options: SharedSnapshotsOptions) {}
+
+  /** Finished snapshots held and their charged bytes (tests, logs). */
+  get stats(): { entries: number; bytes: number; running: number } {
+    return { entries: this.#done.size, bytes: this.#bytes, running: this.#running.size };
+  }
+
+  /**
+   * The value for `key`: from the cache, by joining the read already running for it, or by starting one. `signal`
+   * ends only this caller's wait. `build` receives the shared read's own signal (aborted at the build deadline).
+   * `group` names what `key` is a version of (one session): keeping a value drops every other kept value of its
+   * group, so a live session holds one snapshot, its newest, not one per upload.
+   */
+  get(group: string, key: string, build: (signal: AbortSignal) => Promise<Built<T>>, signal: AbortSignal): Promise<T> {
+    const hit = this.#done.get(key);
+    if (hit) {
+      // Most recently used last.
+      this.#done.delete(key);
+      this.#done.set(key, hit);
+      return Promise.resolve(hit.value);
+    }
+    const running = this.#running.get(key);
+    if (running) return until(running, signal);
+    if (this.#running.size >= this.options.maxBuilds)
+      return build(signal).then((built) => built.value);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("canonical snapshot build deadline")), this.options.buildDeadlineMs);
+    timer.unref?.();
+    const work = (async () => {
+      try {
+        const built = await build(controller.signal);
+        this.#keep(group, built.key ?? key, built);
+        return built.value;
+      } finally {
+        clearTimeout(timer);
+        controller.abort();
+        this.#running.delete(key);
+      }
+    })();
+    // Nobody may be waiting any more when it settles: never an unhandled rejection.
+    work.catch(() => {});
+    this.#running.set(key, work);
+    return until(work, signal);
+  }
+
+  /** Forget every kept value of `group` (its source has no live pointer any more: erased or deleted). */
+  drop(group: string): void {
+    for (const [k, e] of this.#done)
+      if (e.group === group) { this.#bytes -= e.cost; this.#done.delete(k); }
+  }
+
+  #keep(group: string, key: string, built: Built<T>): void {
+    if (!(built.cost >= 0) || built.cost > this.options.maxBytes) return;
+    for (const [k, e] of this.#done)
+      if (k === key || e.group === group) { this.#bytes -= e.cost; this.#done.delete(k); }
+    this.#done.set(key, { value: built.value, cost: built.cost, group });
+    this.#bytes += built.cost;
+    for (const [k, e] of this.#done) {
+      if (this.#bytes <= this.options.maxBytes) break;
+      this.#done.delete(k);
+      this.#bytes -= e.cost;
+    }
+  }
+}
+
+/** Stored chunk bodies by content address (see the header). */
+export class ChunkBodies {
+  readonly #bodies = new Map<string, Uint8Array>();
+  #bytes = 0;
+  constructor(readonly maxBytes: number) {}
+
+  get stats(): { entries: number; bytes: number } {
+    return { entries: this.#bodies.size, bytes: this.#bytes };
+  }
+
+  static key(objectKey: string, storedSha256: string, marker: unknown, maximum: number | undefined): string {
+    return JSON.stringify([objectKey, storedSha256, marker ?? null, maximum ?? null]);
+  }
+
+  get(key: string): Uint8Array | undefined {
+    const body = this.#bodies.get(key);
+    if (body) { this.#bodies.delete(key); this.#bodies.set(key, body); }
+    return body;
+  }
+
+  /** Keep `body` (its stored digest already matched). A body larger than the whole budget is not kept. */
+  set(key: string, body: Uint8Array): void {
+    if (body.byteLength > this.maxBytes || this.#bodies.has(key)) return;
+    this.#bodies.set(key, body);
+    this.#bytes += body.byteLength;
+    for (const [k, b] of this.#bodies) {
+      if (this.#bytes <= this.maxBytes) break;
+      this.#bodies.delete(k);
+      this.#bytes -= b.byteLength;
+    }
+  }
+}
