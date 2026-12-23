@@ -114,13 +114,13 @@ function nullIfEmpty(value: string | null): string | null {
 }
 
 /**
- * The event's task title. `trajectory` records keep their value exactly as before. Any other kind carries one only
- * when its payload has a non-blank string `task_title` (Cloud's server-side History syncs send the session's title on
- * every record, relayhistory-cloud's legacy `taskTitle`); otherwise null, so a row without it is unchanged and never
- * blanks the session's title (the directory keeps the latest non-null title, session-directory-events.ts).
+ * The event's task title, for every kind (`trajectory` included): the payload's `task_title` only when it is a
+ * non-blank string (Cloud's server-side History syncs send the session's title on every record, relayhistory-cloud's
+ * legacy `taskTitle`); otherwise null, so a row without it is unchanged and never blanks the session's title (the
+ * directory keeps the latest non-null title, session-directory-events.ts). This deliberately differs from the
+ * vendored Neon projection, which copies a trajectory's `p->>'task_title'` uncapped and stringifies objects.
  */
-function taskTitle(kind: string, payload: Json): string | null {
-  if (kind === "trajectory") return text(payload, "task_title");
+function taskTitle(payload: Json): string | null {
   // Only a real string: text() would stringify an object or a number into a "title".
   const value = payload.task_title;
   if (typeof value !== "string" || value.trim() === "") return null;
@@ -822,7 +822,7 @@ function activityEvent(
     generated_at: null,
     workflow_id: null,
     task_ref: {},
-    task_title: taskTitle(kind, p),
+    task_title: taskTitle(p),
     task_description: null,
     task_status: null,
     content: contentText(kind, p),

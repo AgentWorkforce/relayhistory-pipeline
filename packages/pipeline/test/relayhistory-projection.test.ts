@@ -1499,10 +1499,12 @@ describe("export projection", () => {
 
 describe("task titles on delivery records", () => {
   // A deliberate difference from the vendored Neon projection (which reads a
-  // title only from `trajectory` records): Cloud's server-side History syncs
-  // send the session's title as `task_title` on history and session_event
-  // payloads, and the canonical projection keeps it. Rows without it are
-  // unchanged; a blank one never becomes a title.
+  // title only from `trajectory` records, uncapped, as `p->>'task_title'`):
+  // Cloud's server-side History syncs send the session's title as `task_title`
+  // on history and session_event payloads, and the canonical projection keeps
+  // it. Every kind, trajectory included, follows one rule: a non-blank string,
+  // cut to the directory's 200 code points. Rows without it are unchanged; a
+  // blank or non-string one never becomes a title.
   const titles = (records: Array<{ id: string; kind: string; payload: Record<string, unknown> }>) =>
     byTable(
       projectRelayhistorySession(
@@ -1544,5 +1546,65 @@ describe("task titles on delivery records", () => {
     const [[, title]] = titles([{ id: "h", kind: "history", payload: { prompt: "x", task_title: long } }]);
     expect([...(title as string)].length).toBe(200);
     expect(title).toBe([...long].slice(0, 200).join(""));
+  });
+
+  it("cuts a long trajectory title to 200 code points instead of passing it through", () => {
+    const long = "t".repeat(5000);
+    const [[kind, title]] = titles([{ id: "t", kind: "trajectory", payload: { task_title: long } }]);
+    expect(kind).toBe("trajectory");
+    expect(title).toBe("t".repeat(200));
+  });
+
+  it("never splits a surrogate pair when it cuts a trajectory title", () => {
+    // 199 BMP code points then astral ones: the 200th code point is a whole
+    // surrogate pair, and a UTF-16 cut at 200 units would leave half of it.
+    const long = "a".repeat(199) + "🙂".repeat(10);
+    const [[, title]] = titles([{ id: "t", kind: "trajectory", payload: { task_title: long } }]);
+    expect(title).toBe("a".repeat(199) + "🙂");
+    expect([...(title as string)].length).toBe(200);
+    expect((title as string).length).toBe(201);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(title as string)).toBe(false);
+  });
+
+  it("gives a trajectory null for a blank, object, array, number or boolean task_title", () => {
+    expect(
+      titles([
+        { id: "a", kind: "trajectory", payload: { task_description: "none" } },
+        { id: "b", kind: "trajectory", payload: { task_title: "" } },
+        { id: "c", kind: "trajectory", payload: { task_title: " \t\n " } },
+        { id: "d", kind: "trajectory", payload: { task_title: { title: "Fix it" } } },
+        { id: "e", kind: "trajectory", payload: { task_title: ["Fix it"] } },
+        { id: "f", kind: "trajectory", payload: { task_title: 42 } },
+        { id: "g", kind: "trajectory", payload: { task_title: true } },
+      ]).map(([, title]) => title),
+    ).toEqual([null, null, null, null, null, null, null]);
+  });
+
+  it("keeps a short trajectory title exactly as sent", () => {
+    expect(
+      titles([{ id: "t", kind: "trajectory", payload: { task_title: "  Ship the cache fix  " } }]),
+    ).toEqual([["trajectory", "  Ship the cache fix  "]]);
+  });
+
+  it("applies the same rule to every kind: history, session_event, tool_call, file_edit and trajectory", () => {
+    const long = "é".repeat(150) + "🙂".repeat(100);
+    const cut = [...long].slice(0, 200).join("");
+    const kinds = [
+      { id: "1", kind: "file_edit", payload: { file_path: "a.ts" } },
+      { id: "2", kind: "history", payload: { prompt: "x" } },
+      { id: "3", kind: "session_event", payload: { role: "user", text: "x" } },
+      { id: "4", kind: "tool_call", payload: { name: "Read", target: "a.ts" } },
+      { id: "5", kind: "trajectory", payload: { task_description: "x" } },
+    ];
+    for (const [value, expected] of [
+      ["Fix it", "Fix it"],
+      [long, cut],
+      [{ x: 1 }, null],
+      [7, null],
+      ["   ", null],
+    ] as const)
+      expect(
+        titles(kinds.map((k) => ({ ...k, payload: { ...k.payload, task_title: value } }))),
+      ).toEqual(kinds.map(({ kind }) => [kind, expected]));
   });
 });
