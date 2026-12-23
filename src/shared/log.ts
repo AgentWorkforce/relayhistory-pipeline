@@ -160,6 +160,10 @@ export const ALLOWED_LOG_FIELDS = new Set([
   // A canonical read's diagnostics (session-read-api/canonical-diagnostics.ts): how it was served (CANONICAL_CACHE_VALUES)
   // and its bounded phase timers and counters (CANONICAL_READ_FIELDS).
   "canonical_cache", "canonical_detail", "canonical_store_error",
+  // ...the server-generated tag shared by a request's diagnostic lines and its request line (8 hex, LOG_TAG_SHAPE; never
+  // the caller's x-correlation-id), the phase the read was in when the line was written (CANONICAL_PHASE_VALUES), and
+  // whether that read had finished (a boolean).
+  "canonical_request_tag", "canonical_phase", "canonical_read_finished",
   ...CANONICAL_READ_FIELDS,
   // The ingest origin claim fence fallback (src/session-ingest/ledger-sql.ts originScoped): epoch ms until which the
   // isolate uses the per-user functions; a bounded integer.
@@ -293,7 +297,7 @@ export const CANONICAL_REASON_VALUES: ReadonlySet<string> = new Set([
 /** `os_phase` mirrors search-index contracts.ts SEARCH_HOP_PHASES (pinned equal in log.test.ts). */
 export const OS_PHASE_VALUES: ReadonlySet<string> = new Set(["credentials", "sign", "gate", "send", "body", "parse", "retry_wait", "done"]);
 /** `canonical_cache`: how a canonical read was served (session-read-api/canonical-diagnostics.ts CanonicalCacheOutcome). */
-export const CANONICAL_CACHE_VALUES: ReadonlySet<string> = new Set(["uncached", "absent", "hit", "joined", "built", "unshared"]);
+export const CANONICAL_CACHE_VALUES: ReadonlySet<string> = new Set(["uncached", "unserved", "absent", "hit", "joined", "built", "unshared"]);
 /**
  * `canonical_detail`: the first detail code of a refused canonical read (CanonicalReadError.details, from
  * readCanonicalScope's reasons and the chunk reader's PipelineError codes), plus `other`. canonical-diagnostics.test.ts
@@ -306,6 +310,8 @@ export const CANONICAL_DETAIL_VALUES: ReadonlySet<string> = new Set([
   "legacy_provenance_invalid", "source_missing", "raw_format_unsupported", "chunk_too_large", "chunk_missing",
   "chunk_unavailable", "chunk_digest_mismatch", "chunk_decompress_failed", "chunk_not_utf8", "other",
 ]);
+/** `canonical_phase`: the last phase a canonical read entered (session-read-api/canonical-diagnostics.ts CanonicalReadPhase). */
+export const CANONICAL_PHASE_VALUES: ReadonlySet<string> = new Set(["manifests", "chunks", "projection", "done"]);
 /** `canonical_store_error`: an ObjectStoreError's code (packages/object-store errors.ts ObjectStoreErrorCode), plus `other`. */
 export const CANONICAL_STORE_ERROR_VALUES: ReadonlySet<string> = new Set([
   "not_found", "already_exists", "precondition_failed", "content_mismatch", "invalid_key", "invalid_argument",
@@ -321,7 +327,7 @@ const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["capture_policy_mode", CAPTURE_POLICY_MODE_VALUES], ["error_step", ERROR_STEP_VALUES],
   ["os_phase", OS_PHASE_VALUES], ["canonical_reason", CANONICAL_REASON_VALUES],
   ["canonical_cache", CANONICAL_CACHE_VALUES], ["canonical_detail", CANONICAL_DETAIL_VALUES],
-  ["canonical_store_error", CANONICAL_STORE_ERROR_VALUES],
+  ["canonical_store_error", CANONICAL_STORE_ERROR_VALUES], ["canonical_phase", CANONICAL_PHASE_VALUES],
 ]);
 /** Shaped fields: emitted only when the string matches its pattern AND the scrubber leaves it unchanged (else
  * dropped). `client_version` is a release version (client-agent.ts CLIENT_VERSION, pinned equal in
@@ -332,8 +338,8 @@ export const LOG_TAG_SHAPE = /^[0-9a-f]{8}$/;
 /** `error_frame`: a function name only (db-error-class.ts FRAME_NAME, pinned equal); never a path, line or text. */
 export const FRAME_NAME_SHAPE = /^(?=.{1,64}$)[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,3}$/;
 /** Boolean fields: emitted only when the value is `true` or `false` (else dropped), so they can never carry text or an id. */
-export const BOOLEAN_FIELDS: ReadonlySet<string> = new Set(["same_origin"]);
-const SHAPED_FIELDS: ReadonlyMap<string, RegExp> = new Map([["client_version", CLIENT_VERSION_SHAPE], ["receipt_tag", LOG_TAG_SHAPE], ["attempt_tag", LOG_TAG_SHAPE], ["error_frame", FRAME_NAME_SHAPE]]);
+export const BOOLEAN_FIELDS: ReadonlySet<string> = new Set(["same_origin", "canonical_read_finished"]);
+const SHAPED_FIELDS: ReadonlyMap<string, RegExp> = new Map([["client_version", CLIENT_VERSION_SHAPE], ["receipt_tag", LOG_TAG_SHAPE], ["attempt_tag", LOG_TAG_SHAPE], ["canonical_request_tag", LOG_TAG_SHAPE], ["error_frame", FRAME_NAME_SHAPE]]);
 
 /**
  * The one field rule shared by log lines (logLine/emit) and span attributes (telemetry.ts

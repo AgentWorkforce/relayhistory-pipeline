@@ -340,7 +340,7 @@ export async function serviceCanonicalDeps(
   async function source(requested: CanonicalIdentity, signal: AbortSignal): Promise<Source> {
     if (!diagnostics) return sourceRead(requested, signal);
     const started = performance.now();
-    const d: CanonicalReadDiagnostic = { cache: "uncached", ok: false, totalMs: 0 };
+    const d: CanonicalReadDiagnostic = { cache: snapshots ? "unserved" : "uncached", ok: false, totalMs: 0 };
     try {
       const value = await sourceRead(requested, signal, d);
       d.ok = true;
@@ -367,8 +367,13 @@ export async function serviceCanonicalDeps(
     // boundary): a refused pointer set refuses exactly as canonicalSnapshot would; no live pointer reads as before.
     const bound = deps(signal);
     const pointerStart = performance.now();
-    const pointers = checkedCanonicalPointers(await bound.pointers(identity), identity, bound);
-    if (d) d.pointerMs = performance.now() - pointerStart;
+    let pointers: Awaited<ReturnType<typeof checkedCanonicalPointers>>;
+    try {
+      pointers = checkedCanonicalPointers(await bound.pointers(identity), identity, bound);
+    } finally {
+      // Recorded however the lookup ends: a failed or refused lookup reports the time it took.
+      if (d) d.pointerMs = performance.now() - pointerStart;
+    }
     const group = snapshotKey(identity, "");
     // No live pointer (erased, deleted): nothing is served from memory, and what was kept of it is let go.
     if (pointers.length === 0) {

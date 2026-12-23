@@ -1,5 +1,5 @@
 import { BriefSummaryError, briefSummaryResponse, summaryActivityDays, type BriefSummary } from "./brief-summary.ts";
-import { canonicalRequestContext } from "./canonical-diagnostics.ts";
+import { canonicalRequestContext, newCanonicalRequestTag } from "./canonical-diagnostics.ts";
 import { SummaryFallbackError, sessionSummaryBody, type SummaryFallback } from "./summary-fallback.ts";
 /**
  * The session read API: an API-compatible subset of relayhistory's /v1 read
@@ -753,8 +753,10 @@ export function createReadApi(deps: ReadApiDeps) {
     const started = Date.now();
     c.set("requestStarted", started);
     c.set("readTiming", new ReadTiming(deps.loopLag, deps.poolStats));
-    // READ_API_CANONICAL_DIAGNOSTICS lines name the request they ran for (canonical-diagnostics.ts); a no-op otherwise.
-    await canonicalRequestContext.run({ correlationId }, () => next());
+    // READ_API_CANONICAL_DIAGNOSTICS (canonical-diagnostics.ts): a server-generated tag, never the caller's
+    // x-correlation-id, ties the request's diagnostic lines to its request line below. Unused (no line) otherwise.
+    const diagnostics = { tag: newCanonicalRequestTag(), used: false };
+    await canonicalRequestContext.run(diagnostics, () => next());
     c.header("Cache-Control", "private, no-store");
     c.header("X-Sessions-Read-Backend", "96bulls");
     c.header("X-Correlation-Id", correlationId);
@@ -762,6 +764,7 @@ export function createReadApi(deps: ReadApiDeps) {
     const durationMs = Date.now() - started;
     log({
       route: c.req.routePath, status: c.res.status, duration_ms: durationMs, correlation_id: correlationId,
+      ...(diagnostics.used ? { canonical_request_tag: diagnostics.tag } : {}),
       ...(phases && !phases.emitted ? phases.fields() : {}),
     });
     // Only a verified identity is attributed (workspace scope); an unauthenticated request is not an event.

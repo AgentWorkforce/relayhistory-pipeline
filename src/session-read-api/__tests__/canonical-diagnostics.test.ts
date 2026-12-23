@@ -13,6 +13,7 @@ import { createFsStore } from "../../../packages/object-store/src/fs.ts";
 import { sha256Hex } from "../../../packages/object-store/src/crypto.ts";
 import { computeContentSha256, manifestKey, objectKey, rawChunkKey, type ChunkEntry, type ObjectStore } from "../../../packages/object-store/src/index.ts";
 import { serviceCanonicalDeps } from "../service-canonical.ts";
+import { createReadApi, type ReadApiDeps } from "../app.ts";
 import { readFileSync } from "node:fs";
 import { CANONICAL_CACHE_VALUES, canonicalDiagnosticFields, canonicalDiagnosticsEnabled, canonicalErrorFields, canonicalRequestContext } from "../canonical-diagnostics.ts";
 import { ALLOWED_LOG_FIELDS, CANONICAL_DETAIL_VALUES, CANONICAL_STORE_ERROR_VALUES, logLine } from "../../shared/log.ts";
@@ -31,7 +32,7 @@ describe("canonicalDiagnosticsEnabled", () => {
       error: new CanonicalReadError("canonical_projection_incomplete", 503, ["chunk_missing"]),
       read: { manifestMs: 1, chunkMs: 1, projectMs: 1, chunks: 1, rawBytes: 1, chunkCacheHits: 1, chunkCacheMisses: 1 } });
     for (const key of Object.keys(fields)) expect(ALLOWED_LOG_FIELDS.has(key)).toBe(true);
-    expect([...CANONICAL_CACHE_VALUES].sort()).toEqual(["absent", "built", "hit", "joined", "uncached", "unshared"]);
+    expect([...CANONICAL_CACHE_VALUES].sort()).toEqual(["absent", "built", "hit", "joined", "uncached", "unserved", "unshared"]);
     expect(Object.keys(canonicalErrorFields(new ObjectStoreError("invalid_argument", "manifest", "x"))).every((k) => ALLOWED_LOG_FIELDS.has(k))).toBe(true);
   });
   test("every literal reason readCanonicalScope records is in the closed detail set", () => {
@@ -127,9 +128,13 @@ describe("serviceCanonicalDeps with READ_API_CANONICAL_DIAGNOSTICS", () => {
   test("caches off: one 'uncached' line per read, with the read's phases and counts, and no identifying value", async () => {
     const lines: string[] = [];
     const deps = (await serviceCanonicalDeps(on, run, endpoint(), (l) => lines.push(l)))!;
-    const snap = await canonicalRequestContext.run({ correlationId: "corr-a" }, () => deps.turns.source(identity, signal()));
+    const request = { tag: "0000000a", used: false };
+    const snap = await canonicalRequestContext.run(request, () => deps.turns.source(identity, signal()));
     const [line] = parsed(lines);
-    expect(line).toMatchObject({ message: "canonical read diagnostics", correlation_id: "corr-a", canonical_cache: "uncached", outcome: "ok", chunk_count: CHUNKS });
+    expect(line).toMatchObject({ message: "canonical read diagnostics", canonical_request_tag: "0000000a", canonical_cache: "uncached", outcome: "ok",
+      chunk_count: CHUNKS, canonical_phase: "done", canonical_read_finished: true });
+    expect(request.used).toBe(true);
+    expect("correlation_id" in line!).toBe(false);
     for (const k of ["duration_ms", "canonical_manifest_ms", "canonical_chunk_ms", "canonical_project_ms", "bytes_raw"])
       expect(Number.isInteger(line![k])).toBe(true);
     expect(line).toMatchObject({ chunk_cache_hits: 0, chunk_cache_misses: 0 }); // no chunk cache: nothing counted
@@ -139,23 +144,23 @@ describe("serviceCanonicalDeps with READ_API_CANONICAL_DIAGNOSTICS", () => {
   test("concurrent requests: one built line with the read's phases, the others joined, each with its own correlation id; then hit", async () => {
     const lines: string[] = [];
     const deps = (await serviceCanonicalDeps(cached, run, endpoint(3), (l) => lines.push(l)))!;
-    const ids = ["corr-1", "corr-2", "corr-3"];
-    const snaps = await Promise.all(ids.map((id) => canonicalRequestContext.run({ correlationId: id }, () => deps.events.source(identity, signal()))));
-    await canonicalRequestContext.run({ correlationId: "corr-4" }, () => deps.turns.source(identity, signal()));
+    const ids = ["00000001", "00000002", "00000003"];
+    const snaps = await Promise.all(ids.map((tag) => canonicalRequestContext.run({ tag, used: false }, () => deps.events.source(identity, signal()))));
+    await canonicalRequestContext.run({ tag: "00000004", used: false }, () => deps.turns.source(identity, signal()));
     const got = parsed(lines);
-    expect(got.map((l) => l.correlation_id).sort()).toEqual(["corr-1", "corr-2", "corr-3", "corr-4"]);
-    const byId = Object.fromEntries(got.map((l) => [l.correlation_id as string, l]));
+    expect(got.map((l) => l.canonical_request_tag).sort()).toEqual(["00000001", "00000002", "00000003", "00000004"]);
+    const byId = Object.fromEntries(got.map((l) => [l.canonical_request_tag as string, l]));
     const first = ids.map((id) => byId[id]!);
     expect(first.filter((l) => l.canonical_cache === "built")).toHaveLength(1);
     expect(first.filter((l) => l.canonical_cache === "joined")).toHaveLength(2);
     const built = first.find((l) => l.canonical_cache === "built")!;
-    expect(built).toMatchObject({ outcome: "ok", chunk_count: CHUNKS, chunk_cache_misses: CHUNKS, chunk_cache_hits: 0 });
+    expect(built).toMatchObject({ outcome: "ok", chunk_count: CHUNKS, chunk_cache_misses: CHUNKS, chunk_cache_hits: 0, canonical_phase: "done", canonical_read_finished: true });
     for (const l of first.filter((l) => l.canonical_cache === "joined")) {
       expect(l.chunk_count).toBeUndefined(); // only the line that ran the read carries its phases
       expect(Number.isInteger(l.canonical_wait_ms)).toBe(true);
     }
-    expect(byId["corr-4"]).toMatchObject({ canonical_cache: "hit", outcome: "ok" });
-    expect(byId["corr-4"]!.chunk_count).toBeUndefined();
+    expect(byId["00000004"]).toMatchObject({ canonical_cache: "hit", outcome: "ok" });
+    expect(byId["00000004"]!.chunk_count).toBeUndefined();
     await expectNoLeak(lines, snaps[0]!.generation);
   });
 
@@ -193,6 +198,92 @@ describe("serviceCanonicalDeps with READ_API_CANONICAL_DIAGNOSTICS", () => {
       canonical_detail: "chunk_digest_mismatch", canonical_detail_count: 1 });
     expect("error_code" in line).toBe(false); // error_code semantics are untouched
     expect("reason_codes" in line).toBe(false);
+    await expectNoLeak(lines);
+  });
+
+  /** A store endpoint whose manifest and chunk GETs can be delayed. */
+  function slowEndpoint(opts: { manifestMs?: number; chunkMs?: number }) {
+    return (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      const key = url.pathname.split("/").slice(2).map(decodeURIComponent).join("/");
+      const wait = key.endsWith(".zst") ? opts.chunkMs ?? 0 : opts.manifestMs ?? 0;
+      if (wait) await new Promise((r) => setTimeout(r, wait));
+      init?.signal?.throwIfAborted();
+      const object = await store.getObject(key as never).catch(() => undefined);
+      if (!object) return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
+      const body = new Uint8Array(await new Response(object.body).arrayBuffer());
+      return new Response(body, { headers: { "content-length": String(body.byteLength), etag: '"e"', "last-modified": new Date(0).toUTCString() } });
+    }) as typeof fetch;
+  }
+
+  test("a slow failure in the manifest phase reports that phase's time; later phases are absent, the read unfinished", async () => {
+    const lines: string[] = [];
+    const deps = (await serviceCanonicalDeps(cached, run, slowEndpoint({ manifestMs: 60 }), (l) => lines.push(l)))!;
+    rowsFor = () => [{ ...pointerRow, content_sha256: "0".repeat(64) }]; // the manifest then refuses as manifest_mismatch
+    await expect(deps.events.source(identity, signal())).rejects.toMatchObject({ reason: "manifest_mismatch" });
+    const line = parsed(lines)[0]!;
+    expect(line).toMatchObject({ canonical_cache: "built", outcome: "failed", canonical_reason: "manifest_mismatch", canonical_phase: "manifests", canonical_read_finished: false });
+    expect(line.canonical_manifest_ms as number).toBeGreaterThanOrEqual(50);
+    expect("canonical_chunk_ms" in line || "canonical_project_ms" in line).toBe(false);
+  });
+
+  test("a slow failing pointer lookup reports its time, as unserved", async () => {
+    const lines: string[] = [];
+    const slow = (async () => { await new Promise((r) => setTimeout(r, 40)); throw new Error("connection reset by org_diag"); }) as never;
+    const deps = (await serviceCanonicalDeps(cached, slow, endpoint(), (l) => lines.push(l)))!;
+    await expect(deps.events.source(identity, signal())).rejects.toThrow("connection reset");
+    const line = parsed(lines)[0]!;
+    expect(line).toMatchObject({ canonical_cache: "unserved", outcome: "failed", canonical_reason: "other" });
+    expect(line.canonical_pointer_ms as number).toBeGreaterThanOrEqual(30);
+    await expectNoLeak(lines);
+  });
+
+  test("a caller that aborts while the shared read goes on: its line says the read was unfinished; the retry is a hit", async () => {
+    const lines: string[] = [];
+    const deps = (await serviceCanonicalDeps({ ...cached, READ_API_CANONICAL_FETCH_CONCURRENCY: "1" }, run, slowEndpoint({ chunkMs: 20 }), (l) => lines.push(l)))!;
+    const caller = new AbortController();
+    const pending = deps.events.source(identity, caller.signal);
+    setTimeout(() => caller.abort(new Error("request deadline")), 30);
+    await expect(pending).rejects.toThrow("request deadline");
+    const aborted = parsed(lines)[0]!;
+    expect(aborted).toMatchObject({ canonical_cache: "built", outcome: "failed", canonical_read_finished: false });
+    expect(["manifests", "chunks"]).toContain(aborted.canonical_phase as string);
+    await new Promise((r) => setTimeout(r, 250)); // the shared read finishes on its own
+    await deps.events.source(identity, signal());
+    expect(parsed(lines)[1]).toMatchObject({ canonical_cache: "hit", outcome: "ok" });
+  });
+
+  test("a throwing sink changes nothing: a served read still returns, a failed read still throws its own error", async () => {
+    const boom = () => { throw new Error("sink down"); };
+    const deps = (await serviceCanonicalDeps(cached, run, endpoint(), boom))!;
+    expect((await deps.events.source(identity, signal())).exists).toBe(true);
+    rowsFor = () => [{ ...pointerRow, content_sha256: "1".repeat(64) }];
+    await expect(deps.events.source(identity, signal())).rejects.toMatchObject({ reason: "manifest_mismatch" });
+  });
+
+  test("through the real middleware: a caller's x-correlation-id never reaches the line; a server tag joins it to the request line", async () => {
+    const lines: string[] = [], requestLines: Record<string, unknown>[] = [];
+    const service = (await serviceCanonicalDeps(cached, run, endpoint(), (l) => lines.push(l)))!;
+    const deps: ReadApiDeps = {
+      verify: async () => ({ orgId: "org_diag", workspaceId: "ws_diag", userId: "user_diag", scopes: ["rth:read"] }),
+      adapter: { index: { backend: "opensearch", async query() { return { hits: [] }; } }, state: { async fromMs() { return 0; }, async record() {}, async partials() { return { sessions: [], overflow: false }; } } } as never,
+      liveness: { async erased() { return new Set(); }, async sessionStart() { return { pointers: 1, live: 1, createdAtMs: Date.parse(AT) }; }, async livePointerSessions(_o: string, _w: string, ids: string[]) { return new Set(ids); } } as never,
+      completeSinceMs: 0, selfhost: { login: async () => { throw Error("not used"); } }, directoryWorkspaces: "*",
+      canonicalEvents: service.events, sessionOpenCanonical: true,
+      log: (fields: Record<string, unknown>) => void requestLines.push(fields),
+    };
+    const res = await createReadApi(deps).request("/v1/sessions/sess_diag/events?workspace=ws_diag&source=claude", {
+      headers: { authorization: "Bearer synthetic", "x-correlation-id": "customer_name_jane_doe" },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Correlation-Id")).toBe("customer_name_jane_doe"); // response correlation unchanged
+    const [line] = parsed(lines);
+    expect(String(line!.canonical_request_tag)).toMatch(/^[0-9a-f]{8}$/u);
+    expect("correlation_id" in line!).toBe(false);
+    expect(lines.join("\n").includes("jane")).toBe(false);
+    const request = requestLines.find((l) => l.route === "/v1/sessions/:sessionId/events")!;
+    expect(request.correlation_id).toBe("customer_name_jane_doe"); // the request line keeps its existing correlation
+    expect(request.canonical_request_tag).toBe(line!.canonical_request_tag);
     await expectNoLeak(lines);
   });
 
