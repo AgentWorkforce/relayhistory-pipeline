@@ -27,7 +27,7 @@ one snapshot of 2,765 chunks takes about 20 s, above the 15 s deadline. An open 
 Also, the events route converts a snapshot's rows to event rows once per snapshot (a WeakMap), not once per page.
 
 The hosted Worker and Lambda are unchanged: they never call `serviceCanonicalDeps`. share-transcript is unchanged
-too: its ownership proof must see every stored record of its own read, so it never uses either cache.
+too: its proof must rest on its own reads of every pointer and object, so it never uses either cache.
 
 ## Decisions
 
@@ -43,7 +43,9 @@ recheck. Each request still reads its own pointers through the tenant-bound read
 boundary, before anything is served. A refused pointer set refuses exactly as before. The cache serves only the
 generation that the request's own pointers hash to, and the generation hashes the identity and every live pointer
 tuple. A new upload, an erasure, a delete or a pointer move changes the generation (or removes it), so a stale
-snapshot is never served. Per-request checks after the read (erasure tombstones, operator fences) still run on
+snapshot is never served. If the shared read itself finds a newer generation than its waiters' pointers named, the
+result is kept under the generation it found, and the waiters get a 503 `source_generation_changed`. Their retry
+reads its own pointers again and is served the newer snapshot. Per-request checks after the read (erasure tombstones, operator fences) still run on
 every request. A failed read is not cached. A request that finds no live pointer drops what the cache kept of that
 session. One behaviour differs from before: in the moment after a manifest or chunk object is deleted but before
 its pointer is tombstoned, a cached snapshot of that generation is still served, where a fresh read would have
@@ -59,8 +61,10 @@ before.
 SHA-256, and the manifest entry names its stored SHA-256. A body is kept only after its stored digest matched. A
 kept body still goes through every check a fetched one does (size, stored digest, bounded zstd, raw digest, UTF-8,
 record counts). The scrub marker and reader maximum are part of the cache key, so a kept body is returned only
-where the same object-metadata scrub check already passed. The only check given up for a kept body is noticing
-that its object was deleted while a manifest still lists it, which corrupts nothing.
+where the same object-metadata scrub check already passed. With `READER_MAX_RULESET` set, each chunk object's own
+scrub metadata is checked on every GET, which a kept body would skip, so the chunk cache is not used at all (no
+hits, nothing kept); the snapshot cache still is. The only check given up for a kept body is noticing that its
+object was deleted while a manifest still lists it, which corrupts nothing.
 
 **Generation key order.** `canonicalSourceGeneration` hashes the identity object as given, key order included, and
 each route builds it in its own order. Shared reads normalise to the events route's order, so its cursors keep
@@ -87,7 +91,8 @@ get under 2 s from per-request reads alone; that needs write-time work (compacti
 The snapshot budget is charged with each kept snapshot's raw scope bytes. In memory, a kept snapshot's rows take
 about 4 to 6 times that. The chart's default read API limit is 512Mi. One 65 MB-raw read peaks at about 600 to
 900 MB RSS with or without the cache, so a deployment that serves sessions this large must raise the pod limit
-whatever the cache settings. A starting point for a 2Gi pod: snapshot cache 128MiB, chunk cache 64MiB (stored,
+whatever the cache settings. Fetch concurrency also bounds the chunk bodies held at once (each capped at 16 MiB
+stored), so 64 suits sessions of many small chunks, not sessions of few large ones. A starting point for a 2Gi pod: snapshot cache 128MiB, chunk cache 64MiB (stored,
 compressed bytes), concurrency 64.
 
 ## Still open

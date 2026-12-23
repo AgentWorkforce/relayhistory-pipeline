@@ -52,7 +52,7 @@
  *                             only here, so never on the hosted Worker/Lambda, which keep 3000.
  *   READ_API_CANONICAL_FETCH_CONCURRENCY              canonical chunk bodies fetched in flight per manifest by the
  *                             reads above (canonical-projection.ts streamManifestRecords, canonical-transcript.ts;
- *                             bounded-prefetch.ts), a plain whole number in 1..16. Unset or empty: 1, the sequential
+ *                             bounded-prefetch.ts), a plain whole number in 1..64. Unset or empty: 1, the sequential
  *                             read (byte-identical). Every per-chunk check (byte cap, stored/raw digest, scrub marker,
  *                             record counts, scope bounds, abort) still runs in chunk order;
  *                             at most N bodies (each capped at its declared stored_bytes) are held at once. A session
@@ -71,7 +71,9 @@
  *                             generation. Unset or empty: every request reads on its own (byte-identical).
  *   READ_API_CANONICAL_CHUNK_CACHE_BYTES              stored chunk bodies kept by content address (ChunkBodies), same
  *                             syntax and range. Set: a new generation of a session fetches only its new chunks; every
- *                             per-chunk check still runs on a kept body. Unset or empty: every chunk is fetched.
+ *                             per-chunk check still runs on a kept body. Unset or empty: every chunk is fetched. Not
+ *                             used with READER_MAX_RULESET set (per-object scrub metadata is checked on every GET),
+ *                             nor by share-transcript.
  *   READ_API_CANONICAL_BUILD_DEADLINE_MS              the longest one shared read may run (with the snapshot cache
  *                             only), a whole number in 3000..300000; default 120000. Malformed or out of range fails
  *                             startup for all three, naming the variable (never clamped).
@@ -101,7 +103,7 @@
 import { readerMaxRuleset } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
 import { zstdDecompressSync } from "node:zlib";
 import { cachedProvider } from "../../packages/object-store/src/core.ts";
-import { CANONICAL_SCOPE_BYTES, CANONICAL_SCOPE_EVENTS, canonicalSnapshot, canonicalSourceGeneration, checkedCanonicalPointers, type CanonicalIdentity, type CanonicalDeps } from "./canonical.ts";
+import { CANONICAL_SCOPE_BYTES, CANONICAL_SCOPE_EVENTS, CanonicalReadError, canonicalSnapshot, canonicalSourceGeneration, checkedCanonicalPointers, type CanonicalIdentity, type CanonicalDeps } from "./canonical.ts";
 import { ChunkBodies, SharedSnapshots } from "./canonical-snapshot-cache.ts";
 import { canonicalTranscriptSnapshot, type CanonicalTranscript } from "./canonical-transcript.ts";
 import type { TenantRunner } from "./liveness.ts";
@@ -298,13 +300,16 @@ export async function serviceCanonicalDeps(
   const chunkBodies = caches.chunkBytes !== undefined ? new ChunkBodies(caches.chunkBytes) : undefined;
   type Source = CanonicalRows & { generation: string; exists: boolean };
   const snapshots = caches.snapshotBytes !== undefined
-    ? new SharedSnapshots<Source>({ maxBytes: caches.snapshotBytes, buildDeadlineMs: caches.buildDeadlineMs, maxBuilds: CANONICAL_SHARED_BUILDS_MAX })
+    ? new SharedSnapshots<Source>({ maxBytes: caches.snapshotBytes, buildDeadlineMs: caches.buildDeadlineMs, maxBuilds: CANONICAL_SHARED_BUILDS_MAX,
+      // The read found a newer generation than the request's own pointers named: a 503 retry, which reads them again.
+      superseded: () => new CanonicalReadError("source_generation_changed") })
     : undefined;
-  function deps(signal: AbortSignal): CanonicalDeps {
+  /** `cached: false` (share-transcript): no chunk body cache, so every object behind a public link is read by its own GET. */
+  function deps(signal: AbortSignal, cached = true): CanonicalDeps {
     // Every object read of this request is aborted at the route's deadline.
     const bounded: typeof fetch = (input, init) => fetcher(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
     const raw = buildLockerStore(env, { fetch: bounded, ...(credentials ? { credentials } : {}), ...(gcsToken ? { gcsToken } : {}) });
-    return { readerMaxRuleset: maximum, store: raw.store, provider: raw.provider, bucket: raw.bucket, prefix, pointers: checkedPointers, decompress, ...(pinLaggingPointer ? { pinLaggingPointer } : {}), ...(fetchConcurrency > 1 ? { fetchConcurrency } : {}), ...(chunkBodies ? { chunkBodies } : {}) };
+    return { readerMaxRuleset: maximum, store: raw.store, provider: raw.provider, bucket: raw.bucket, prefix, pointers: checkedPointers, decompress, ...(pinLaggingPointer ? { pinLaggingPointer } : {}), ...(fetchConcurrency > 1 ? { fetchConcurrency } : {}), ...(chunkBodies && cached ? { chunkBodies } : {}) };
   }
   // One view of the watched manifests for the whole process, so viewers of a session share its reads. Each read
   // carries its own deadline (SharedManifests), and no request's abort can end another viewer's.
@@ -345,7 +350,7 @@ export async function serviceCanonicalDeps(
     transcriptSource: (identity, signal) => canonicalTranscriptSnapshot(deps(signal), identity, signal),
     share: {
       source: (identity, proof, signal) => {
-        const bound = deps(signal);
+        const bound = deps(signal, false);
         const proven = async (id: CanonicalIdentity) => { const rows = await untilAborted(bound.pointers(id), signal); proof.pointers(rows); return rows; };
         // A public link must not make one pod hold what an operator allowed for signed-in reads: never above the default.
         return canonicalSnapshot({ ...bound, pointers: proven, admitParts: proof.parts }, identity, { ...scope, scopeBytes: Math.min(scope.scopeBytes, SELFHOST_CANONICAL_SCOPE_BYTES) });
@@ -356,7 +361,7 @@ export async function serviceCanonicalDeps(
     },
     ...(prefix.PIPELINE_KEY_PREFIX ? { shareFenced: async (key) => {
       const { shareFenced } = await import("./session-share-fence.ts");
-      return shareFenced(deps(AbortSignal.timeout(fenceMs)).store, prefix.PIPELINE_KEY_PREFIX!, key);
+      return shareFenced(deps(AbortSignal.timeout(fenceMs), false).store, prefix.PIPELINE_KEY_PREFIX!, key);
     } } : {}),
     events: { source, ...deadline },
     live: { tail: (identity, maxContent) => new LiveTail({ canonical: deps, manifests, originLabels: exactTrueFlag(env.MESSAGE_ORIGIN_LABELS_ENABLED) }, identity, maxContent), slots: new LiveSlots() },

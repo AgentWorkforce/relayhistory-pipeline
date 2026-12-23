@@ -64,11 +64,12 @@ export async function readChunkBody(
   /**
    * Self-host only (service-canonical.ts READ_API_CANONICAL_CHUNK_CACHE_BYTES): stored bodies by content address
    * (canonical-snapshot-cache.ts ChunkBodies). A kept body is returned instead of a GET; the caller still checks it
-   * exactly as a fetched one. A fetched body is kept only when its stored digest matches. Absent: unchanged.
+   * exactly as a fetched one. A fetched body is kept only when its stored digest matches. Absent, or with a reader
+   * maximum (each object's own scrub metadata is then checked on every GET, which a kept body would skip): unchanged.
    */
   cache?: { bodies: ChunkBodies; storedSha256: string },
 ): Promise<Uint8Array | null> {
-  const cacheKey = cache ? ChunkBodies.key(key, cache.storedSha256, marker, maximum) : undefined;
+  const cacheKey = cache && maximum === undefined ? ChunkBodies.key(key, cache.storedSha256, marker, maximum) : undefined;
   const kept = cacheKey !== undefined ? cache!.bodies.get(cacheKey) : undefined;
   if (kept && kept.byteLength <= limit) {
     stop.throwIfAborted();

@@ -84,7 +84,7 @@ export interface CanonicalDeps {
    */
   pinLaggingPointer?: boolean;
   /**
-   * Self-host only (serviceCanonicalDeps, READ_API_CANONICAL_FETCH_CONCURRENCY, 1..16):
+   * Self-host only (serviceCanonicalDeps, READ_API_CANONICAL_FETCH_CONCURRENCY, 1..64):
    * chunk bodies prefetched in flight per manifest (bounded-prefetch.ts), consumed and
    * checked strictly in order. Unset (every hosted Worker/Lambda caller): 1, the
    * sequential read, exactly as before.

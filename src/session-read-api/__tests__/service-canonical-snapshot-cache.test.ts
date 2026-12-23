@@ -160,6 +160,42 @@ describe("serviceCanonicalDeps with the shared snapshot and chunk caches", () =>
     await expect(deps.events.source(events, signal())).rejects.toBeInstanceOf(CanonicalReadError);
   });
 
+  test("a shared read that finds a newer generation than the request's pointers named refuses it (retry), then serves the retry", async () => {
+    const { state, fetcher } = endpoint();
+    const deps = (await serviceCanonicalDeps(caches, run, fetcher))!;
+    const older = { ...pointerRow };
+    await addChunk(CHUNKS);
+    await publish(2);
+    // The request's own pointer read still sees revision 1; the read it starts sees revision 2.
+    let calls = 0;
+    rowsFor = () => (++calls === 1 ? [older] : [pointerRow]);
+    await expect(deps.events.source(events, signal())).rejects.toMatchObject({ reason: "source_generation_changed" });
+    state.chunks = 0;
+    const retry = await deps.events.source(events, signal());
+    expect(eventRows(retry)).toHaveLength(CHUNKS + 1);
+    expect(state.chunks).toBe(0);
+  });
+
+  test("share-transcript never reads through the chunk cache: a warmed body does not stand in for a deleted object", async () => {
+    const { fetcher } = endpoint();
+    const deps = (await serviceCanonicalDeps({ ...env, READ_API_CANONICAL_CHUNK_CACHE_BYTES: "64MiB" }, run, fetcher))!;
+    await deps.events.source(events, signal());
+    await store.delete(rawChunkKey(location, 5, chunks[5]!.start_offset, chunks[5]!.sha256, "ndjson"));
+    // An ordinary read is served the kept bodies...
+    expect(eventRows(await deps.events.source(events, signal()))).toHaveLength(CHUNKS);
+    // ...share-transcript reads every object itself, and refuses.
+    const proof = { pointers: () => {}, parts: () => {} };
+    await expect(deps.share.source(events, proof as never, signal())).rejects.toMatchObject({ code: "chunk_missing" });
+  });
+
+  test("with READER_MAX_RULESET set every chunk object is fetched and its metadata checked on every read (no chunk cache)", async () => {
+    const { state, fetcher } = endpoint();
+    const deps = (await serviceCanonicalDeps({ ...env, READER_MAX_RULESET: "10", READ_API_CANONICAL_CHUNK_CACHE_BYTES: "64MiB" }, run, fetcher))!;
+    await deps.events.source(events, signal());
+    await deps.events.source(events, signal());
+    expect(state.chunks).toBe(2 * CHUNKS);
+  });
+
   test("a request that gives up at its deadline does not stop the shared read: the retry is served from it", async () => {
     const { state, fetcher } = endpoint(5);
     const deps = (await serviceCanonicalDeps(caches, run, fetcher))!;

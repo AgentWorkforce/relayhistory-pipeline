@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { ChunkBodies, SharedSnapshots } from "../canonical-snapshot-cache.ts";
 
 const never = () => new AbortController().signal;
-const options = { maxBytes: 100, buildDeadlineMs: 60_000, maxBuilds: 4 };
+const options = { maxBytes: 100, buildDeadlineMs: 60_000, maxBuilds: 4, superseded: () => new Error("superseded") };
 function deferred<T>() {
   let resolve!: (v: T) => void, reject!: (e: unknown) => void;
   const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
@@ -11,6 +11,20 @@ function deferred<T>() {
 }
 
 describe("SharedSnapshots", () => {
+  test("a failed shared read rejects its waiters and leaves no unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const listen = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", listen);
+    try {
+      const cache = new SharedSnapshots<string>(options);
+      const build = async () => { await new Promise((r) => setTimeout(r, 1)); throw new Error("read failed"); };
+      const settled = await Promise.allSettled([cache.get("s", "s@g1", build, never()), cache.get("s", "s@g1", build, never())]);
+      expect(settled.map((r) => r.status === "rejected" && (r.reason as Error).message)).toEqual(["read failed", "read failed"]);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(unhandled).toEqual([]);
+    } finally { process.off("unhandledRejection", listen); }
+  });
+
   test("concurrent callers of one key share one build; a later caller is served the kept value", async () => {
     const cache = new SharedSnapshots<string>(options);
     let builds = 0;
@@ -65,10 +79,17 @@ describe("SharedSnapshots", () => {
     expect(cache.stats).toEqual({ entries: 1, bytes: 10, running: 0 });
   });
 
-  test("a read that observed a newer generation is kept under that generation", async () => {
+  test("a read that observed a newer generation is kept under it, and its waiters are refused, not handed it", async () => {
     const cache = new SharedSnapshots<string>(options);
-    expect(await cache.get("s", "s@g1", async () => ({ value: "g2", cost: 1, key: "s@g2" }), never())).toBe("g2");
+    const gate = deferred<void>();
+    const build = async () => { await gate.promise; return { value: "g2", cost: 1, key: "s@g2" }; };
+    const both = Promise.allSettled([cache.get("s", "s@g1", build, never()), cache.get("s", "s@g1", build, never())]);
+    gate.resolve();
+    expect((await both).map((r) => r.status === "rejected" && (r.reason as Error).message)).toEqual(["superseded", "superseded"]);
     expect(await cache.get("s", "s@g2", async () => { throw new Error("must not rebuild"); }, never())).toBe("g2");
+    // Unshared (past maxBuilds) as well.
+    const one = new SharedSnapshots<string>({ ...options, maxBuilds: 0 });
+    await expect(one.get("s", "s@g1", async () => ({ value: "g2", cost: 1, key: "s@g2" }), never())).rejects.toThrow("superseded");
   });
 
   test("least recently used is evicted past the byte budget; a value over the whole budget is served, not kept", async () => {

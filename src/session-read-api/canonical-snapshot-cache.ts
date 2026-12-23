@@ -15,7 +15,9 @@
  *   stored and raw digest, scrub markers, record counts, scope bounds, the fold and the directory metadata, and its
  *   own before/after pointer recheck). A request is served a cached snapshot only when its own tenant-bound pointer
  *   read (the authorization boundary) yields the same source generation, which hashes the identity and every live
- *   pointer tuple (manifest key, revision, raw-chain digest, machine, user, bucket, provider, format). A new upload,
+ *   pointer tuple (manifest key, revision, raw-chain digest, machine, user, bucket, provider, format); a read that
+ *   finds a different generation than its waiters asked for is kept under the one it found, and its waiters get
+ *   `superseded` (a retry, which reads its own pointers again) instead of a value they did not authorize. A new upload,
  *   an erasure or a pointer move changes the generation, so it is never served stale; per-request checks after the
  *   read (erasure tombstones, operator fences) still run on every request. A failed read is never cached.
  *
@@ -24,10 +26,12 @@
  *   its stored digest matched; every read of a kept body still runs the reader's own checks on it (stored size and
  *   digest, bounded zstd, raw digest, UTF-8, record counts). What it saves is the GET: the next generation of a live
  *   session fetches only its new chunks. The scrub marker and reader maximum are part of the cache key, so a kept
- *   body is only returned where the same object-metadata scrub check already passed.
+ *   body is only returned where the same object-metadata scrub check already passed. With a reader maximum
+ *   (READER_MAX_RULESET) set, each chunk object's own scrub metadata is checked on every read, so the cache is not
+ *   used at all there (bounded-prefetch.ts readChunkBody).
  *
  * Both are bounded by bytes and evict least recently used first. Neither is used by the hosted Worker or Lambda,
- * nor by share-transcript (its ownership proof must see every stored record of its own read).
+ * nor by share-transcript (its proof must rest on its own reads of every pointer and object).
  */
 
 /** A finished, cacheable read: its value and what it is charged against the byte budget. */
@@ -46,6 +50,11 @@ export interface SharedSnapshotsOptions {
   buildDeadlineMs: number;
   /** Reads running at once; past it a request reads on its own, unshared, under its own signal (as before). */
   maxBuilds: number;
+  /**
+   * The error the waiters of `key` get when the read found a different generation (Built.key): the value is kept under
+   * the generation it is, and nobody whose own pointer read authorized only `key` is handed it.
+   */
+  superseded: () => Error;
 }
 
 type Entry<T> = { value: T; cost: number; group: string };
@@ -56,7 +65,9 @@ function until<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const stop = () => reject(signal.reason ?? new Error("aborted"));
     signal.addEventListener("abort", stop, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+    // Both handlers settle this promise; no `.finally` chain, which would re-reject with nobody listening.
+    const done = () => signal.removeEventListener("abort", stop);
+    work.then((value) => { done(); resolve(value); }, (error) => { done(); reject(error); });
   });
 }
 
@@ -88,7 +99,10 @@ export class SharedSnapshots<T> {
     const running = this.#running.get(key);
     if (running) return until(running, signal);
     if (this.#running.size >= this.options.maxBuilds)
-      return build(signal).then((built) => built.value);
+      return build(signal).then((built) => {
+        if (built.key !== undefined && built.key !== key) throw this.options.superseded();
+        return built.value;
+      });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("canonical snapshot build deadline")), this.options.buildDeadlineMs);
     timer.unref?.();
@@ -96,6 +110,7 @@ export class SharedSnapshots<T> {
       try {
         const built = await build(controller.signal);
         this.#keep(group, built.key ?? key, built);
+        if (built.key !== undefined && built.key !== key) throw this.options.superseded();
         return built.value;
       } finally {
         clearTimeout(timer);
