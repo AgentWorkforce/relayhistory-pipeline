@@ -139,7 +139,9 @@ describe("20261206213000 session claim analysis coverage", () => {
     const rollbackDb = await migrated();
     try {
       // Full-tree sequence: bootstrap activation, evidence catch-up and hosted evidence are newest, then GC defer.
-      // 20261222010000 (operator erase transition reclassify) is the tip: its down comes off first, then 20261216060000 (share check).
+      // 20261223120000 (session.created.v1) is the tip: its down comes off first, then 20261222010000 (operator erase transition reclassify).
+      await rollbackDb.exec(sqlFile("supabase/rollbacks/20261223120000_session_created_v1.down.sql"));
+      // 20261222010000 (operator erase transition reclassify) comes off next, then 20261216060000 (share check).
       await rollbackDb.exec(sqlFile("supabase/rollbacks/20261222010000_operator_erase_transition_reclassify.down.sql"));
       await rollbackDb.exec(sqlFile("supabase/rollbacks/20261216060000_session_share_check.down.sql"));
       // 20261211001000 (owner session erase) comes off next.

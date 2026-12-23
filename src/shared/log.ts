@@ -161,6 +161,10 @@ export const ALLOWED_LOG_FIELDS = new Set([
   // "New sessions only" per session (src/session-ingest/capture-policy-hold.ts): the upload check mode
   // (CAPTURE_POLICY_MODE_VALUES) and, per batch, the sessions withheld and held (bounded counts).
   "capture_policy_mode", "capture_policy_withheld", "capture_policy_held",
+  // The session.created.v1 sender's settle_refused line (session-ingest/session-created-v1.ts): what Control was
+  // asked or answered for that intent (SESSION_CREATED_ATTEMPTED_VALUES, a closed set) and whether it was POSTed
+  // at all (BOOLEAN_FIELDS). Never an event id, lease token, body or Control's text.
+  "attempted", "sent",
 ]);
 
 /**
@@ -237,6 +241,11 @@ export const REGEN_SYSTEM_VALUES: ReadonlySet<string> = new Set(["bob_costas", "
 /** `summary_path` / `upload_ts_source` on Bob Costas's "summary first ready" line (handler.ts SummaryPath, UploadTsSource). */
 export const SUMMARY_PATH_VALUES: ReadonlySet<string> = new Set(["dedicated", "shared_sibling"]);
 export const UPLOAD_TS_SOURCE_VALUES: ReadonlySet<string> = new Set(["manifest_updated_at", "none"]);
+/**
+ * `attempted` on the session.created.v1 settle_refused line: the send's outcome (session-created-v1.ts SendOutcome)
+ * or `paused` (put back unsent during a refused-credential pause). Pinned equal in session-created-v1.test.ts.
+ */
+export const SESSION_CREATED_ATTEMPTED_VALUES: ReadonlySet<string> = new Set(["delivered", "retry", "quarantined", "tombstoned", "exhausted", "paused"]);
 /** `queue_origin` mirrors session-pipeline s3-events.ts QueueOrigin (pinned equal in log.test.ts). */
 export const QUEUE_ORIGIN_VALUES: ReadonlySet<string> = new Set(["s3", "requeue", "sweep"]);
 /** capture-policy-hold.ts CapturePolicyMode (RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS). */
@@ -250,7 +259,7 @@ const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["db_error_detail", DB_ERROR_DETAIL_VALUES], ["db_client_phase", DB_CLIENT_PHASE_VALUES],
   ["lock_retry_outcome", LOCK_RETRY_OUTCOME_VALUES], ["queue_origin", QUEUE_ORIGIN_VALUES],
   ["summary_path", SUMMARY_PATH_VALUES], ["upload_ts_source", UPLOAD_TS_SOURCE_VALUES],
-  ["capture_policy_mode", CAPTURE_POLICY_MODE_VALUES], ["error_step", ERROR_STEP_VALUES],
+  ["capture_policy_mode", CAPTURE_POLICY_MODE_VALUES], ["error_step", ERROR_STEP_VALUES], ["attempted", SESSION_CREATED_ATTEMPTED_VALUES],
 ]);
 /** Shaped fields: emitted only when the string matches its pattern AND the scrubber leaves it unchanged (else
  * dropped). `client_version` is a release version (client-agent.ts CLIENT_VERSION, pinned equal in
@@ -260,7 +269,7 @@ export const LOG_TAG_SHAPE = /^[0-9a-f]{8}$/;
 /** `error_frame`: a function name only (db-error-class.ts FRAME_NAME, pinned equal); never a path, line or text. */
 export const FRAME_NAME_SHAPE = /^(?=.{1,64}$)[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,3}$/;
 /** Boolean fields: emitted only when the value is `true` or `false` (else dropped), so they can never carry text or an id. */
-export const BOOLEAN_FIELDS: ReadonlySet<string> = new Set(["same_origin"]);
+export const BOOLEAN_FIELDS: ReadonlySet<string> = new Set(["same_origin", "sent"]);
 const SHAPED_FIELDS: ReadonlyMap<string, RegExp> = new Map([["client_version", CLIENT_VERSION_SHAPE], ["receipt_tag", LOG_TAG_SHAPE], ["attempt_tag", LOG_TAG_SHAPE], ["error_frame", FRAME_NAME_SHAPE]]);
 
 /**

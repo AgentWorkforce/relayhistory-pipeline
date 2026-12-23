@@ -570,6 +570,10 @@
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
+    "sessions.ingest_commit_batch_session_created_v1(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_commit_buffered_batch(jsonb)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
@@ -1870,6 +1874,114 @@
       "<owner>:EXECUTE"
     ],
     "sessions.session_briefs_provenance()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_aliased(text,text,text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_batch_keys(text,text,text,jsonb,jsonb)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_claim(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.session_created_v1_clear_erased(uuid,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_contested(text,text,text,text,text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_cutover(integer)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_digests(jsonb)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_erase_deselected()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_erase_fenced()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_erase_matching(text,text,text,text,text,timestamp with time zone)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_erase_reset()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_erase_user()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_erased(text,text,text,text,text,timestamp with time zone)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_hmac(text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_id_digest(text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_indexed(text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_intent_guard()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_key_digest(text,text,text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_live(text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_live_start(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.session_created_v1_mark(jsonb)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_observe(jsonb,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_origin_digest(text,text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_prepare(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.session_created_v1_public_reason(text,integer)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_record_claim()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_record_deleted()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_record_seen()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_s3_pending(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.session_created_v1_s3_resolve(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.session_created_v1_settle(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.session_created_v1_suppress(uuid,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_user_digest(text,text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_created_v1_witness(xid8)": [
       "<owner>:EXECUTE"
     ],
     "sessions.session_desktop_catalog_mark_parents()": [

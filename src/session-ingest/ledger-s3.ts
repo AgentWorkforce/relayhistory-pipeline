@@ -549,6 +549,28 @@ async function readDoc<T>(store: ObjectStore, key: string, valid: (v: unknown) =
   return { doc: value, version };
 }
 
+/**
+ * session.created.v1's S3 witness (session-created-v1.ts resolveS3Witnesses): the batch record's state and claim token,
+ * and the LastModified of the very version that was read (one GET, never a separate HEAD). null: no record. An
+ * unreadable record is a LedgerUnavailableError (a retry), never a void.
+ */
+export async function readBatchWitness(store: ObjectStore, key: string): Promise<{ state: "pending" | "committed"; claimToken: string | null; lastModified: Date } | null> {
+  let raw: Uint8Array, lastModified: Date;
+  try {
+    const got = await store.getObject(objectKey(key));
+    lastModified = got.meta.lastModified;
+    raw = await readAll(got.body);
+  } catch (error) {
+    if (isObjectStoreError(error, "not_found")) return null;
+    throw storeFailure(error);
+  }
+  let value: unknown;
+  try { value = JSON.parse(decoder.decode(raw)); } catch { throw new LedgerUnavailableError("ledger_batch_record_invalid"); }
+  if (!validBatch(value) || !(lastModified instanceof Date) || !Number.isFinite(lastModified.getTime()) || lastModified.getTime() <= 0)
+    throw new LedgerUnavailableError("ledger_batch_record_invalid");
+  return { state: value.state, claimToken: value.claimToken, lastModified };
+}
+
 /** Create-only (no version) or compare-and-swap. false: lost the race (re-read and retry). */
 async function casPut(store: ObjectStore, key: string, doc: unknown, version: ObjectVersion | undefined): Promise<boolean> {
   try {
@@ -690,10 +712,29 @@ export interface S3LedgerOptions {
    * and its deliver deps take no slot).
    */
   tenantLimiter?: TenantLimiter;
+  /**
+   * session.created.v1 (session-created-v1.ts s3Prepare; docs/design/session-created-v1.md, "S3 ledger"): awaited by
+   * every commit that reaches its batch record's pending -> committed CAS, after the fence checks and the index
+   * merge and right before the CAS, which is the S3 path's commit point. A throw fails the commit (a retry), so no
+   * batch commits without its prepare. `batchKey` is the batch record's object key (the sender reads it back to
+   * witness the CAS); `sessions` every pair the batch names; `stored` those this commit stores (not fenced). Unset:
+   * nothing extra, byte-identical to before.
+   */
+  beforeCommit?: (info: S3CommitInfo) => Promise<void>;
   nowMs?: () => number;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
   newToken?: () => string;
+}
+
+/** What an S3 commit tells `beforeCommit` (S3LedgerOptions). */
+export interface S3CommitInfo {
+  tenant: LedgerTenant;
+  originId: string;
+  batchKey: string;
+  claimToken: string;
+  sessions: [string, string][];
+  stored: [string, string][];
 }
 
 const PARALLEL = 6;
@@ -1252,12 +1293,20 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
             return fenceEpoch(next, input.originId, k) !== fenceEpoch(fence, input.originId, k) || isDeletedForAdmission(next, input.originId, s, id) !== isDeletedForAdmission(fence, input.originId, s, id);
           })) { await backoff(attempt); continue; }
         }
-        // (d) The claim; committed at once when nothing needs writing (replay_fast).
-        const token = judged.fast ? null : newToken();
+        // (d) The claim; committed at once when nothing needs writing (replay_fast). With session.created.v1 on
+        // (beforeCommit), a fast commit is still a commit: it takes a real token and runs the prepare before its CAS,
+        // so a retry after a failed or lost prepare (whose records an earlier attempt already merged) can never
+        // commit the batch unprepared, and the sender can witness this very CAS.
+        const prepareFast = judged.fast && opts.beforeCommit !== undefined;
+        const token = judged.fast && !prepareFast ? null : newToken();
         const epochs: Record<string, number> = {};
         for (const [s, id] of pairs) { const k = sessionKeyHash(s, id); epochs[k] = fenceEpoch(fence, input.originId, k); }
         const doc: BatchDoc = { v: 1, originId: input.originId, batchId: input.batchId, digest: input.batchDigest, receiptId: input.receiptId,
           state: judged.fast ? "committed" : "pending", claimToken: token, fenceVersion: fence.version, fenceInstance: instanceOf(read), resets: fence.resets, epochs };
+        if (prepareFast)
+          await opts.beforeCommit!({ tenant: input.tenant, originId: input.originId, batchKey, claimToken: token!,
+            sessions: pairs.map(([s, id]) => [s, id] as [string, string]),
+            stored: batchPairs([], input.records.filter((r) => r.sessionId !== null && !judged.deletedSet.has(pairId(r.source, r.sessionId)))) });
         // A lost create or CAS is a concurrent claim of this batch id: answer as a retry would.
         if (!(await casPut(store, batchKey, doc, stored?.version))) { await backoff(attempt); continue; }
         const base = { deleted: judged.deleted, stale: judged.stale, resets: fence.resets };
@@ -1340,6 +1389,11 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       // A fenced session the fence no longer deletes (re-enabled since the claim): SQL's invalidated.
       const fenced = first.fenced;
       if (fenced.some(([s, id]) => !first.deleted.has(pairId(s, id)))) throw new LedgerUnavailableError("ledger_attempt_superseded");
+      // session.created.v1: the prepare, right before the commit point (S3LedgerOptions.beforeCommit).
+      if (opts.beforeCommit)
+        await opts.beforeCommit({ tenant: input.tenant, originId: input.originId, batchKey, claimToken: input.claimToken,
+          sessions: pairs.map(([s, id]) => [s, id] as [string, string]),
+          stored: batchPairs([], input.records.filter((r) => r.sessionId !== null && !firstSet.has(pairId(r.source, r.sessionId)))) });
       // 3. pending -> committed.
       if (!(await casPut(store, batchKey, { ...snapshot, state: "committed" }, stored.version))) {
         const now = await readDoc(store, batchKey, validBatch, "ledger_batch_record_invalid");

@@ -17,6 +17,7 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_claim_batch(jsonb)',
  'sessions.ingest_claim_buffered_batch(jsonb)',
  'sessions.ingest_commit_batch(jsonb)',
+ 'sessions.ingest_commit_batch_session_created_v1(jsonb)',
  'sessions.ingest_commit_buffered_batch(jsonb)',
  'sessions.ingest_commit_revisions(jsonb)',
  'sessions.ingest_fanout_fence(jsonb)',
@@ -97,6 +98,12 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.operator_erase_worker_history_v1()',
  'sessions.relayfacts_evidence_erase_session_azure_v1(text,text,text,text,uuid,text,text)',
  'sessions.relayfacts_evidence_erase_session_v1(text,text,text,text,uuid)',
+ 'sessions.session_created_v1_claim(jsonb)',
+ 'sessions.session_created_v1_live_start(jsonb)',
+ 'sessions.session_created_v1_prepare(jsonb)',
+ 'sessions.session_created_v1_s3_pending(jsonb)',
+ 'sessions.session_created_v1_s3_resolve(jsonb)',
+ 'sessions.session_created_v1_settle(jsonb)',
  'sessions.session_history_capture(jsonb)',
  'sessions.session_history_large_job(jsonb)',
  'sessions.session_history_mask_page(jsonb)',
@@ -161,6 +168,12 @@ BEGIN
  -- required exactly while that table is installed, never before it or after it.
  IF to_regclass('sessions.session_erasure_owner_bindings') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_owner\_erase\_%');
+ END IF;
+ -- The session.created.v1 entries arrive with their outbox (20261223120000) and leave with its guarded rollback:
+ -- required exactly while that table is installed.
+ IF to_regclass('sessions.session_created_v1_intents') IS NULL THEN
+  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.session\_created\_v1\_%'
+   AND fn <> 'sessions.ingest_commit_batch_session_created_v1(jsonb)');
  END IF;
  SELECT array_agg(to_regprocedure(fn)::oid) INTO v_oids FROM unnest(v_allowed) fn;
  IF cardinality(v_oids)<>cardinality(v_allowed) OR array_position(v_oids,NULL) IS NOT NULL

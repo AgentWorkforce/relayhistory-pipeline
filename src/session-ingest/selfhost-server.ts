@@ -109,6 +109,8 @@ import { SELFHOST_INGEST_ROLE, defaultAsyncMaxPerOrg, selfhostIngestConfig, self
 import { LogStreams } from "./ledger-log-admit.ts";
 import { LogMaterializer } from "./ledger-log-materialize.ts";
 import { eraseSupersededLogPayloads } from "./ledger-log-erase.ts";
+import { LIVE_START_MAX_BYTES, parseLiveStart, SESSION_CREATED_LIVE_START_PATH, selfhostSessionCreatedV1, type LiveStartRequest, type SessionCreatedV1Seams } from "./session-created-v1.ts";
+import type { S3CommitInfo } from "./ledger-s3.ts";
 
 /** DeliverDeps without tenant slots (the log materializer is off the request path and serial per stream). */
 function withoutSlots(d: DeliverDeps): DeliverDeps {
@@ -147,6 +149,27 @@ export const SELFHOST_ADMISSION_STATUS_PATH = "/v1/delivery/admission";
 export const SELFHOST_REFRESH_PATH = "/v1/auth/token/refresh";
 /** A refresh body is one small JSON object. Past this it is not read, and the connection closes after the answer. */
 const REFRESH_DRAIN_BYTES = 8 * 1024;
+
+/**
+ * A small JSON body, at most `max` bytes (declared or streamed): undefined when larger, not JSON, or not UTF-8. A body
+ * cut off at the cap is left unread (the caller closes the connection).
+ */
+async function readSmallJson(req: IncomingMessage, max: number): Promise<unknown> {
+  const declared = req.headers["content-length"] === undefined ? undefined : Number(req.headers["content-length"]);
+  if (declared !== undefined && !(declared <= max)) return undefined;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > max) return undefined;
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+  } catch {
+    return undefined;
+  }
+}
 
 /** Discards a small declared body, so the client finishes sending and can read the answer rather than a reset. */
 async function drainSmallBody(req: IncomingMessage): Promise<void> {
@@ -201,6 +224,8 @@ export interface SelfhostIngestRuntime {
   admissionMode?: "sync" | "async" | "drain";
   /** SELFHOST_INGEST_ADMISSION=async|drain only: the consumer's status (for the probes). */
   admission?: () => SelfhostAdmissionStatus;
+  /** SESSION_CREATED_V1_ENABLED=true only: POST /v1/delivery/live-start (session-created-v1.ts). */
+  liveStart?: (tenant: LedgerTenant, request: LiveStartRequest) => Promise<void>;
 }
 
 export interface RuntimeParts {
@@ -233,6 +258,8 @@ export interface RuntimeParts {
 /** Test seams for the async consumer; production passes none. */
 export interface SelfhostRuntimeOptions {
   nowMs?: () => number;
+  /** Tests: the session.created.v1 producer's env, fetch and loop (session-created-v1.ts). */
+  sessionCreatedV1?: SessionCreatedV1Seams;
   /** false: build the consumer but do not start its scan loop (a test drives scan() / settle()). */
   startConsumer?: boolean;
   onConsumer?: (consumer: SelfhostAdmissionConsumer) => void;
@@ -253,7 +280,7 @@ export interface SelfhostRuntimeOptions {
  * do. The SQL ledger is built lazily, so only a control reaches SQL.
  */
 export function selfhostS3Ledger(keyRoot: string, parts: Pick<RuntimeParts, "run" | "store" | "ledgerHome">, limiter?: TenantLimiter,
-  opts: { logModeGuard?: boolean; logErase?: boolean; logger?: Pick<typeof log, "error"> } = {}): Ledger {
+  opts: { logModeGuard?: boolean; logErase?: boolean; logger?: Pick<typeof log, "error">; beforeCommit?: (info: S3CommitInfo) => Promise<void> } = {}): Ledger {
   // A failed reset erase is an error line (route ingest.ledger_log_erase, outcome ledger_log_erase_failed): the reset
   // answers 503 and stays in flight until it is retried and the erase succeeds (docs/design/s3-ledger-log-commit.md).
   const eraseLog = (fields: Record<string, unknown>) => (opts.logger ?? log).error("ledger log erase failed", fields);
@@ -267,6 +294,8 @@ export function selfhostS3Ledger(keyRoot: string, parts: Pick<RuntimeParts, "run
     // INGEST_LEDGER_LOG_COMMIT=on: legacy claims and commits refuse a stream in log mode (its log is the only writer).
     s3Ledger(parts.store, keyRoot, { acceptanceMode: "canonical", fenceAuthority: "required", claimCompletesResets: false, parallel: serverLedgerParallel(process.env), ...(limiter ? { tenantLimiter: limiter } : {}),
       ...(guard ? { logModeGuard: true } : {}), ...(parts.ledgerHome ? { ledgerHome: parts.ledgerHome } : {}),
+      // SESSION_CREATED_V1_ENABLED=true: the session.created.v1 prepare, right before each batch record's CAS.
+      ...(opts.beforeCommit ? { beforeCommit: opts.beforeCommit } : {}),
       // INGEST_LEDGER_LOG_ERASE=on: a reset deletes the log payloads it superseded before it completes or answers
       // (ledger-log-erase.ts). The log lives in this ledger's (routed) store, as LogStreams writes it.
       ...(opts.logErase ? { resetLogErase: (tenant: LedgerTenant, resets: number) => eraseSupersededLogPayloads(parts.store, keyRoot, tenant, resets, { log: eraseLog }) } : {}) }),
@@ -309,7 +338,16 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
   if (eraseFence && logCommit) throw new Error("96bulls: INGEST_S3_ERASE_FENCE=on refuses INGEST_LEDGER_LOG_COMMIT=on");
   // INGEST_LEDGER_LOG_ERASE=on (parsed at config, refused there without s3 + log commit): refused again here.
   if (settings.ledgerLogErase && !logCommit) throw new Error("96bulls: INGEST_LEDGER_LOG_ERASE=on needs INGEST_LEDGER=s3 and INGEST_LEDGER_LOG_COMMIT=on");
-  const ledger: Ledger = s3 ? selfhostS3Ledger(settings.keyRoot, parts, tenantLimit ? tenantLimiter() : undefined, { logModeGuard: logCommit, logErase: settings.ledgerLogErase === true, logger: options.log ?? log }) : sqlLedger(parts.run, { acceptanceMode: "canonical", selfhostSelectionErase: sessionSelection });
+  // SESSION_CREATED_V1_ENABLED=true (session-created-v1.ts, default off): the SQL ledger's commits mint the
+  // session.created.v1 intents in their own transaction; the S3 ledger's commits prepare them right before the batch
+  // record's CAS, and the sender witnesses that CAS from the store. An outbox sender delivers them, and
+  // POST /v1/delivery/live-start records the live starts that alone make a commit live. Every admission path below
+  // commits through this one ledger. Off: undefined, and every commit is exactly as before.
+  const sessionCreated = selfhostSessionCreatedV1(process.env, { run: parts.run, ...(s3 ? { store: parts.store } : {}), log: options.log ?? log, ...(options.sessionCreatedV1 ? { seams: options.sessionCreatedV1 } : {}) });
+  const beforeCommit = s3 && sessionCreated ? { beforeCommit: sessionCreated.s3Prepare } : {};
+  const ledger: Ledger = s3 ? selfhostS3Ledger(settings.keyRoot, parts, tenantLimit ? tenantLimiter() : undefined, { logModeGuard: logCommit, logErase: settings.ledgerLogErase === true, logger: options.log ?? log, ...beforeCommit }) : sqlLedger(parts.run, { acceptanceMode: "canonical", selfhostSelectionErase: sessionSelection, ...(sessionCreated ? { sessionCreated: sessionCreated.commit } : {}) });
+  // The sender stops (its pass in flight finished) before the parts close.
+  const closeBase = sessionCreated ? async () => { await sessionCreated.close(); await parts.close(); } : parts.close;
   // INGEST_SEAL_WORKERS (seal-pool.ts, default 0): the raw-chunk seal on worker threads, same bytes.
   // Off: {}, so the routed spread below stands as today. On: the pool's sealer overrides it (TS engine only).
   const { sealPool, ...sealerDeps } = sealPoolDeps(process.env);
@@ -322,9 +360,9 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
       clearInterval(sealPoolTimer);
       log.info("seal pool stopped", sealPoolLogFields(sealPool));
       await sealPool.close();
-      await parts.close();
+      await closeBase();
     }
-    : parts.close;
+    : closeBase;
   const deliver: DeliverDeps = {
     ledger,
     // Every admission mode delivers through these deps, so the indexer hears of each stored session at once.
@@ -366,19 +404,21 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
     ? { enforcement: settings.uploadConsent, store: sqlUploadConsentStore(parts.run), ...(options.nowMs ? { nowMs: options.nowMs } : {}) }
     : undefined;
   const uploadConsent = uploadConsentConfig ? { uploadConsent: uploadConsentConfig } : {};
-  const routes: Readonly<Record<string, "GET" | "POST">> = sessionSelection || settings.heartbeatAccept === true || uploadConsentConfig
+  const routes: Readonly<Record<string, "GET" | "POST">> = sessionSelection || settings.heartbeatAccept === true || uploadConsentConfig || sessionCreated
     ? Object.freeze({
       ...SELFHOST_INGEST_ROUTES,
       ...(sessionSelection ? { [SELFHOST_SESSION_SELECTION_PATH]: "POST" as const } : {}),
       ...(settings.heartbeatAccept === true ? { [SELFHOST_HEARTBEAT_PATH]: "POST" as const } : {}),
       ...(uploadConsentConfig ? { [UPLOAD_CONSENT_PATH]: "POST" as const } : {}),
+      ...(sessionCreated ? { [SESSION_CREATED_LIVE_START_PATH]: "POST" as const } : {}),
     })
     : SELFHOST_INGEST_ROUTES;
+  const liveStart = sessionCreated ? { liveStart: sessionCreated.liveStart } : {};
   const admission = settings.admission;
   if (!admission) {
     // SELFHOST_INGEST_ADMISSION=sync (the default): exactly the app this file always built.
     const app = withSelfhostCapabilities(createIngestApp({ identify, deliver, log: (fields) => log.info("session ingest", fields), ...sessionErase, ...analytics, ...capturePolicyUploads, ...uploadConsent }));
-    return { app, routes, verify: parts.verify, bind: (request, identity) => void verified.set(request, identity), ready: parts.ready, close: closeParts, admissionMode: "sync" };
+    return { app, routes, verify: parts.verify, bind: (request, identity) => void verified.set(request, identity), ready: parts.ready, close: closeParts, admissionMode: "sync", ...liveStart };
   }
   const mode = admission.mode === "async" ? "on" as const : "drain" as const;
   const inboxRoot = `${settings.keyRoot}/${INBOX_NAMESPACE}/`;
@@ -439,7 +479,7 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
       ? { logStreams: new LogStreams({ store: parts.store, keyRoot: settings.keyRoot, writer: `w_${randomUUID()}`, ...(options.nowMs ? { nowMs: options.nowMs } : {}),
             budget: (records, receivedAt) => assertWithinBudget(deliver, records, receivedAt) }),
           logMaterializer: new LogMaterializer({ store: parts.store, keyRoot: settings.keyRoot, ...(options.nowMs ? { nowMs: options.nowMs } : {}), ...uploadConsent, ...consumerCapturePolicy,
-            deliver: { ...withoutSlots(deliver), ledger: selfhostS3Ledger(settings.keyRoot, parts, undefined, { logModeGuard: false }) },
+            deliver: { ...withoutSlots(deliver), ledger: selfhostS3Ledger(settings.keyRoot, parts, undefined, { logModeGuard: false, ...beforeCommit }) },
             // INGEST_LEDGER_LOG_ERASE=on: a gone payload of a batch a reset superseded answers privacy superseded.
             ...(settings.ledgerLogErase === true ? { logErase: true } : {}),
             log: (fields) => log.info("session ingest", fields) }) }
@@ -482,6 +522,7 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
     admissionMode: admission.mode,
     admission: () => consumer.status(),
     routes: Object.freeze({ ...routes, [SELFHOST_ADMISSION_STATUS_PATH]: "GET" as const }),
+    ...liveStart,
   };
 }
 
@@ -831,6 +872,27 @@ export function selfhostIngestHttpServer(runtime: SelfhostIngestRuntime | null, 
           log.info("session ingest", { route: "ingest.auth", outcome: "forbidden", status: 403, correlation_id: correlationId });
           await drainSmallBody(req);
           return sendJson(req, res, 403, envelope("forbidden", `missing required scope: ${SYNC_SCOPE}`, correlationId), { "x-correlation-id": correlationId });
+        }
+
+        // SESSION_CREATED_V1_ENABLED=true (only then is the path in the route table): the live start, answered here
+        // (never reaches the app). The tenant is the verified identity's; the body names only the origin and sessions.
+        // 202 whatever was recorded (no answer says whether an id was seen); 400 for a malformed or oversized body.
+        if (path === SESSION_CREATED_LIVE_START_PATH && runtime.liveStart && identity && !identity.shepherdBatch) {
+          const body = await readSmallJson(req, LIVE_START_MAX_BYTES);
+          const parsed = body === undefined ? undefined : parseLiveStart(body);
+          if (!parsed) {
+            if (!req.complete) res.setHeader("connection", "close");
+            return sendJson(req, res, 400, envelope("invalid_request", "a live start is {originId, sessions: [{source, sessionId}]} (1..64)", correlationId), { "x-correlation-id": correlationId });
+          }
+          try {
+            await runtime.liveStart({ orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId }, parsed);
+          } catch (error) {
+            log.warn("session ingest", { route: "ingest.session_created_v1", outcome: "live_start_failed", status: 503, correlation_id: correlationId, ...errorFields(error) });
+            return sendJson(req, res, 503, envelope("unavailable", "the live start could not be recorded; retry", correlationId), { "retry-after": "1", "x-correlation-id": correlationId });
+          }
+          res.writeHead(202, { "cache-control": "private, no-store", "x-correlation-id": correlationId });
+          res.end();
+          return;
         }
 
         // RELAYHISTORY_SELFHOST_HEARTBEAT_ACCEPT=true (only then is the path in the route table): authenticated

@@ -804,6 +804,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "the operator erase install-mode transition counts and the reclassifying worker transition",
     sql: "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.operator_erase_install_mode') AND attname='reclassified_at_transition' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.operator_erase_select_worker_transition_v1(boolean,text,text)') AND prosrc LIKE '%operator_erase_reclassify%') AS applied",
   },
+  "upstream:20261223120000_session_created_v1.sql": {
+    evidence: "table sessions.session_created_v1_intents and the minting entry sessions.ingest_commit_batch_session_created_v1",
+    sql: "SELECT to_regclass('sessions.session_created_v1_intents') IS NOT NULL AND to_regprocedure('sessions.ingest_commit_batch_session_created_v1(jsonb)') IS NOT NULL AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",

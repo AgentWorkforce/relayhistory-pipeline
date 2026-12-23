@@ -256,6 +256,23 @@ jobs:
         env:
           SESSION_INGEST_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres
         run: bun test --timeout 300000 src/session-ingest/__tests__/origin-claim-fence.postgres.test.ts
+      - name: Prove the session.created.v1 producer under concurrency, track_commit_timestamp off (20261223120000; one intent per key, no deadlock, erasure wins; nothing SQL-minted is sent without the witness)
+        env:
+          SESSION_INGEST_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres
+          SESSION_CREATED_EXPECT_WITNESS: "off"
+        run: |
+          set -o pipefail
+          bun test --timeout 300000 src/session-ingest/__tests__/session-created-v1.postgres.test.ts 2>&1 | tee session-created-off.log
+          if grep -Eq '^ *[1-9][0-9]* skip' session-created-off.log || ! grep -Eq '^ *1[0-9] pass' session-created-off.log; then echo "::error title=pg-proof::session.created.v1 (witness off) did not run"; exit 1; fi
+      - name: Prove the session.created.v1 producer under concurrency, track_commit_timestamp on (a second disposable PostgreSQL started with the witness; accepted_at is the minting commit's timestamp)
+        run: |
+          set -o pipefail
+          docker run -d --rm --name pg-commit-ts -p 127.0.0.1:5433:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:${{ matrix.pg }} -c track_commit_timestamp=on
+          for i in $(seq 1 60); do docker exec pg-commit-ts pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
+          SESSION_INGEST_TEST_PG_URL=postgres://postgres@127.0.0.1:5433/postgres SESSION_CREATED_EXPECT_WITNESS=on \
+            bun test --timeout 300000 src/session-ingest/__tests__/session-created-v1.postgres.test.ts 2>&1 | tee session-created-on.log
+          docker rm -f pg-commit-ts >/dev/null
+          if grep -Eq '^ *[1-9][0-9]* skip' session-created-on.log || ! grep -Eq '^ *1[0-9] pass' session-created-on.log; then echo "::error title=pg-proof::session.created.v1 (witness on) did not run"; exit 1; fi
       - name: Prove the 062210 T2 staged ACK gate row under a non-superuser owner (fence, try-lock setters, RR/SERIALIZABLE races, seat upgrade, lifecycle and rollback quiescence; held candidate, gate off)
         env:
           # The fixture superuser only provisions the owner role and its database (owner-role-harness.ts); everything
