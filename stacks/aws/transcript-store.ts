@@ -121,6 +121,7 @@ import { TENANT_KEY_BASE } from "./tenants.ts";
 import { assertBufferedGcRoleArn, bufferedGcBucketStatements, bufferedGcKeyStatements } from "./buffered-gc-policy.ts";
 import { ADOPTED_IDENTITY_GROUPS, ADOPTED_IDENTITY_RESOURCES, adoptedIdentities, assertAdoptIdentitiesInputs, declareAdoptedIdentities, inboxBridgeUserName, type AdoptIdentitiesInputs } from "./adopt-identities.ts";
 import { BACKLOG_OPS_KEY_SIDS, assertBacklogOpsRoles, backlogOpsKeyStatements, backlogOpsRoleArns, type BacklogOpsRoles } from "./backlog-ops-key-policy.ts";
+import { CONTROL_FENCE_BUCKET_SIDS, CONTROL_FENCE_KEY_SIDS, controlFenceBucketStatements, controlFenceKeyStatements, controlFenceRoleAccount } from "./control-fence-authority-policy.ts";
 import { CROSS_ACCOUNT_WORKER_BUCKET_SIDS, CROSS_ACCOUNT_WORKER_KEY_SIDS, assertCrossAccountWorkerRoleArn, crossAccountWorkerBucketStatements, crossAccountWorkerKeyStatements } from "./cross-account-worker-policy.ts";
 import { REARM_SWEEPER_BUCKET_SIDS, REARM_SWEEPER_KEY_SIDS, assertRearmSweeperRoleArn, rearmSweeperBucketStatements, rearmSweeperKeyStatement } from "./rearm-sweeper-policy.ts";
 import {
@@ -271,6 +272,9 @@ export interface TranscriptStoreInputs {
    * Read only when the stage's `historyUploadDirectInfra` is on; inert otherwise.
    */
   uploadControlRoleArn?: string;
+  /** Default off: Control's create-only per-org authority resource grants. Needs
+   * the upload inbox and its Control role; never selects the runtime flag. */
+  uploadOrgFenceAuthority?: true;
   /**
    * The upload-admission consumer's SSE requirement (HISTORY_UPLOAD_INBOX_SSE). Hosted only ever
    * accepts exactly "aws:kms"; any other value refuses. Required when `historyUploadDirectInfra`
@@ -453,7 +457,7 @@ export function assertTranscriptStoreInputs(
   if (inputs.region !== TRANSCRIPT_REGION) refuse(`transcript content must stay in ${TRANSCRIPT_REGION} (migration plan, regional boundaries), got ${inputs.region}`);
   if (inputs.partition !== TRANSCRIPT_PARTITION) refuse(`partition must be exactly ${TRANSCRIPT_PARTITION}, got ${JSON.stringify(inputs.partition)}`);
   for (const k of Object.keys(store))
-    if (k !== "managementEvents" && k !== "auditPrincipalArn" && k !== "inboxAuthorityKeyRoot" && k !== "uploadControlRoleArn" && k !== "uploadInboxSse" && k !== "uploadAdmission" && k !== "uploadPresignIssuer" && k !== "sessionPipeline" && k !== "sessionReadApi" && k !== "bufferedGcRoleArn" && k !== "crossAccountWorkerRoleArn" && k !== "rearmSweeperRoleArn" && k !== "sessionAnalysisRunnerRoleArn" && k !== "backlogOpsRoles" && k !== "inboxBridgeUserArn" && k !== "uploadInboxLifecycle" && k !== "adoptIdentities") refuse(`transcriptStore.${k} is not a known setting`);
+    if (k !== "managementEvents" && k !== "auditPrincipalArn" && k !== "inboxAuthorityKeyRoot" && k !== "uploadControlRoleArn" && k !== "uploadOrgFenceAuthority" && k !== "uploadInboxSse" && k !== "uploadAdmission" && k !== "uploadPresignIssuer" && k !== "sessionPipeline" && k !== "sessionReadApi" && k !== "bufferedGcRoleArn" && k !== "crossAccountWorkerRoleArn" && k !== "rearmSweeperRoleArn" && k !== "sessionAnalysisRunnerRoleArn" && k !== "backlogOpsRoles" && k !== "inboxBridgeUserArn" && k !== "uploadInboxLifecycle" && k !== "adoptIdentities") refuse(`transcriptStore.${k} is not a known setting`);
   assertBufferedGcRoleArn(store.bufferedGcRoleArn, inputs.accountId);
   if (store.crossAccountWorkerRoleArn !== undefined) assertCrossAccountWorkerRoleArn(store.crossAccountWorkerRoleArn, inputs.accountId);
   if (store.rearmSweeperRoleArn !== undefined) assertRearmSweeperRoleArn(store.rearmSweeperRoleArn);
@@ -471,6 +475,12 @@ export function assertTranscriptStoreInputs(
   assertStoreAdoptIdentities(store, stage, inputs.accountId, inputs.region, refuse);
   assertInboxAuthorityKeyRoot(store.inboxAuthorityKeyRoot, refuse);
   assertUploadControlRoleArn(store.uploadControlRoleArn, refuse);
+  if (store.uploadOrgFenceAuthority !== undefined) {
+    if (store.uploadOrgFenceAuthority !== true) refuse("transcriptStore.uploadOrgFenceAuthority must be true (omit for off)");
+    if (store.uploadControlRoleArn === undefined || store.uploadAdmission === undefined)
+      refuse("transcriptStore.uploadOrgFenceAuthority needs the upload inbox and its Control role");
+    controlFenceRoleAccount(store.uploadControlRoleArn);
+  }
   assertHostedUploadInboxSse(store.uploadInboxSse, false, refuse);
   assertUploadAdmissionInputs(store.uploadAdmission, false, refuse);
   if (store.uploadPresignIssuer !== undefined && store.uploadPresignIssuer !== true) refuse("transcriptStore.uploadPresignIssuer must be true (omit for off)");
@@ -536,6 +546,7 @@ export type TranscriptStorePlanPhase =
   | "upload inbox rollout"
   | "upload inbox update"
   | "upload inbox lifecycle"
+  | "control org fence authority grants"
   | "cross-account worker grants"
   | "session analysis runner grants"
   | "rearm sweeper grants"
@@ -943,7 +954,7 @@ export interface TranscriptStorePlanCapture {
    * accepted only when these say it should be: uploadPresignIssuer true and uploadControlRoleArn unset. The rearm
    * sweeper grants are accepted only for the rearmSweeperRoleArn set here (and removed only while it is unset).
    */
-  uploadInputs?: { uploadControlRoleArn?: unknown; uploadPresignIssuer?: unknown; rearmSweeperRoleArn?: unknown; sessionAnalysisRunnerRoleArn?: unknown };
+  uploadInputs?: { uploadOrgFenceAuthority?: unknown; uploadControlRoleArn?: unknown; uploadPresignIssuer?: unknown; rearmSweeperRoleArn?: unknown; sessionAnalysisRunnerRoleArn?: unknown };
 }
 
 /**
@@ -1165,6 +1176,8 @@ export function assertTranscriptStorePlanContract(planText: string, capture: Tra
     assertRepoTagRenameDiff(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
     return "repo tag rename";
   }
+  const controlFencePhase = controlFenceGrantsPhase(compact.operations, capture.detailedPlanText, capture.uploadInputs, refuse);
+  if (controlFencePhase) return controlFencePhase;
   const analysisRunnerPhase = sessionAnalysisRunnerGrantsPhase(
     compact.operations,
     capture.detailedPlanText,
@@ -1250,6 +1263,80 @@ export function assertTranscriptStorePlanContract(planText: string, capture: Tra
   if (phase.name === "srv-writer propagation recovery") assertSrvWriterRecoveryDiff(capture.detailedPlanText, capture.stateSnapshotText, refuse);
   if (phase.name === "srv-writer inbox policy update") return srvWriterPolicyUpdatePhase(capture.detailedPlanText, refuse);
   return phase.name;
+}
+
+/** A default-off, isolated two-policy change. Any unrelated delta, partial grant,
+ * in-place edit or unbound input fails closed; no deployment flag is selected. */
+function controlFenceGrantsPhase(
+  operations: ReadonlyMap<string, string>, detailedPlanText: string,
+  inputs: TranscriptStorePlanCapture["uploadInputs"], refuse: (why: string) => never,
+): TranscriptStorePlanPhase | undefined {
+  const resources = ["transcripts", "transcripts-key"] as const;
+  const lines = detailedPlanText.split(/\r?\n/);
+  const say = (why: string): never => refuse(`control org fence authority grants: ${why}`);
+  // New grants never ride inside an initial/create plan or a different operation.
+  for (const resource of resources) {
+    if (operations.get(resource) === "update" || operations.get(resource) === "noop") continue;
+    const start = lines.findIndex((line) => line.trim().startsWith(`[${resource}] `));
+    if (start < 0) continue;
+    const rest = lines.slice(start + 1), end = rest.findIndex((line) => /^\s*\[[^\]]+\]\s+\S+\s*$/.test(line));
+    if ((end < 0 ? rest : rest.slice(0, end)).some((line) => /Sid:\s*["']?ControlOrgFence/.test(line)))
+      say("grants require existing bucket and key policy updates, never creation");
+  }
+  const blocks = new Map(resources.map((r) => [r, planResourceBlock(lines, r)]));
+  const parsed = new Map<string, ReturnType<typeof policyDiffSides>>();
+  const touched = resources.filter((r) => {
+    const block = blocks.get(r)!;
+    if (!block.some((line) => /Sid:\s*["\']?ControlOrgFence/.test(line))) return false;
+    const sides = policyDiffSides(block, say);
+    parsed.set(r, sides);
+    const own = (side: PolicyDiffSide) => [...side.bySid].filter(([sid]) => sid.startsWith("ControlOrgFence")).sort();
+    return JSON.stringify(own(sides.live)) !== JSON.stringify(own(sides.planned));
+  });
+  if (touched.length === 0) return undefined;
+  if (touched.length !== 2 || resources.some((r) => operations.get(r) !== "update"))
+    say("bucket and key policies must update together; partial recovery requires a separately reviewed plan");
+  if ([...operations].some(([r, a]) => a !== "noop" && !(resources as readonly string[]).includes(r)))
+    say("must deploy alone; no unrelated resource may change");
+  const bucket = parsed.get("transcripts")!;
+  const encryption = bucket.live.bySid.get("SseHeaderMustNameThisKey") ?? "";
+  const keyMatches = [...unquoteYaml(encryption).matchAll(/^\s*s3:x-amz-server-side-encryption-aws-kms-key-id:\s*(arn:aws:kms:[^\s]+)\s*$/gm)];
+  if (keyMatches.length !== 1) say("live bucket policy must identify its existing encryption key");
+  const keyArn = keyMatches[0]![1]!;
+  const roleArn = inputs?.uploadControlRoleArn;
+  try { controlFenceRoleAccount(roleArn); } catch { return say("inputs must name the exact Control role"); }
+  const n = transcriptNames(TRANSCRIPT_STAGE, TRANSCRIPT_ACCOUNT_ID);
+  const builds = {
+    transcripts: controlFenceBucketStatements({ bucketArn: n.bucketArn, keyArn, roleArn: roleArn as string }),
+    "transcripts-key": controlFenceKeyStatements({ region: TRANSCRIPT_REGION, bucketName: n.bucket, roleArn: roleArn as string }),
+  };
+  let direction: boolean | undefined;
+  for (const r of resources) {
+    const { live, planned } = parsed.get(r)!;
+    if (live.header !== planned.header) say(`${r}: only policy statements may change`);
+    const expected: readonly string[] = r === "transcripts" ? CONTROL_FENCE_BUCKET_SIDS : CONTROL_FENCE_KEY_SIDS;
+    const added = [...planned.bySid.keys()].filter((sid) => !live.bySid.has(sid)).sort();
+    const removed = [...live.bySid.keys()].filter((sid) => !planned.bySid.has(sid)).sort();
+    const all = JSON.stringify([...expected].sort());
+    const add = removed.length === 0 && JSON.stringify(added) === all;
+    const remove = added.length === 0 && JSON.stringify(removed) === all;
+    if (!add && !remove) say(`${r}: must add or remove exactly all reviewed Control statements`);
+    if (direction !== undefined && direction !== add) say("bucket and key must change in the same direction");
+    direction = add;
+    for (const [sid, text] of live.bySid) {
+      if (planned.bySid.has(sid) ? planned.bySid.get(sid) !== text : !expected.includes(sid))
+        say(`${r}: existing statement ${sid} must stay byte-identical`);
+    }
+    const active = add ? planned : live;
+    for (const statement of builds[r]) {
+      const text = active.bySid.get(statement.Sid);
+      if (text === undefined || unquoteYaml(text) !== planYaml([statement], active.itemIndent).join("\n"))
+        say(`${r}: ${statement.Sid} must be exactly the reviewed statement for the configured role and existing key`);
+    }
+  }
+  if (direction ? inputs?.uploadOrgFenceAuthority !== true : inputs?.uploadOrgFenceAuthority !== undefined)
+    say("the input must be true when adding and omitted when revoking");
+  return "control org fence authority grants";
 }
 
 /**
@@ -2693,7 +2780,7 @@ export function trailLifecycleRules() {
  * including `aws:kms` without a key id (S3 would use `aws/s3`). SSE-C is blocked
  * separately by the encryption configuration.
  */
-export function transcriptBucketPolicy(i: { bucketArn: string; keyArn: string; eraserArn: string; accountId?: string; bufferedGcRoleArn?: string; crossAccountWorkerRoleArn?: string; rearmSweeperRoleArn?: string; analysisDeleterArn?: string; sessionAnalysisRunnerRoleArn?: string; uploadInbox?: { uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string; controlRoleArn?: string } }) {
+export function transcriptBucketPolicy(i: { controlOrgFenceAuthorityRoleArn?: string; bucketArn: string; keyArn: string; eraserArn: string; accountId?: string; bufferedGcRoleArn?: string; crossAccountWorkerRoleArn?: string; rearmSweeperRoleArn?: string; analysisDeleterArn?: string; sessionAnalysisRunnerRoleArn?: string; uploadInbox?: { uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string; controlRoleArn?: string } }) {
   if (i.bufferedGcRoleArn !== undefined) assertBufferedGcRoleArn(i.bufferedGcRoleArn, i.accountId ?? "");
   if (i.rearmSweeperRoleArn !== undefined) assertRearmSweeperRoleArn(i.rearmSweeperRoleArn);
   if (i.sessionAnalysisRunnerRoleArn !== undefined) assertSessionAnalysisRunnerRoleArn(i.sessionAnalysisRunnerRoleArn);
@@ -2784,6 +2871,7 @@ export function transcriptBucketPolicy(i: { bucketArn: string; keyArn: string; e
     ...(i.uploadInbox ? uploadInboxBucketStatements({ bucketArn: i.bucketArn, eraserArn: i.eraserArn, ...i.uploadInbox }) : []),
     ...(i.crossAccountWorkerRoleArn !== undefined ? crossAccountWorkerBucketStatements({ bucketAccountId: i.accountId ?? "", bucketArn: i.bucketArn, roleArn: i.crossAccountWorkerRoleArn }) : []),
     ...(i.sessionAnalysisRunnerRoleArn !== undefined ? sessionAnalysisRunnerBucketStatements({ bucketArn: i.bucketArn, roleArn: i.sessionAnalysisRunnerRoleArn }) : []),
+    ...(i.controlOrgFenceAuthorityRoleArn !== undefined ? controlFenceBucketStatements({ bucketArn: i.bucketArn, keyArn: i.keyArn, roleArn: i.controlOrgFenceAuthorityRoleArn }) : []),
   ];
 }
 
@@ -2835,7 +2923,7 @@ export function trailLogBucketPolicy(i: { bucketArn: string; trailArn: string; a
  * The eraser and every other operator role have no use of it: deleting needs no key,
  * and nobody reads transcripts with the console.
  */
-export function transcriptKeyPolicy(i: { accountId: string; region: string; bucketName: string; writerArn: string; srvWriterArn: string; readerArn: string; pipelineRoleArn?: string; bufferedGcRoleArn?: string; crossAccountWorkerRoleArn?: string; rearmSweeperRoleArn?: string; sessionAnalysisRunnerRoleArn?: string; backlogOps?: { stage: string; roles: BacklogOpsRoles }; analysisResults?: boolean; overlapAlerts?: boolean; readApiRoleArn?: string; uploadInbox?: { uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string; controlRoleArn?: string } }) {
+export function transcriptKeyPolicy(i: { controlOrgFenceAuthorityRoleArn?: string; accountId: string; region: string; bucketName: string; writerArn: string; srvWriterArn: string; readerArn: string; pipelineRoleArn?: string; bufferedGcRoleArn?: string; crossAccountWorkerRoleArn?: string; rearmSweeperRoleArn?: string; sessionAnalysisRunnerRoleArn?: string; backlogOps?: { stage: string; roles: BacklogOpsRoles }; analysisResults?: boolean; overlapAlerts?: boolean; readApiRoleArn?: string; uploadInbox?: { uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string; controlRoleArn?: string } }) {
   if (i.bufferedGcRoleArn !== undefined) assertBufferedGcRoleArn(i.bufferedGcRoleArn, i.accountId);
   if (i.sessionAnalysisRunnerRoleArn !== undefined) assertSessionAnalysisRunnerRoleArn(i.sessionAnalysisRunnerRoleArn);
   const via = {
@@ -2865,6 +2953,7 @@ export function transcriptKeyPolicy(i: { accountId: string; region: string; buck
       ...(i.crossAccountWorkerRoleArn !== undefined ? crossAccountWorkerKeyStatements({ bucketAccountId: i.accountId, region: i.region, bucketName: i.bucketName, roleArn: i.crossAccountWorkerRoleArn }) : []),
       ...(i.backlogOps !== undefined ? backlogOpsKeyStatements({ accountId: i.accountId, stage: i.backlogOps.stage, region: i.region, roles: i.backlogOps.roles }) : []),
       ...(i.sessionAnalysisRunnerRoleArn !== undefined ? sessionAnalysisRunnerKeyStatements({ region: i.region, bucketName: i.bucketName, roleArn: i.sessionAnalysisRunnerRoleArn }) : []),
+      ...(i.controlOrgFenceAuthorityRoleArn !== undefined ? controlFenceKeyStatements({ region: i.region, bucketName: i.bucketName, roleArn: i.controlOrgFenceAuthorityRoleArn }) : []),
     ],
   };
 }
@@ -3067,6 +3156,13 @@ export const transcriptStoreStage = (i: TranscriptStageInputs) =>
     }
     if (i.transcriptStore.uploadPresignIssuer !== undefined && i.transcriptStore.uploadPresignIssuer !== true)
       throw new Error(`96bulls: ${i.stage}: transcriptStore.uploadPresignIssuer must be true (omit for off). Nothing was created.`);
+    if (i.transcriptStore.uploadOrgFenceAuthority !== undefined && i.transcriptStore.uploadOrgFenceAuthority !== true)
+      throw new Error("96bulls: uploadOrgFenceAuthority must be true (omit for off). Nothing was created.");
+    if (i.transcriptStore.uploadOrgFenceAuthority === true && (!uploadDirect || i.transcriptStore.uploadControlRoleArn === undefined))
+      throw new Error("96bulls: uploadOrgFenceAuthority requires historyUploadDirectInfra on and its Control role. Nothing was created.");
+    if (i.transcriptStore.uploadOrgFenceAuthority === true) controlFenceRoleAccount(i.transcriptStore.uploadControlRoleArn);
+    const controlFenceGrant = i.transcriptStore.uploadOrgFenceAuthority === true
+      ? { controlOrgFenceAuthorityRoleArn: i.transcriptStore.uploadControlRoleArn! } : {};
     const n = transcriptNames(i.stage, i.accountId);
     const eraserArn = userArn(i.accountId, n.userPath, n.eraser);
     const u = uploadInboxNames(i.stage, i.accountId, i.region);
@@ -3188,6 +3284,7 @@ export const transcriptStoreStage = (i: TranscriptStageInputs) =>
       enableKeyRotation: true,
       deletionWindow: "30 days",
       policy: transcriptKeyPolicy({
+        ...controlFenceGrant,
         accountId: i.accountId,
         region: i.region,
         bucketName: n.bucket,
@@ -3239,7 +3336,7 @@ export const transcriptStoreStage = (i: TranscriptStageInputs) =>
       publicAccessBlock: PUBLIC_ACCESS_BLOCK,
       objectOwnership: "BucketOwnerEnforced",
       policy: [
-        ...transcriptBucketPolicy({ bucketArn: n.bucketArn, keyArn: key.keyArn as unknown as string, eraserArn, accountId: i.accountId, bufferedGcRoleArn: i.transcriptStore.bufferedGcRoleArn, ...(i.transcriptStore.crossAccountWorkerRoleArn !== undefined ? { crossAccountWorkerRoleArn: i.transcriptStore.crossAccountWorkerRoleArn } : {}), ...(i.transcriptStore.rearmSweeperRoleArn !== undefined ? { rearmSweeperRoleArn: i.transcriptStore.rearmSweeperRoleArn } : {}), ...(i.transcriptStore.sessionAnalysisRunnerRoleArn !== undefined ? { sessionAnalysisRunnerRoleArn: i.transcriptStore.sessionAnalysisRunnerRoleArn } : {}), ...(pipelineRoleArn && pipeline?.analysisJobs?.enabled ? { analysisDeleterArn: pipelineRoleArn } : {}), ...(uploadInboxRoles ? { uploadInbox: uploadInboxRoles } : {}) }),
+        ...transcriptBucketPolicy({ ...controlFenceGrant, bucketArn: n.bucketArn, keyArn: key.keyArn as unknown as string, eraserArn, accountId: i.accountId, bufferedGcRoleArn: i.transcriptStore.bufferedGcRoleArn, ...(i.transcriptStore.crossAccountWorkerRoleArn !== undefined ? { crossAccountWorkerRoleArn: i.transcriptStore.crossAccountWorkerRoleArn } : {}), ...(i.transcriptStore.rearmSweeperRoleArn !== undefined ? { rearmSweeperRoleArn: i.transcriptStore.rearmSweeperRoleArn } : {}), ...(i.transcriptStore.sessionAnalysisRunnerRoleArn !== undefined ? { sessionAnalysisRunnerRoleArn: i.transcriptStore.sessionAnalysisRunnerRoleArn } : {}), ...(pipelineRoleArn && pipeline?.analysisJobs?.enabled ? { analysisDeleterArn: pipelineRoleArn } : {}), ...(uploadInboxRoles ? { uploadInbox: uploadInboxRoles } : {}) }),
         ...(pipelineRoleArn ? pipelineBucketStatements({ bucketArn: n.bucketArn, roleArn: pipelineRoleArn, analysisResults: pipeline?.analysisJobs?.enabled === true, ...(pipeline?.overlapAlerts ? { overlapAlerts: true } : {}) }) : []),
         ...(readApiRoleArn ? [readApiAnalysisBucketStatement({ bucketArn: n.bucketArn, roleArn: readApiRoleArn, glob: ANALYSIS_RESULT_OBJECT_GLOB })] : []),
         ...(uploadInboxRoles ? uploadAdmissionBucketStatements({ bucketArn: n.bucketArn, consumerRoleArn: uploadInboxRoles.consumerRoleArn, promotionObjects: srvWriterObjects(n.bucketArn, i.transcriptStore.inboxAuthorityKeyRoot), ledgerLogCommit: i.transcriptStore.uploadAdmission?.ledgerLogCommit === "on" }) : []),

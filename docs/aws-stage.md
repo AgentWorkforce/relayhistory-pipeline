@@ -1126,6 +1126,30 @@ inbox on), both name that role for the journal read only (`stacks/aws/upload-inb
   the plan is refused. A stage whose desktop-upload role is already applied without them has no phase that adds
   them alone yet.
 
+**New-organization authority (default off).** `transcriptStore.uploadOrgFenceAuthority: true`
+adds the resource-account half of Control's create-only per-org marker grant. It requires the upload inbox,
+`historyUploadDirectInfra` on, and the exact `uploadControlRoleArn`. Omission leaves both policies unchanged.
+No checked-in environment selects this input, and it never sets Control's runtime flag.
+
+The bucket allows a conditional SSE-KMS marker PUT, marker/stop and sweeper-receipt reads, and version listings
+of the three UUID-shaped top-level org prefixes. Explicit denies retain create-only semantics, forbid writes
+to dot-named global objects and prohibit deletes/ACL changes. Control never receives a receipt-write grant.
+KMS permits marker encryption and marker/receipt decryption via S3 from the role's own account, with per-object
+encryption contexts. S3 Bucket Keys are incompatible with that contract. The conditional-write enforcement
+uses [AWS's documented If-None-Match condition](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html).
+This is only the resource side; the matching Control identity policy is still required.
+
+The plan contract accepts the input change only as **control org fence authority grants**: both bucket and key
+update together, only the full reviewed statement sets are added (or removed for revocation), all other
+statements stay byte-identical, and every other resource is noop. The grant binds to the configured Control
+role and the existing bucket encryption key. Partial updates, rotations and unrelated changes fail closed;
+a partial apply needs a separately reviewed recovery plan. This phase does not approve an apply.
+
+Before selecting a target, establish whether its serving admission path already uses deployment-wide authority.
+Before activation, require owner-approved IaC applies for both sides, fresh pipeline review/fleet attestations,
+the qualified Control image and receipt settings, and isolated new-org upload/open/search acceptance evidence.
+Never treat this source or a successful render as live IAM, runtime or fleet evidence.
+
 **Upload inbox lifecycle.** With the upload inbox on and `transcriptStore.uploadInboxLifecycle: true`, the
 transcripts bucket's lifecycle gains a fourth rule, last: `expire-upload-inbox` on prefix
 `96bulls/.upload-inbox/`. Its current objects are eligible for expiry after 15 days, noncurrent versions after

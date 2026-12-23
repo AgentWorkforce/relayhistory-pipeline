@@ -18,6 +18,7 @@ import {
   PRESIGN_MAX_SIGNATURE_AGE_MS, presignIssuerUserName, uploadPresignIssuerPolicy,
   CONTROL_JOURNAL_BUCKET_SIDS, CONTROL_JOURNAL_KEY_SIDS, PRIVACY_JOURNAL_GLOB, controlJournalBucketStatements, controlJournalKeyStatement,
 } from "../upload-inbox.ts";
+import { CONTROL_FENCE_BUCKET_SIDS, CONTROL_FENCE_KEY_SIDS, controlFenceBucketStatements, controlFenceKeyStatements } from "../control-fence-authority-policy.ts";
 import { UPLOAD_INBOX_SSE_VAR, uploadDirectConfig } from "../../../src/session-ingest/upload-admission.ts";
 import { fenceAuthorityKey, fenceAuthorityStopKey, orgFenceAuthorityKey, s3LedgerKeys } from "../../../src/session-ingest/ledger-s3.ts";
 import { TENANT_KEY_BASE } from "../tenants.ts";
@@ -178,15 +179,28 @@ describe("flag off renders the stack byte-identical", () => {
       res[k].lifecycleOnly=await render({...base,transcriptStore:{...store,uploadControlRoleArn:'${controlRoleArn}',uploadInboxSse:'aws:kms',uploadAdmission:ua,uploadInboxLifecycle:true}});
       if(store.sessionPipeline) res[k].onLifecycle=await render({...base,historyUploadDirectInfra:true,transcriptStore:{...store,uploadControlRoleArn:'${controlRoleArn}',uploadInboxSse:'aws:kms',uploadAdmission:ua,uploadInboxLifecycle:true}});
       if(store.sessionPipeline) res[k].on=await render({...base,historyUploadDirectInfra:true,transcriptStore:{...store,uploadControlRoleArn:'${controlRoleArn}',uploadInboxSse:'aws:kms',uploadAdmission:ua}});
+      if(store.sessionPipeline) res[k].onOrgFence=await render({...base,historyUploadDirectInfra:true,transcriptStore:{...store,uploadControlRoleArn:'${controlRoleArn}',uploadInboxSse:'aws:kms',uploadAdmission:ua,uploadOrgFenceAuthority:true}});
       if(store.sessionPipeline) res[k].onIssuer=await render({...base,historyUploadDirectInfra:true,transcriptStore:{...store,uploadControlRoleArn:'${controlRoleArn}',uploadInboxSse:'aws:kms',uploadAdmission:ua,uploadPresignIssuer:true}});
       if(store.sessionPipeline) res[k].onIssuerOnly=await render({...base,historyUploadDirectInfra:true,transcriptStore:{...store,uploadInboxSse:'aws:kms',uploadAdmission:ua,uploadPresignIssuer:true}});
+    }
+    res.orgFenceInvalid=[];
+    const validStore={...scenarios.noAnalysis,uploadControlRoleArn:'${controlRoleArn}',uploadInboxSse:'aws:kms',uploadAdmission:ua,uploadOrgFenceAuthority:true};
+    for(const cfg of [
+      {...base,transcriptStore:validStore},
+      {...base,historyUploadDirectInfra:true,transcriptStore:{...validStore,uploadOrgFenceAuthority:false}},
+      {...base,historyUploadDirectInfra:true,transcriptStore:{...validStore,uploadControlRoleArn:undefined,uploadPresignIssuer:true}},
+      {...base,historyUploadDirectInfra:true,transcriptStore:{...validStore,uploadControlRoleArn:'${controlRoleArn}/'}},
+    ]){
+      try{await render(cfg);res.orgFenceInvalid.push({refused:false})}catch{res.orgFenceInvalid.push({refused:true,declared:seen.length})}
     }
     res.maxConcurrency20=await render({...base,transcriptStore:{bufferedGcRoleArn:gc,sessionPipeline:{searchIndex:true,maxConcurrency:20}}});
     writeFileSync(process.env.RENDER_OUTPUT, JSON.stringify(res));`;
   const parsed = readRenderMatrix(script);
+  const orgFenceInvalid = parsed.orgFenceInvalid as Array<{ refused: boolean; declared?: number }>;
+  delete parsed.orgFenceInvalid;
   const maxConcurrency20 = parsed.maxConcurrency20 as string;
   delete parsed.maxConcurrency20;
-  const renders = parsed as Record<string, { absent: string; explicitFalse: string; controlOnly: string; sseOnly: string; admissionOnly: string; issuerOnly: string; lifecycleOnly: string; on?: string; onLifecycle?: string; onIssuer?: string; onIssuerOnly?: string }>;
+  const renders = parsed as Record<string, { absent: string; explicitFalse: string; controlOnly: string; sseOnly: string; admissionOnly: string; issuerOnly: string; lifecycleOnly: string; on?: string; onOrgFence?: string; onLifecycle?: string; onIssuer?: string; onIssuerOnly?: string }>;
   const uploadSids = ["DenyUploadInbox", "UploadInboxOnlyItsRoles", "UploadInboxOnlyEraserOrConsumerDeletes", "DesktopUploadEncryptsInboxViaS3", "UploadAdmissionEncryptsAndReadsViaS3",
     "UploadAdmissionReadsTombstonesDeletesUploads", "UploadAdmissionPromotes", "UploadAdmissionListsForMissingKeys", "UploadAdmissionNoHistoryNoAdmin", "UploadAdmissionReads",
     ...CONTROL_JOURNAL_BUCKET_SIDS, ...CONTROL_JOURNAL_KEY_SIDS];
@@ -301,6 +315,28 @@ describe("flag off renders the stack byte-identical", () => {
         // Not admitted to the inbox: the wall still names only the upload role for Control's chain.
         expect(bucket.find((st: any) => st.Sid === "UploadInboxOnlyItsRoles").Condition.ArnNotEquals["aws:PrincipalArn"]).not.toContain(controlRoleArn);
       }
+    }
+  });
+
+  it("org authority malformed or incomplete direct calls refuse before declaring any resources", () => {
+    expect(orgFenceInvalid).toEqual(Array.from({ length: 4 }, () => ({ refused: true, declared: 0 })));
+  });
+
+  it("org authority opt-in changes only the reviewed bucket/key statements; runtime and inbox walls are identical", () => {
+    for (const scenario of ["full", "noAnalysis"]) {
+      const off = JSON.parse(renders[scenario]!.on!), on = JSON.parse(renders[scenario]!.onOrgFence!);
+      const byName = (n: string) => on.resources.find((r: any) => r.name === n).props;
+      const bucket = byName("transcripts").policy, key = byName("transcripts-key").policy.Statement;
+      expect(bucket.filter((s: any) => CONTROL_FENCE_BUCKET_SIDS.includes(s.Sid))).toEqual(controlFenceBucketStatements({
+        bucketArn, keyArn: `arn:aws:kms:${region}:${accountId}:key/synthetic-transcripts-key`, roleArn: controlRoleArn,
+      }));
+      expect(key.filter((s: any) => CONTROL_FENCE_KEY_SIDS.includes(s.Sid))).toEqual(controlFenceKeyStatements({ region, bucketName, roleArn: controlRoleArn }));
+      const copy = structuredClone(on);
+      for (const resource of copy.resources) {
+        if (resource.name === "transcripts") resource.props.policy = resource.props.policy.filter((s: any) => !CONTROL_FENCE_BUCKET_SIDS.includes(s.Sid));
+        if (resource.name === "transcripts-key") resource.props.policy.Statement = resource.props.policy.Statement.filter((s: any) => !CONTROL_FENCE_KEY_SIDS.includes(s.Sid));
+      }
+      expect(copy).toEqual(off);
     }
   });
 
