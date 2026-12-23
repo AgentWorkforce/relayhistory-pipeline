@@ -29,6 +29,7 @@
  * reconciling real canonical events.
  */
 import { readerMaxRuleset } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
+import { ChunkBodies } from "../session-read-api/canonical-snapshot-cache.ts";
 import { createServer } from "node:http";
 import { unlinkSync, writeFileSync } from "node:fs";
 import { isTenantOnlyPolicy, type TenantPolicyRow } from "./postgres-search-state.ts";
@@ -1473,6 +1474,8 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
     ...(config.outputFacts && advisorTriggersEnabled(env) ? { markAdvisorDirty: postgresAdvisorDirtyMarker(config.secret.hoopdb_url, tls) } : {}),
     ...(config.originLabels ? { originLabels: true as const } : {}),
     ...(config.searchPreRead ? { preRead: true as const } : {}),
+    // Default off (SEARCH_INDEX_CHUNK_CACHE_BYTES): one cache for this consumer's life, shared by every lane.
+    ...(config.searchChunkCacheBytes !== undefined ? { chunkBodies: new ChunkBodies(config.searchChunkCacheBytes) } : {}),
     ...(lagComplete ? { lagComplete } : {}),
   };
 

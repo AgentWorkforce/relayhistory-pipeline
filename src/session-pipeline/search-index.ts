@@ -106,6 +106,13 @@ export type Transact = <T>(work: (tx: SqlExecutor) => Promise<T>) => Promise<T>;
 
 export interface SearchIndexDeps {
   readerMaxRuleset?: number;
+  /**
+   * SEARCH_INDEX_CHUNK_CACHE_BYTES (lambda.ts, consumer-service.ts; default off): stored chunk bodies kept by content
+   * address across passes of this process (canonical-snapshot-cache.ts ChunkBodies), so a session's next revision
+   * fetches only its new chunks, and a streamed scope's later passes none. Every per-chunk check still runs on a kept
+   * body; not used with READER_MAX_RULESET set (bounded-prefetch.ts readChunkBody). Absent: every chunk is fetched.
+   */
+  chunkBodies?: import("../session-read-api/canonical-snapshot-cache.ts").ChunkBodies;
   /** One Supabase transaction on one connection (for the advisory lock). */
   transact: Transact;
   reader: ManifestReader;
@@ -1084,6 +1091,7 @@ async function stagedSearchScopeRun(
         scope, h.admitted,
         {
           readerMaxRuleset: deps.readerMaxRuleset, store: deps.store, prefixFor: deps.prefixFor.bind(deps), decompress: deps.decompress ?? defaultDecompress,
+          ...(deps.chunkBodies ? { chunkBodies: deps.chunkBodies } : {}),
           ...(deps.originLabels ? { originLabels: true as const } : {}),
           // The same deadline as the in-transaction stream (between chunks of every pass, the facts pass included).
           ...(deps.streamDeadline ? { deadline: deps.streamDeadline } : {}),
@@ -1583,6 +1591,7 @@ async function streamedReconcile(
     scope, admitted,
     {
       readerMaxRuleset: deps.readerMaxRuleset, store: deps.store, prefixFor: deps.prefixFor.bind(deps), decompress: deps.decompress ?? defaultDecompress,
+      ...(deps.chunkBodies ? { chunkBodies: deps.chunkBodies } : {}),
       ...(deps.streamDeadline ? { deadline: deps.streamDeadline } : {}), // between chunks of every pass
       keepalive: { everyMs: 0, ping: () => keepalive() }, // throttled here, shared with the scan and deletes
       // The same labels as the whole read (readCanonicalScope gets them through `deps`).

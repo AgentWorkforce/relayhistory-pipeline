@@ -119,6 +119,7 @@ import {runSemanticCopyTick,semanticFailureReason} from "../search-features/sema
 import {semanticReadonlyPool,semanticFeatureReader,semanticMetadataPool} from "../search-features/semantic-copy-source-pool.ts";
 import {assertNoNeonEdge,neonExitProfile} from "../shared/neon-exit.ts";
 import { MESSAGE_ORIGIN_LABELS_VAR, messageOriginLabelsEnabled } from "../../packages/pipeline/src/lib/pipeline/message-origin.ts";
+import { ChunkBodies, cacheBytes } from "../session-read-api/canonical-snapshot-cache.ts";
 
 interface PipelineSecret {
   hoopdb_url: string;
@@ -174,6 +175,12 @@ export interface LambdaEnv {
   skipCurrentEnabled?: boolean;
   /** SEARCH_INDEX_PREREAD_ENABLED=true: read a legacy ClickHouse whole scope before its search lock. Default off. */
   searchPreReadEnabled?: boolean;
+  /**
+   * SEARCH_INDEX_CHUNK_CACHE_BYTES (1MiB..8GiB, MiB/GiB suffix): stored chunk bodies kept by content address for the
+   * life of the execution environment (searchChunkBodies), so a warm invocation's pass re-fetches only a session's new
+   * chunks. Absent (default): every chunk is fetched.
+   */
+  searchChunkCacheBytes?: number;
   /** SEARCH_INDEX_DEBOUNCE_SECONDS=1..900: the consumer's per-scope search debounce window (consumer.ts). Absent (default): off. */
   searchDebounceSeconds?: number;
   /** SESSION_POINTER_PREREAD_ENABLED=true: the pointer stage reads before its scope lock (pointer.ts indexPreRead). Default off. */
@@ -242,6 +249,9 @@ export function lambdaEnv(env: NodeJS.ProcessEnv = process.env, composition?: Se
   // is a misconfiguration (docs/search-and-runtime-adapters.md).
   const selected = validateAdapterEnv(env, { runtime: ["lambda"], runtimeDefault: "lambda", search: ["clickhouse", ...(composition?.registry.registered().filter(name => name !== "clickhouse") ?? [])], searchDefault: "clickhouse" });
   if (env.PIPELINE_ORG_FROM_PREFIX !== "true") throw new Error("session pipeline: PIPELINE_ORG_FROM_PREFIX must be true (org-prefix layout)");
+  let searchChunkCacheBytes: number | undefined;
+  try { searchChunkCacheBytes = cacheBytes(env, "SEARCH_INDEX_CHUNK_CACHE_BYTES"); }
+  catch (error) { throw new Error(`session pipeline: ${(error as Error).message}`); }
   const legacyReadSource = legacyReadSourceFromEnv(env);
   const neonExit = neonExitProfile(env);
   assertNoNeonEdge(neonExit, "the session pipeline", {
@@ -308,6 +318,7 @@ export function lambdaEnv(env: NodeJS.ProcessEnv = process.env, composition?: Se
     originLabelsEnabled: messageOriginLabelsEnabled(env[MESSAGE_ORIGIN_LABELS_VAR]),
     ...(skipCurrent ? { skipCurrentEnabled: true } : {}),
     ...(searchPreRead ? { searchPreReadEnabled: true } : {}),
+    ...(searchChunkCacheBytes !== undefined ? { searchChunkCacheBytes } : {}),
     ...(searchDebounce !== undefined ? { searchDebounceSeconds: searchDebounce } : {}),
     ...(pointerPreRead ? { pointerPreReadEnabled: true } : {}),
     ...(pointerSkipOriginBucket ? { pointerSkipOriginBucketEnabled: true } : {}),
@@ -667,6 +678,15 @@ export function lambdaAnalysisDeps(env: Pick<LambdaEnv, "bucket" | "region" | "k
 }
 
 /**
+ * The execution environment's chunk body cache (SEARCH_INDEX_CHUNK_CACHE_BYTES): module scope, so a warm Lambda keeps
+ * the verified bodies it read between invocations. One per process; the first budget it is built with wins.
+ */
+let chunkBodiesSingleton: ChunkBodies | undefined;
+export function searchChunkBodies(maxBytes: number): ChunkBodies {
+  return (chunkBodiesSingleton ??= new ChunkBodies(maxBytes));
+}
+
+/**
  * The shared runtime for every invocation kind. Network-free: pools and clients
  * connect lazily. The analysis source field is carried raw and not validated here.
  */
@@ -735,6 +755,8 @@ export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGene
       // Default off; on, a pass the session directory proves current returns before any read (already_current).
       ...(env.skipCurrentEnabled ? { skipCurrent: true as const } : {}),
       ...(env.searchPreReadEnabled ? { preRead: true as const } : {}),
+      // Default off (SEARCH_INDEX_CHUNK_CACHE_BYTES): one cache for the execution environment, kept across invocations.
+      ...(env.searchChunkCacheBytes !== undefined ? { chunkBodies: searchChunkBodies(env.searchChunkCacheBytes) } : {}),
       // Default off (SEARCH_INDEX_STREAMING_CH=1, ClickHouse only); the deadline is set per invocation.
       ...(env.searchStreamCh && !binding ? { stream: { maxReadBytes: env.searchStreamCh.maxReadBytes, maxReadEvents: env.searchStreamCh.maxReadEvents } } : {}),
     };

@@ -99,8 +99,13 @@ compressed bytes), concurrency 64.
 
 ## Still open
 
-- **Compaction.** Merging many small chunks into a few large ones would cut the GETs of a cold read and of the
-  search indexer, which re-reads every chunk on each revision. The chunk hash chain (`content_sha256`), pointer
-  pinning, erasure and orphan cleanup all depend on the chunk list, so this is a ledger-level change with its own
-  design.
+- **Compaction.** Merging chunks in the manifest is not safe. The hash chain covers each chunk's unscrubbed source,
+  which is never stored. It also keys ingest batch dedup by seq, live-tail and pointer-pin prefixes, and the
+  indexer's lag-certify append proof. Two steps instead:
+  1. `SEARCH_INDEX_CHUNK_CACHE_BYTES` (session-pipeline Lambda and self-host consumer; default off) gives the
+     indexer the same content-addressed `ChunkBodies` cache. A warm pass fetches only a session's new chunks, and a
+     streamed scope's later passes fetch nothing. Every per-chunk check still runs.
+  2. Next, "packs": byte-for-byte concatenations of a quiet session's stored chunks under its prefix, with a sidecar
+     index. Readers range-read a pack and verify each slice against the manifest's own digests. The manifest, chain
+     and writers stay untouched, and erase already covers the prefix.
 - **Progressive rendering** in the dashboard (streamed or ndjson responses) is not started.

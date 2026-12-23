@@ -104,7 +104,7 @@ import { readerMaxRuleset } from "../../packages/pipeline/src/lib/scrub-engine/r
 import { zstdDecompressSync } from "node:zlib";
 import { cachedProvider } from "../../packages/object-store/src/core.ts";
 import { CANONICAL_SCOPE_BYTES, CANONICAL_SCOPE_EVENTS, CanonicalReadError, canonicalSnapshot, canonicalSourceGeneration, checkedCanonicalPointers, type CanonicalIdentity, type CanonicalDeps } from "./canonical.ts";
-import { ChunkBodies, SharedSnapshots } from "./canonical-snapshot-cache.ts";
+import { ChunkBodies, SharedSnapshots, cacheBytes } from "./canonical-snapshot-cache.ts";
 import { canonicalTranscriptSnapshot, type CanonicalTranscript } from "./canonical-transcript.ts";
 import type { TenantRunner } from "./liveness.ts";
 import { sqlCanonicalPointers, type CanonicalRows } from "./session-timing-source.ts";
@@ -219,13 +219,7 @@ export const CANONICAL_SHARED_BUILDS_MAX = 4;
  */
 export function canonicalCaches(env: NodeJS.ProcessEnv): { snapshotBytes?: number; chunkBytes?: number; buildDeadlineMs: number } {
   const bytes = (name: string): number | undefined => {
-    const raw = env[name];
-    if (raw === undefined || raw === "") return undefined;
-    const m = /^([1-9][0-9]{0,12})(MiB|GiB)?$/u.exec(raw);
-    const value = m ? Number(m[1]) * (m[2] === "GiB" ? 1024 * MiB : m[2] === "MiB" ? MiB : 1) : NaN;
-    if (!Number.isSafeInteger(value) || value < CANONICAL_CACHE_BYTES_MIN || value > CANONICAL_CACHE_BYTES_MAX)
-      throw new Error(`session read api: ${name} must be a whole number of bytes (optional MiB or GiB suffix) in 1MiB..8GiB`);
-    return value;
+    try { return cacheBytes(env, name); } catch (error) { throw new Error(`session read api: ${(error as Error).message}`); }
   };
   const snapshotBytes = bytes("READ_API_CANONICAL_SNAPSHOT_CACHE_BYTES"), chunkBytes = bytes("READ_API_CANONICAL_CHUNK_CACHE_BYTES");
   const raw = env.READ_API_CANONICAL_BUILD_DEADLINE_MS;

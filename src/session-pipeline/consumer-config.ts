@@ -58,6 +58,12 @@
  *                                   exactly "true" requests the search pre-read. The portable
  *                                   adapter/staged/output-facts paths stay on the base path.
  *                                   Anything else fails startup.
+ *   SEARCH_INDEX_CHUNK_CACHE_BYTES            stored chunk bodies kept by content address for the
+ *                                   life of the consumer (canonical-snapshot-cache.ts ChunkBodies),
+ *                                   so a session's next pass fetches only its new chunks and a
+ *                                   streamed scope's later passes none; every per-chunk check
+ *                                   still runs. 1MiB..8GiB (MiB/GiB suffix); unset or "" is off;
+ *                                   anything else fails startup. Not used with READER_MAX_RULESET.
  *   SESSION_POINTER_SKIP_ORIGIN_BUCKET_ENABLED enabled only: unset | "" | "false" is off;
  *                                   exactly "true" makes the pointer stage ignore put and
  *                                   delete events for the sessionless per-origin bucket
@@ -124,6 +130,7 @@
  * without opening the database. Errors name the variable, never its value.
  */
 import { openSearchProjectionId } from "../shared/opensearch-composition.ts";
+import { cacheBytes } from "../session-read-api/canonical-snapshot-cache.ts";
 import { searchSecret } from "../shared/search-composition.ts";
 import { parseCompleteSince } from "../session-read-api/config.ts";
 import { destinationPolicy } from "../shared/destination-url.ts";
@@ -138,6 +145,14 @@ export const CONSUMER_KEY_PREFIX_VAR = "PIPELINE_KEY_PREFIX";
 export const CONSUMER_TLS_PROFILE_VAR = "SESSION_POSTGRES_TLS_PROFILE";
 export const CONSUMER_OUTPUT_FACTS_VAR = "RELAYHISTORY_SELFHOST_OUTPUT_FACTS";
 export const CONSUMER_SEARCH_PREREAD_VAR = "SEARCH_INDEX_PREREAD_ENABLED";
+
+/** SEARCH_INDEX_CHUNK_CACHE_BYTES (see the header): `{}` when unset or empty; fails startup on a bad value. */
+export function consumerChunkCacheFromEnv(env: NodeJS.ProcessEnv): { searchChunkCacheBytes?: number } {
+  let bytes: number | undefined;
+  try { bytes = cacheBytes(env, "SEARCH_INDEX_CHUNK_CACHE_BYTES"); }
+  catch (error) { throw new Error(`pipeline consumer: ${(error as Error).message}`); }
+  return bytes !== undefined ? { searchChunkCacheBytes: bytes } : {};
+}
 export const CONSUMER_SKIP_ORIGIN_BUCKET_VAR = "SESSION_POINTER_SKIP_ORIGIN_BUCKET_ENABLED";
 /**
  * CONSUMER_SEARCH_LANES: exactly "true" (default off) splits the search work by size. A scope the whole read admits
@@ -181,6 +196,8 @@ export type ConsumerServiceConfig =
       originLabels: boolean;
       /** SEARCH_INDEX_PREREAD_ENABLED is exactly "true" (default off). */
       searchPreRead: boolean;
+      /** SEARCH_INDEX_CHUNK_CACHE_BYTES (default off): the chunk body cache's byte budget. */
+      searchChunkCacheBytes?: number;
       /** SESSION_POINTER_SKIP_ORIGIN_BUCKET_ENABLED is exactly "true" (default off). */
       pointerSkipOriginBucket: boolean;
       /** CONSUMER_SEARCH_LANES is exactly "true" (default off). */
@@ -295,6 +312,7 @@ export function consumerServiceConfig(env: NodeJS.ProcessEnv = process.env): Con
     outputFacts: env[CONSUMER_OUTPUT_FACTS_VAR] === "true",
     originLabels: messageOriginLabelsEnabled(env[MESSAGE_ORIGIN_LABELS_VAR]),
     searchPreRead: consumerSearchPreReadFromEnv(env),
+    ...consumerChunkCacheFromEnv(env),
     pointerSkipOriginBucket: consumerSkipOriginBucketFromEnv(env),
     searchLanes: consumerSearchLanesFromEnv(env),
     lagCertify: consumerLagCertifyFromEnv(env),

@@ -34,6 +34,21 @@
  * nor by share-transcript (its proof must rest on its own reads of every pointer and object).
  */
 
+/**
+ * A cache byte budget from `env[name]`: undefined when unset or empty (the cache is off); a plain whole number of bytes
+ * or one with a MiB / GiB suffix, 1MiB..8GiB. Throws naming the variable and range (never the value); never clamps.
+ */
+export function cacheBytes(env: Record<string, string | undefined>, name: string): number | undefined {
+  const raw = env[name];
+  if (raw === undefined || raw === "") return undefined;
+  const MiB = 1024 * 1024;
+  const m = /^([1-9][0-9]{0,12})(MiB|GiB)?$/u.exec(raw);
+  const value = m ? Number(m[1]) * (m[2] === "GiB" ? 1024 * MiB : m[2] === "MiB" ? MiB : 1) : NaN;
+  if (!Number.isSafeInteger(value) || value < MiB || value > 8 * 1024 * MiB)
+    throw new Error(`${name} must be a whole number of bytes (optional MiB or GiB suffix) in 1MiB..8GiB`);
+  return value;
+}
+
 /** A finished, cacheable read: its value and what it is charged against the byte budget. */
 export interface Built<T> {
   value: T;

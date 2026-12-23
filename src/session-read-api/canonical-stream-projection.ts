@@ -98,6 +98,12 @@ export interface StreamReadLimits {
 export interface StreamDeps {
   readerMaxRuleset?: number;
   store: ObjectStore;
+  /**
+   * SEARCH_INDEX_CHUNK_CACHE_BYTES (session-pipeline search-index.ts): stored chunk bodies kept by content address
+   * (canonical-snapshot-cache.ts ChunkBodies). Each pass reads every chunk again, so later passes are served from it;
+   * every per-chunk check still runs on a kept body. Absent: every pass fetches every chunk, exactly as before.
+   */
+  chunkBodies?: import("./canonical-snapshot-cache.ts").ChunkBodies;
   prefixFor: (orgId: string) => string;
   decompress: (stored: Uint8Array, maxBytes: number) => Uint8Array;
   /**
@@ -437,6 +443,7 @@ export async function streamCanonicalScope(
         deps.readerMaxRuleset,
         1, // fetchConcurrency: sequential, so the meter's chunk check runs before each fetch
         meter,
+        deps.chunkBodies,
       )) {
         meter.record();
         await keepalive();
