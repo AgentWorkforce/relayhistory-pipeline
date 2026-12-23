@@ -10,6 +10,11 @@
  * table privileges, row-level security and policy). The upgrade keeps every row, and its new columns are NULL, so
  * nothing reads as certified. PGlite always; a real PostgreSQL with SEARCH_STATE_UPGRADE_PG_URL (pg-proof, a
  * disposable server: each case creates its own database and drops it).
+ *
+ * The read role is cluster-wide, so dropping the databases does not remove it. pg-proof runs this test on the same
+ * cluster as scripts/pg-proof/auth-upgrade-proof.ts, which refuses a bulls96_read_api that does not match
+ * supabase/bootstrap/session_read_api_roles.sql (a plain CREATE ROLE is INHERIT). So the role is dropped again at
+ * the end when this test created it, and a role that already existed is left alone.
  */
 import { expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
@@ -58,6 +63,23 @@ ORDER BY 1, 2`;
 
 interface Db { exec(sql: string): Promise<void>; query<T>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>; close(): Promise<void> }
 
+/** Set when this test created the read role on the real server; dropReaderIfCreated removes it. */
+let createdReader = false;
+
+/** Drop the cluster-wide read role if this test created it (after every database that granted to it is dropped). */
+async function dropReaderIfCreated(): Promise<void> {
+  const url = process.env.SEARCH_STATE_UPGRADE_PG_URL;
+  if (!url || !createdReader) return;
+  const admin = new pg.Client({ connectionString: url });
+  await admin.connect();
+  try {
+    await admin.query(`DROP ROLE IF EXISTS ${READER}`);
+    createdReader = false;
+  } finally {
+    await admin.end();
+  }
+}
+
 /** A fresh database with the read role: PGlite, or a new database on the real server (dropped by close). */
 async function database(): Promise<Db> {
   const url = process.env.SEARCH_STATE_UPGRADE_PG_URL;
@@ -70,7 +92,11 @@ async function database(): Promise<Db> {
   await admin.connect();
   const name = `search_state_upgrade_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
   await admin.query(`CREATE DATABASE ${name}`);
-  await admin.query(`DO $$ BEGIN IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='${READER}') THEN CREATE ROLE ${READER}; END IF; END $$`);
+  const existed = (await admin.query<{ existed: boolean }>(`SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='${READER}') AS existed`)).rows[0]!.existed;
+  if (!existed) {
+    await admin.query(`CREATE ROLE ${READER}`);
+    createdReader = true;
+  }
   const target = new URL(url);
   target.pathname = `/${name}`;
   const client = new pg.Client({ connectionString: target.toString() });
@@ -113,7 +139,11 @@ test("fresh, main-lineage upgrade and re-run end with the same projection_state 
     expect(await catalog(upgraded)).toEqual(expected);
     expect(await catalog(fresh)).toEqual(expected);
   } finally {
-    await fresh.close();
-    await upgraded.close();
+    try {
+      await fresh.close();
+      await upgraded.close();
+    } finally {
+      await dropReaderIfCreated();
+    }
   }
 }, 120_000);
