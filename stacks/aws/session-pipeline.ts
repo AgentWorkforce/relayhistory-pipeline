@@ -160,6 +160,13 @@ export interface SessionPipelineInputs {
    */
   searchDebounceSeconds?: number;
   /**
+   * Default off (absent). An integer from 1 to 8192 renders SEARCH_INDEX_CHUNK_CACHE_BYTES=<n>MiB: the Lambda keeps
+   * verified stored chunk bodies by content address for the life of its execution environment, so a warm invocation's
+   * search pass fetches only the chunks it has not kept (lambda.ts searchChunkBodies; every per-chunk check still
+   * runs). Count it against the function's memory size. Needs `searchIndex: true`. The way back is to omit it.
+   */
+  searchChunkCacheMiB?: number;
+  /**
    * Default off. `true` renders SESSION_POINTER_PREREAD_ENABLED=true: the pointer stage makes its object-store
    * reads (manifest, move probe) before taking the session's lock and re-validates under it, so the lock
    * transaction holds SQL only (pointer.ts indexPreRead).
@@ -410,7 +417,7 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
     refuse("transcriptStore.sessionPipeline must be a plain object");
   const v = p as Record<string, unknown>;
   for (const k of Object.keys(v))
-    if (k !== "searchIndex" && k !== "replayPages" && k!=="analysisCache" && k !== "legacyReadSource" && k !== "desktopCatalog" && k !== "maxConcurrency" && k !== "lowPriorityQueue" && k !== "reconcileMinutes" && k !== "briefs" && k !== "semanticCopy" && k !== "analysisJobs" && k !== "bufferedSearchFeed" && k !== "bufferedErasureDelete" && k !== "neonExit" && k !== "relayfacts" && k !== "advisorTriggers" && k !== "searchJobs" && k !== "overlapAlerts" && k !== "schedules" && k !== "streamReconcile" && k !== "summaryRegen" && k !== "skipCurrent" && k !== "searchPreRead" && k !== "searchDebounceSeconds" && k !== "pointerPreRead" && k !== "pointerSkipOriginBucket") refuse(`transcriptStore.sessionPipeline.${k} is not a known setting`);
+    if (k !== "searchIndex" && k !== "replayPages" && k!=="analysisCache" && k !== "legacyReadSource" && k !== "desktopCatalog" && k !== "maxConcurrency" && k !== "lowPriorityQueue" && k !== "reconcileMinutes" && k !== "briefs" && k !== "semanticCopy" && k !== "analysisJobs" && k !== "bufferedSearchFeed" && k !== "bufferedErasureDelete" && k !== "neonExit" && k !== "relayfacts" && k !== "advisorTriggers" && k !== "searchJobs" && k !== "overlapAlerts" && k !== "schedules" && k !== "streamReconcile" && k !== "summaryRegen" && k !== "skipCurrent" && k !== "searchPreRead" && k !== "searchDebounceSeconds" && k !== "searchChunkCacheMiB" && k !== "pointerPreRead" && k !== "pointerSkipOriginBucket") refuse(`transcriptStore.sessionPipeline.${k} is not a known setting`);
   if (v.searchIndex !== undefined && typeof v.searchIndex !== "boolean") refuse("transcriptStore.sessionPipeline.searchIndex must be a boolean");
   if (v.replayPages !== undefined && typeof v.replayPages !== "boolean") refuse("transcriptStore.sessionPipeline.replayPages must be a boolean");
   if(v.analysisCache!==undefined&&typeof v.analysisCache!=="boolean")refuse("transcriptStore.sessionPipeline.analysisCache must be a boolean");
@@ -457,6 +464,9 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
   if (v.searchDebounceSeconds !== undefined && !(Number.isInteger(v.searchDebounceSeconds) && (v.searchDebounceSeconds as number) >= 1 && (v.searchDebounceSeconds as number) <= 900))
     refuse("transcriptStore.sessionPipeline.searchDebounceSeconds must be an integer from 1 to 900 (omit for off)");
   if (v.searchDebounceSeconds !== undefined && v.searchIndex !== true) refuse("transcriptStore.sessionPipeline.searchDebounceSeconds requires searchIndex: true");
+  if (v.searchChunkCacheMiB !== undefined && !(Number.isInteger(v.searchChunkCacheMiB) && (v.searchChunkCacheMiB as number) >= 1 && (v.searchChunkCacheMiB as number) <= 8192))
+    refuse("transcriptStore.sessionPipeline.searchChunkCacheMiB must be an integer from 1 to 8192 (omit for off)");
+  if (v.searchChunkCacheMiB !== undefined && v.searchIndex !== true) refuse("transcriptStore.sessionPipeline.searchChunkCacheMiB requires searchIndex: true");
   if (v.pointerPreRead !== undefined && typeof v.pointerPreRead !== "boolean") refuse("transcriptStore.sessionPipeline.pointerPreRead must be a boolean");
   if (v.pointerSkipOriginBucket !== undefined && typeof v.pointerSkipOriginBucket !== "boolean") refuse("transcriptStore.sessionPipeline.pointerSkipOriginBucket must be a boolean");
   // SEARCH_INDEX_ENABLED=1 must never activate the desktop catalog writer; its own flag waits on 031000.
@@ -890,6 +900,8 @@ export function sessionPipelineEnv(i: { stage: string; bucket: string; names: Se
     ...(i.p.searchPreRead === true ? { SEARCH_INDEX_PREREAD_ENABLED: "true" } : {}),
     // Only when set: a stage without searchDebounceSeconds renders nothing and passes on every event as before.
     ...(i.p.searchDebounceSeconds !== undefined ? { SEARCH_INDEX_DEBOUNCE_SECONDS: String(i.p.searchDebounceSeconds) } : {}),
+    // Only when set: a stage without searchChunkCacheMiB renders nothing and fetches every chunk as before.
+    ...(i.p.searchChunkCacheMiB !== undefined ? { SEARCH_INDEX_CHUNK_CACHE_BYTES: `${i.p.searchChunkCacheMiB}MiB` } : {}),
     // Only when armed: a stage without pointerPreRead: true renders nothing and reads under the lock as before.
     ...(i.p.pointerPreRead === true ? { SESSION_POINTER_PREREAD_ENABLED: "true" } : {}),
     // Only when armed: a stage without pointerSkipOriginBucket: true renders nothing and indexes h=_none/s=_origin as before.

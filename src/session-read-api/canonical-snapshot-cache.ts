@@ -30,8 +30,10 @@
  *   (READER_MAX_RULESET) set, each chunk object's own scrub metadata is checked on every read, so the cache is not
  *   used at all there (bounded-prefetch.ts readChunkBody).
  *
- * Both are bounded by bytes and evict least recently used first. Neither is used by the hosted Worker or Lambda,
- * nor by share-transcript (its proof must rest on its own reads of every pointer and object).
+ * Both are bounded by bytes and evict least recently used first. Neither is used by the hosted read Worker or
+ * Lambda, nor by share-transcript (its proof must rest on its own reads of every pointer and object). The search
+ * indexer (session-pipeline Lambda and self-host consumer) uses ChunkBodies only, behind
+ * SEARCH_INDEX_CHUNK_CACHE_BYTES.
  */
 
 /**

@@ -108,8 +108,8 @@ export interface SearchIndexDeps {
   readerMaxRuleset?: number;
   /**
    * SEARCH_INDEX_CHUNK_CACHE_BYTES (lambda.ts, consumer-service.ts; default off): stored chunk bodies kept by content
-   * address across passes of this process (canonical-snapshot-cache.ts ChunkBodies), so a session's next revision
-   * fetches only its new chunks, and a streamed scope's later passes none. Every per-chunk check still runs on a kept
+   * address across passes of this process (canonical-snapshot-cache.ts ChunkBodies), so a session that fits the budget
+   * fetches only its new chunks on its next revision, and a streamed scope's later passes none. Every per-chunk check still runs on a kept
    * body; not used with READER_MAX_RULESET set (bounded-prefetch.ts readChunkBody). Absent: every chunk is fetched.
    */
   chunkBodies?: import("../session-read-api/canonical-snapshot-cache.ts").ChunkBodies;

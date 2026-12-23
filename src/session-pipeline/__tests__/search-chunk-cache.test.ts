@@ -7,7 +7,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { cacheBytes, ChunkBodies } from "../../session-read-api/canonical-snapshot-cache.ts";
 import { readCanonicalScope } from "../../session-read-api/canonical-projection.ts";
-import { streamCanonicalScope } from "../../session-read-api/canonical-stream-projection.ts";
+import { STREAM_DEADLINE, STREAM_READ_BYTES_BUDGET, STREAM_READ_EVENTS_BUDGET, streamCanonicalScope } from "../../session-read-api/canonical-stream-projection.ts";
 import { SCOPE, decompress, exportStreamScope, generate, prefixFor } from "../../session-read-api/__tests__/stream-fixture.ts";
 import type { ObjectStore } from "../../../packages/object-store/src/index.ts";
 import { lambdaEnv, runtimeFromSecret } from "../lambda.ts";
@@ -113,5 +113,31 @@ describe("reads through the cache", () => {
     expect({ complete: s.complete, reasons: s.reasons, inWindow: s.inWindow, events: s.events, catalog: s.catalog })
       .toEqual({ complete: plain.complete, reasons: plain.reasons, inWindow: plain.inWindow, events: plain.events, catalog: plain.catalog });
     expect([...s.wanted.entries()]).toEqual([...plain.wanted.entries()]);
+  }, 30_000);
+
+  test("a warm cache bypasses no budget or deadline: a fully cached stream stops exactly where an uncached one does", async () => {
+    const x = await exportStreamScope(generate(9), 1500);
+    cleanup.push(x.dispose);
+    const admitted = (await readCanonicalScope(SCOPE, x.keys, { reader: x.reader, store: x.store, prefixFor, decompress }, TINY, 1, x.canonicalId)).admitted!;
+    const chunkBodies = new ChunkBodies(64 * MiB);
+    const warm = counting(x.store);
+    const cachedDeps = { store: warm.store, prefixFor, decompress, chunkBodies };
+    await streamCanonicalScope(SCOPE, admitted, cachedDeps, UNLIMITED, 1, 0); // every body is now kept
+    const fetchedWhenWarm = warm.state.chunks;
+    const plainDeps = { store: x.store, prefixFor, decompress };
+    const cases: Array<[string, (d: typeof plainDeps) => Promise<Awaited<ReturnType<typeof streamCanonicalScope>>>]> = [
+      ["deadline crossed after three chunk checks", (d) => { let n = 0; return streamCanonicalScope(SCOPE, admitted, { ...d, deadline: { at: 3, now: () => n++ } }, UNLIMITED, 1, 0); }],
+      ["deadline already passed", (d) => streamCanonicalScope(SCOPE, admitted, { ...d, deadline: { at: 5, now: () => 5 } }, UNLIMITED, 1, 0)],
+      ["events budget", (d) => streamCanonicalScope(SCOPE, admitted, d, { maxReadBytes: 1 << 30, maxReadEvents: 3 }, 1, 0)],
+      ["bytes budget", (d) => streamCanonicalScope(SCOPE, admitted, d, { maxReadBytes: 2000, maxReadEvents: 1 << 24 }, 1, 0)],
+    ];
+    for (const [name, run] of cases) {
+      const uncached = await run(plainDeps), cached = await run(cachedDeps as typeof plainDeps);
+      expect({ name, complete: cached.complete, partial: cached.partial, reasons: cached.reasons, chunks: cached.meter.chunks, events: cached.meter.events })
+        .toEqual({ name, complete: uncached.complete, partial: uncached.partial, reasons: uncached.reasons, chunks: uncached.meter.chunks, events: uncached.meter.events });
+      expect(cached.partial).toBe(true);
+      expect(cached.reasons.some((r) => [STREAM_DEADLINE, STREAM_READ_EVENTS_BUDGET, STREAM_READ_BYTES_BUDGET].includes(r))).toBe(true);
+    }
+    expect(warm.state.chunks).toBe(fetchedWhenWarm); // the refused runs were served from the cache
   }, 30_000);
 });

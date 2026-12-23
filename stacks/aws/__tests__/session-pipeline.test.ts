@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { cacheBytes } from "../../../src/session-read-api/canonical-snapshot-cache.ts";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import * as AWS from "@alchemy.run/aws";
@@ -1387,5 +1388,33 @@ describe("session pipeline: summaryRegen (summaries regeneration push A, default
     bad({ audit: { enabled: true, retentionDays: 0 } }, /audit.retentionDays must be an integer from 1 to 3650/);
     bad({ audit: { enabled: true, retentionDays: 3651 } }, /audit.retentionDays/);
     bad({ audit: { retentionDays: 90 } }, /audit.enabled must be a boolean/);
+  });
+});
+
+describe("session pipeline: search chunk cache (SEARCH_INDEX_CHUNK_CACHE_BYTES)", () => {
+  const envOf = (cfg: SessionPipelineInputs) => sessionPipelineEnv({ stage: STAGE, bucket: t.bucket, names: p, p: cfg });
+  const refusedBy = (v: unknown) => { let why = ""; try { assertSessionPipelineInputs(v, (w: string) => { throw new Error(w); }); } catch (e) { why = (e as Error).message; } return why; };
+  it("absent renders nothing (byte-identical env)", () => {
+    for (const cfg of [{ searchIndex: true }, {}] as SessionPipelineInputs[]) {
+      expect(refusedBy(cfg)).toBe("");
+      expect(Object.keys(envOf(cfg))).not.toContain("SEARCH_INDEX_CHUNK_CACHE_BYTES");
+      expect(JSON.stringify(envOf({ ...cfg, searchChunkCacheMiB: undefined } as SessionPipelineInputs))).toBe(JSON.stringify(envOf(cfg)));
+    }
+  });
+  it("an integer 1..8192 renders exactly the variable in MiB, which the Lambda parses back", () => {
+    for (const n of [1, 512, 8192]) {
+      const cfg = { searchIndex: true, searchChunkCacheMiB: n } as SessionPipelineInputs;
+      expect(refusedBy(cfg)).toBe("");
+      const env = envOf(cfg);
+      expect(env.SEARCH_INDEX_CHUNK_CACHE_BYTES).toBe(`${n}MiB`);
+      expect(cacheBytes(env, "SEARCH_INDEX_CHUNK_CACHE_BYTES")).toBe(n * 1024 * 1024);
+      const { SEARCH_INDEX_CHUNK_CACHE_BYTES: _c, ...rest } = env;
+      expect(rest).toEqual(envOf({ searchIndex: true }));
+    }
+  });
+  it("refuses a value outside 1..8192, a non-integer, and the cache without the search stage", () => {
+    for (const bad of [0, -1, 8193, 1.5, "512", true, null, {}])
+      expect(refusedBy({ searchIndex: true, searchChunkCacheMiB: bad })).toMatch(/searchChunkCacheMiB must be an integer from 1 to 8192/);
+    expect(refusedBy({ searchChunkCacheMiB: 512 })).toMatch(/searchChunkCacheMiB requires searchIndex: true/);
   });
 });

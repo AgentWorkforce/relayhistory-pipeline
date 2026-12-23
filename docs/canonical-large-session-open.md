@@ -103,8 +103,11 @@ compressed bytes), concurrency 64.
   which is never stored. It also keys ingest batch dedup by seq, live-tail and pointer-pin prefixes, and the
   indexer's lag-certify append proof. Two steps instead:
   1. `SEARCH_INDEX_CHUNK_CACHE_BYTES` (session-pipeline Lambda and self-host consumer; default off) gives the
-     indexer the same content-addressed `ChunkBodies` cache. A warm pass fetches only a session's new chunks, and a
-     streamed scope's later passes fetch nothing. Every per-chunk check still runs.
+     indexer the same content-addressed `ChunkBodies` cache. When a session's stored chunks fit the budget, a warm
+     pass fetches only its new chunks and a streamed scope's later passes fetch nothing. A scope larger than the
+     budget evicts as it reads and re-fetches as before. Every per-chunk check still runs. Hosted, it is the stack
+     setting `searchChunkCacheMiB`. A Lambda keeps the cache only while its execution environment stays warm, with no
+     session affinity, so it pays most on the self-host consumer.
   2. Next, "packs": byte-for-byte concatenations of a quiet session's stored chunks under its prefix, with a sidecar
      index. Readers range-read a pack and verify each slice against the manifest's own digests. The manifest, chain
      and writers stay untouched, and erase already covers the prefix.

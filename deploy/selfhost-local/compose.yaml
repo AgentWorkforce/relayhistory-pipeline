@@ -190,6 +190,8 @@ services:
       RELAYHISTORY_PIPELINE_CONSUMER_SECRET: '{"hoopdb_url":"postgresql://search_consumer_runtime:${RH_CONSUMER_PASSWORD:?}@db:5432/postgres"}'
       CONSUMER_RECONCILE_EVERY_MINUTES: "1"
       PIPELINE_RECONCILE_LOOKBACK_MINUTES: "30"
+      # Optional chunk body cache (consumer-config.ts SEARCH_INDEX_CHUNK_CACHE_BYTES, e.g. 256MiB); empty is off.
+      SEARCH_INDEX_CHUNK_CACHE_BYTES: "${SEARCH_INDEX_CHUNK_CACHE_BYTES:-}"
       WORKER_HEALTH_PORT: "8081"
     volumes:
       - *pg-ca

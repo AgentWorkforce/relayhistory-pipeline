@@ -60,8 +60,9 @@
  *                                   Anything else fails startup.
  *   SEARCH_INDEX_CHUNK_CACHE_BYTES            stored chunk bodies kept by content address for the
  *                                   life of the consumer (canonical-snapshot-cache.ts ChunkBodies),
- *                                   so a session's next pass fetches only its new chunks and a
- *                                   streamed scope's later passes none; every per-chunk check
+ *                                   so a session's next pass fetches only what is not kept (only
+ *                                   its new chunks when the session fits the budget; a streamed
+ *                                   scope larger than it still re-fetches); every per-chunk check
  *                                   still runs. 1MiB..8GiB (MiB/GiB suffix); unset or "" is off;
  *                                   anything else fails startup. Not used with READER_MAX_RULESET.
  *   SESSION_POINTER_SKIP_ORIGIN_BUCKET_ENABLED enabled only: unset | "" | "false" is off;
