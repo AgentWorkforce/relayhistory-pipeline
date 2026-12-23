@@ -88,7 +88,9 @@ get under 2 s from per-request reads alone; that needs write-time work (compacti
 
 ## Sizing
 
-The snapshot budget is charged with each kept snapshot's raw scope bytes. In memory, a kept snapshot's rows take
+The snapshot budget is charged with each kept snapshot's raw scope bytes, at least 64 KiB per snapshot, and
+holds at most 1,024 snapshots; a chunk body is charged at least 1 KiB. So many small sessions cannot grow either
+cache past its budget. In memory, a kept snapshot's rows take
 about 4 to 6 times that. The chart's default read API limit is 512Mi. One 65 MB-raw read peaks at about 600 to
 900 MB RSS with or without the cache, so a deployment that serves sessions this large must raise the pod limit
 whatever the cache settings. Fetch concurrency also bounds the chunk bodies held at once (each capped at 16 MiB

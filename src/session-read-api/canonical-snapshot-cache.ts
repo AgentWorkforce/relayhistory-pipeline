@@ -58,6 +58,15 @@ export interface SharedSnapshotsOptions {
 }
 
 type Entry<T> = { value: T; cost: number; group: string };
+/**
+ * The least any kept value is charged, whatever its payload: a session with no or few chunks still costs its map
+ * entry, generation and rows, so many small sessions cannot grow the cache past its budget at a charge of zero.
+ */
+export const SNAPSHOT_MIN_CHARGE = 64 * 1024;
+/** Kept snapshots at most, whatever their charge. */
+export const SNAPSHOT_MAX_ENTRIES = 1024;
+/** The least a kept chunk body is charged (its map entry and key). */
+export const CHUNK_MIN_CHARGE = 1024;
 
 /** Rejects when `signal` aborts, without cancelling `work` (other waiters may still want it). */
 function until<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -131,13 +140,15 @@ export class SharedSnapshots<T> {
   }
 
   #keep(group: string, key: string, built: Built<T>): void {
-    if (!(built.cost >= 0) || built.cost > this.options.maxBytes) return;
+    if (!(built.cost >= 0)) return;
+    const cost = Math.max(built.cost, SNAPSHOT_MIN_CHARGE);
+    if (cost > this.options.maxBytes) return;
     for (const [k, e] of this.#done)
       if (k === key || e.group === group) { this.#bytes -= e.cost; this.#done.delete(k); }
-    this.#done.set(key, { value: built.value, cost: built.cost, group });
-    this.#bytes += built.cost;
+    this.#done.set(key, { value: built.value, cost, group });
+    this.#bytes += cost;
     for (const [k, e] of this.#done) {
-      if (this.#bytes <= this.options.maxBytes) break;
+      if (this.#bytes <= this.options.maxBytes && this.#done.size <= SNAPSHOT_MAX_ENTRIES) break;
       this.#done.delete(k);
       this.#bytes -= e.cost;
     }
@@ -166,13 +177,14 @@ export class ChunkBodies {
 
   /** Keep `body` (its stored digest already matched). A body larger than the whole budget is not kept. */
   set(key: string, body: Uint8Array): void {
-    if (body.byteLength > this.maxBytes || this.#bodies.has(key)) return;
+    const charge = (b: Uint8Array) => Math.max(b.byteLength, CHUNK_MIN_CHARGE);
+    if (charge(body) > this.maxBytes || this.#bodies.has(key)) return;
     this.#bodies.set(key, body);
-    this.#bytes += body.byteLength;
+    this.#bytes += charge(body);
     for (const [k, b] of this.#bodies) {
       if (this.#bytes <= this.maxBytes) break;
       this.#bodies.delete(k);
-      this.#bytes -= b.byteLength;
+      this.#bytes -= charge(b);
     }
   }
 }
