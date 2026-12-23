@@ -41,6 +41,13 @@ const SUMMARY_INPUT_FIELDS = [
 /** The streaming reconcile read budgets serve() logs at startup (searchIndexStreamBudgetWarning). */
 const STREAM_BUDGET_FIELDS = ["max_read_bytes", "max_read_events", "largest_streamed_scope_bytes", "largest_streamed_scope_events"];
 
+/**
+ * READ_API_CANONICAL_DIAGNOSTICS (session-read-api/canonical-diagnostics.ts): one canonical read's phase timers and
+ * chunk-cache counters. Bounded counts only, never an id.
+ */
+const CANONICAL_READ_FIELDS = ["canonical_pointer_ms", "canonical_wait_ms", "canonical_manifest_ms", "canonical_chunk_ms",
+  "canonical_project_ms", "chunk_cache_hits", "chunk_cache_misses", "canonical_detail_count"];
+
 /** The search pass's phase timers and write counters (session-pipeline/consumer.ts). */
 const SEARCH_PHASE_FIELDS = ["source_read_ms", "index_scan_ms", "locked_apply_ms", "write_calls", "write_batches",
   // The committed search wake's clocks (session-pipeline/search-jobs.ts, design §0): publish and pointer series.
@@ -150,6 +157,10 @@ export const ALLOWED_LOG_FIELDS = new Set([
   "streaming",
   ...STREAM_BUDGET_FIELDS,
   ...SEARCH_PHASE_FIELDS,
+  // A canonical read's diagnostics (session-read-api/canonical-diagnostics.ts): how it was served (CANONICAL_CACHE_VALUES)
+  // and its bounded phase timers and counters (CANONICAL_READ_FIELDS).
+  "canonical_cache", "canonical_detail", "canonical_store_error",
+  ...CANONICAL_READ_FIELDS,
   // The ingest origin claim fence fallback (src/session-ingest/ledger-sql.ts originScoped): epoch ms until which the
   // isolate uses the per-user functions; a bounded integer.
   "fallback_until_ms",
@@ -214,6 +225,8 @@ export const BOUNDED_COUNT_FIELDS: ReadonlyMap<string, number> = new Map([
   ...SEAL_POOL_LOG_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
   ...STREAM_BUDGET_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
   ...SEARCH_PHASE_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
+  // As READ_TIMING_FIELDS: times up to an hour; the cache counters up to 10,000,000; at most 64 detail codes counted.
+  ...CANONICAL_READ_FIELDS.map((f): [string, number] => [f, f.endsWith("_ms") ? 3_600_000 : f === "canonical_detail_count" ? 64 : 10_000_000]),
   ...SUMMARY_INPUT_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
   ...QUEUE_LATENCY_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
   ...SEARCH_JOBS_RUN_FIELDS.map((f): [string, number] => [f, 1_000_000]),
@@ -279,6 +292,25 @@ export const CANONICAL_REASON_VALUES: ReadonlySet<string> = new Set([
 ]);
 /** `os_phase` mirrors search-index contracts.ts SEARCH_HOP_PHASES (pinned equal in log.test.ts). */
 export const OS_PHASE_VALUES: ReadonlySet<string> = new Set(["credentials", "sign", "gate", "send", "body", "parse", "retry_wait", "done"]);
+/** `canonical_cache`: how a canonical read was served (session-read-api/canonical-diagnostics.ts CanonicalCacheOutcome). */
+export const CANONICAL_CACHE_VALUES: ReadonlySet<string> = new Set(["uncached", "absent", "hit", "joined", "built", "unshared"]);
+/**
+ * `canonical_detail`: the first detail code of a refused canonical read (CanonicalReadError.details, from
+ * readCanonicalScope's reasons and the chunk reader's PipelineError codes), plus `other`. canonical-diagnostics.test.ts
+ * scans canonical-projection.ts and pins each literal reason here; anything else is sent as `other`.
+ */
+export const CANONICAL_DETAIL_VALUES: ReadonlySet<string> = new Set([
+  "manifest_missing", "manifest_key_mismatch", "manifest_unscrubbed", "canonical_session_mismatch", "scrub_ruleset_unsupported",
+  "scope_too_large", "manifest_unreadable", "fold_failed", "manifest_fold_failed", "event_owner_conflict", "projection_failed",
+  "directory_event_metadata_invalid", "directory_display_bound", "directory_display_duplicate", "directory_display_missing",
+  "legacy_provenance_invalid", "source_missing", "raw_format_unsupported", "chunk_too_large", "chunk_missing",
+  "chunk_unavailable", "chunk_digest_mismatch", "chunk_decompress_failed", "chunk_not_utf8", "other",
+]);
+/** `canonical_store_error`: an ObjectStoreError's code (packages/object-store errors.ts ObjectStoreErrorCode), plus `other`. */
+export const CANONICAL_STORE_ERROR_VALUES: ReadonlySet<string> = new Set([
+  "not_found", "already_exists", "precondition_failed", "content_mismatch", "invalid_key", "invalid_argument",
+  "unsupported", "unauthorized", "transient", "backend", "other",
+]);
 const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["store_cause", STORE_CAUSE_VALUES], ["streaming", STREAMING_VALUES],
   ["db_refusal", DB_REFUSAL_VALUES], ["client_kind", CLIENT_KIND_VALUES], ["client_os", CLIENT_OS_VALUES],
@@ -288,6 +320,8 @@ const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["summary_path", SUMMARY_PATH_VALUES], ["upload_ts_source", UPLOAD_TS_SOURCE_VALUES],
   ["capture_policy_mode", CAPTURE_POLICY_MODE_VALUES], ["error_step", ERROR_STEP_VALUES],
   ["os_phase", OS_PHASE_VALUES], ["canonical_reason", CANONICAL_REASON_VALUES],
+  ["canonical_cache", CANONICAL_CACHE_VALUES], ["canonical_detail", CANONICAL_DETAIL_VALUES],
+  ["canonical_store_error", CANONICAL_STORE_ERROR_VALUES],
 ]);
 /** Shaped fields: emitted only when the string matches its pattern AND the scrubber leaves it unchanged (else
  * dropped). `client_version` is a release version (client-agent.ts CLIENT_VERSION, pinned equal in

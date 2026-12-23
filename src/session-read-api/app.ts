@@ -1,4 +1,5 @@
 import { BriefSummaryError, briefSummaryResponse, summaryActivityDays, type BriefSummary } from "./brief-summary.ts";
+import { canonicalRequestContext } from "./canonical-diagnostics.ts";
 import { SummaryFallbackError, sessionSummaryBody, type SummaryFallback } from "./summary-fallback.ts";
 /**
  * The session read API: an API-compatible subset of relayhistory's /v1 read
@@ -752,7 +753,8 @@ export function createReadApi(deps: ReadApiDeps) {
     const started = Date.now();
     c.set("requestStarted", started);
     c.set("readTiming", new ReadTiming(deps.loopLag, deps.poolStats));
-    await next();
+    // READ_API_CANONICAL_DIAGNOSTICS lines name the request they ran for (canonical-diagnostics.ts); a no-op otherwise.
+    await canonicalRequestContext.run({ correlationId }, () => next());
     c.header("Cache-Control", "private, no-store");
     c.header("X-Sessions-Read-Backend", "96bulls");
     c.header("X-Correlation-Id", correlationId);

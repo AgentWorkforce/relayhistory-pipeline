@@ -97,21 +97,27 @@ export class SharedSnapshots<T> {
    * `group` names what `key` is a version of (one session): keeping a value drops every other kept value of its
    * group, so a live session holds one snapshot, its newest, not one per upload.
    */
-  get(group: string, key: string, build: (signal: AbortSignal) => Promise<Built<T>>, signal: AbortSignal): Promise<T> {
+  get(group: string, key: string, build: (signal: AbortSignal) => Promise<Built<T>>, signal: AbortSignal,
+    /** Told how this call is served (READ_API_CANONICAL_DIAGNOSTICS); never changes what is served. */
+    served?: (how: "hit" | "joined" | "built" | "unshared") => void): Promise<T> {
     const hit = this.#done.get(key);
     if (hit) {
       // Most recently used last.
       this.#done.delete(key);
       this.#done.set(key, hit);
+      served?.("hit");
       return Promise.resolve(hit.value);
     }
     const running = this.#running.get(key);
-    if (running) return until(running, signal);
-    if (this.#running.size >= this.options.maxBuilds)
+    if (running) { served?.("joined"); return until(running, signal); }
+    if (this.#running.size >= this.options.maxBuilds) {
+      served?.("unshared");
       return build(signal).then((built) => {
         if (built.key !== undefined && built.key !== key) throw this.options.superseded();
         return built.value;
       });
+    }
+    served?.("built");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("canonical snapshot build deadline")), this.options.buildDeadlineMs);
     timer.unref?.();
@@ -155,8 +161,14 @@ export class SharedSnapshots<T> {
   }
 }
 
+/** What a reader needs of a chunk body cache: ChunkBodies, or a per-read view over it (canonical-diagnostics.ts). */
+export interface ChunkBodyStore {
+  get(key: string): Uint8Array | undefined;
+  set(key: string, body: Uint8Array): void;
+}
+
 /** Stored chunk bodies by content address (see the header). */
-export class ChunkBodies {
+export class ChunkBodies implements ChunkBodyStore {
   readonly #bodies = new Map<string, Uint8Array>();
   #bytes = 0;
   constructor(readonly maxBytes: number) {}

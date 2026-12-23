@@ -74,6 +74,10 @@
  *                             per-chunk check still runs on a kept body. Unset or empty: every chunk is fetched. Not
  *                             used with READER_MAX_RULESET set (per-object scrub metadata is checked on every GET),
  *                             nor by share-transcript.
+ *   READ_API_CANONICAL_DIAGNOSTICS                    exactly "true" (unset, "" or "false" off; anything else fails startup):
+ *                             one allowlisted line per canonical read (canonical-diagnostics.ts): correlation id, how
+ *                             it was served (uncached, absent, hit, joined, built, unshared), phase durations, counts
+ *                             and closed failure codes. Never an id, key, generation or text. Off: no line, byte-identical.
  *   READ_API_CANONICAL_BUILD_DEADLINE_MS              the longest one shared read may run (with the snapshot cache
  *                             only), a whole number in 3000..300000; default 120000. Malformed or out of range fails
  *                             startup for all three, naming the variable (never clamped).
@@ -105,6 +109,7 @@ import { zstdDecompressSync } from "node:zlib";
 import { cachedProvider } from "../../packages/object-store/src/core.ts";
 import { CANONICAL_SCOPE_BYTES, CANONICAL_SCOPE_EVENTS, CanonicalReadError, canonicalSnapshot, canonicalSourceGeneration, checkedCanonicalPointers, type CanonicalIdentity, type CanonicalDeps } from "./canonical.ts";
 import { ChunkBodies, SharedSnapshots } from "./canonical-snapshot-cache.ts";
+import { canonicalDiagnosticsEnabled, countingChunkStore, emitCanonicalDiagnostic, newCanonicalReadTimings, type CanonicalReadDiagnostic, type CanonicalReadTimings } from "./canonical-diagnostics.ts";
 import { canonicalTranscriptSnapshot, type CanonicalTranscript } from "./canonical-transcript.ts";
 import type { TenantRunner } from "./liveness.ts";
 import { sqlCanonicalPointers, type CanonicalRows } from "./session-timing-source.ts";
@@ -257,9 +262,13 @@ export async function serviceCanonicalDeps(
   env: NodeJS.ProcessEnv,
   run: TenantRunner,
   fetcher: typeof fetch = (input, init) => fetch(input, init),
+  /** READ_API_CANONICAL_DIAGNOSTICS lines go here (tests); stdout by default. */
+  diagnosticsSink?: (line: string) => void,
 ): Promise<ServiceCanonicalDeps | undefined> {
   const maximum = readerMaxRuleset(env);
   if (!env.LOCKER_BUCKET?.trim()) return undefined;
+  // Self-host only, default off (canonical-diagnostics.ts): one allowlisted line per canonical read.
+  const diagnostics = canonicalDiagnosticsEnabled(env);
   if (env.PIPELINE_ORG_FROM_PREFIX !== "true")
     throw new Error("session read api: LOCKER_BUCKET needs PIPELINE_ORG_FROM_PREFIX=true (the org-prefix layout binds each object to its org)");
   // Loaded only here, so the hosted Lambda (which never calls this) never evaluates the Locker client.
@@ -305,20 +314,20 @@ export async function serviceCanonicalDeps(
       superseded: () => new CanonicalReadError("source_generation_changed") })
     : undefined;
   /** `cached: false` (share-transcript): no chunk body cache, so every object behind a public link is read by its own GET. */
-  function deps(signal: AbortSignal, cached = true): CanonicalDeps {
+  function deps(signal: AbortSignal, cached = true, timings?: CanonicalReadTimings): CanonicalDeps {
     // Every object read of this request is aborted at the route's deadline.
     const bounded: typeof fetch = (input, init) => fetcher(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
     const raw = buildLockerStore(env, { fetch: bounded, ...(credentials ? { credentials } : {}), ...(gcsToken ? { gcsToken } : {}) });
-    return { readerMaxRuleset: maximum, store: raw.store, provider: raw.provider, bucket: raw.bucket, prefix, pointers: checkedPointers, decompress, ...(pinLaggingPointer ? { pinLaggingPointer } : {}), ...(fetchConcurrency > 1 ? { fetchConcurrency } : {}), ...(chunkBodies && cached ? { chunkBodies } : {}) };
+    return { readerMaxRuleset: maximum, store: raw.store, provider: raw.provider, bucket: raw.bucket, prefix, pointers: checkedPointers, decompress, ...(pinLaggingPointer ? { pinLaggingPointer } : {}), ...(fetchConcurrency > 1 ? { fetchConcurrency } : {}), ...(chunkBodies && cached ? { chunkBodies: timings ? countingChunkStore(chunkBodies, timings) : chunkBodies } : {}), ...(timings ? { timings } : {}) };
   }
   // One view of the watched manifests for the whole process, so viewers of a session share its reads. Each read
   // carries its own deadline (SharedManifests), and no request's abort can end another viewer's.
   const manifests = sharedManifests(deps(new AbortController().signal));
   // One share-transcript fence read; the slot backstop adds it up (shareFinalBackstopMs).
   const fenceMs = deadlineMs ?? CANONICAL_DEADLINE_MS_MIN;
-  async function read(identity: CanonicalIdentity, signal: AbortSignal): Promise<{ value: Source; rawBytes: number }> {
+  async function read(identity: CanonicalIdentity, signal: AbortSignal, timings?: CanonicalReadTimings): Promise<{ value: Source; rawBytes: number }> {
     let rawBytes = 0;
-    const snapshot = await canonicalSnapshot(deps(signal), identity, snapshots ? { ...scope, scopeRawBytes: (n) => { rawBytes = n; } } : scope);
+    const snapshot = await canonicalSnapshot(deps(signal, true, timings), identity, snapshots ? { ...scope, scopeRawBytes: (n) => { rawBytes = n; } } : scope);
     if (snapshot.legacyDroppedReason)
       log.warn("canonical legacy evidence dropped", {
         reason: snapshot.legacyDroppedReason,
@@ -327,8 +336,29 @@ export async function serviceCanonicalDeps(
   }
   const snapshotKey = (identity: CanonicalIdentity, generation: string) =>
     JSON.stringify([identity.orgId, identity.workspaceId, identity.source, identity.sessionId, generation]);
+  /** The canonical read with, when READ_API_CANONICAL_DIAGNOSTICS is on, its one diagnostic line (success or not). */
   async function source(requested: CanonicalIdentity, signal: AbortSignal): Promise<Source> {
-    if (!snapshots) return (await read(requested, signal)).value;
+    if (!diagnostics) return sourceRead(requested, signal);
+    const started = performance.now();
+    const d: CanonicalReadDiagnostic = { cache: "uncached", ok: false, totalMs: 0 };
+    try {
+      const value = await sourceRead(requested, signal, d);
+      d.ok = true;
+      return value;
+    } catch (error) {
+      // Mapped to closed sets only (canonical-diagnostics.ts canonicalErrorFields), never the error's text.
+      d.error = error;
+      throw error;
+    } finally {
+      d.totalMs = performance.now() - started;
+      emitCanonicalDiagnostic(d, diagnosticsSink);
+    }
+  }
+  async function sourceRead(requested: CanonicalIdentity, signal: AbortSignal, d?: CanonicalReadDiagnostic): Promise<Source> {
+    if (!snapshots) {
+      if (d) d.read = newCanonicalReadTimings();
+      return (await read(requested, signal, d?.read)).value;
+    }
     // canonicalSourceGeneration hashes the identity object as given, key order included, and each route builds it in
     // its own order. Shared reads use one order, the events route's (canonical-events.ts), so its cursors keep their
     // generation and every route's request for the same pointers is the same key.
@@ -336,15 +366,27 @@ export async function serviceCanonicalDeps(
     // The request's own tenant-bound pointer read decides which generation it may be served (the authorization
     // boundary): a refused pointer set refuses exactly as canonicalSnapshot would; no live pointer reads as before.
     const bound = deps(signal);
+    const pointerStart = performance.now();
     const pointers = checkedCanonicalPointers(await bound.pointers(identity), identity, bound);
+    if (d) d.pointerMs = performance.now() - pointerStart;
     const group = snapshotKey(identity, "");
     // No live pointer (erased, deleted): nothing is served from memory, and what was kept of it is let go.
-    if (pointers.length === 0) { snapshots.drop(group); return (await read(identity, signal)).value; }
-    return snapshots.get(group, snapshotKey(identity, canonicalSourceGeneration(pointers, identity)), async (shared) => {
-      const built = await read(identity, shared);
-      // A source that moved while it was read is kept under the generation it really is.
-      return { value: built.value, cost: built.rawBytes, key: snapshotKey(identity, built.value.generation) };
-    }, signal);
+    if (pointers.length === 0) {
+      snapshots.drop(group);
+      if (d) d.cache = "absent";
+      return (await read(identity, signal)).value;
+    }
+    const waitStart = performance.now();
+    try {
+      return await snapshots.get(group, snapshotKey(identity, canonicalSourceGeneration(pointers, identity)), async (shared) => {
+        // d.read is set (below) only for the call that runs this read: its line carries the read's phases.
+        const built = await read(identity, shared, d?.read);
+        // A source that moved while it was read is kept under the generation it really is.
+        return { value: built.value, cost: built.rawBytes, key: snapshotKey(identity, built.value.generation) };
+      }, signal, d ? (how) => { d.cache = how; if (how === "built" || how === "unshared") d.read = newCanonicalReadTimings(); } : undefined);
+    } finally {
+      if (d) d.waitMs = performance.now() - waitStart;
+    }
   }
   return {
     transcriptSource: (identity, signal) => canonicalTranscriptSnapshot(deps(signal), identity, signal),

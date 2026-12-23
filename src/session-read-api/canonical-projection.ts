@@ -29,7 +29,8 @@ import {
 import { type ManifestReader } from "../../packages/pipeline/src/lib/pipeline/adapter.ts";
 import { boundedPrefetch, readChunkBody } from "./bounded-prefetch.ts";
 import { loopYielder } from "../shared/loop-yield.ts";
-import type { ChunkBodies } from "./canonical-snapshot-cache.ts";
+import type { ChunkBodyStore as ChunkBodies } from "./canonical-snapshot-cache.ts";
+import type { CanonicalReadTimings } from "./canonical-diagnostics.ts";
 import {
   toIndexRow,
   type IndexRow,
@@ -69,6 +70,11 @@ interface SearchIndexDeps {
   fetchConcurrency?: number;
   /** Self-host READ_API_CANONICAL_CHUNK_CACHE_BYTES (CanonicalDeps.chunkBodies); absent: every chunk is fetched. */
   chunkBodies?: ChunkBodies;
+  /**
+   * READ_API_CANONICAL_DIAGNOSTICS only (canonical-diagnostics.ts): filled with this read's phase durations
+   * (manifests, chunks, projection) and counts. Never read back; absent everywhere else.
+   */
+  timings?: CanonicalReadTimings;
   /** MESSAGE_ORIGIN_LABELS_ENABLED on an index writer (projectedToNeonRow). Absent: off. */
   originLabels?: boolean;
   /**
@@ -472,6 +478,8 @@ export async function readCanonicalScope(
   const decompress = deps.decompress;
   const prefix = deps.prefixFor(scope.orgId);
   const reasons: string[] = [];
+  const timings = deps.timings;
+  let phaseStart = performance.now();
   let complete = true;
   type Part = {
     manifest: ManifestV1;
@@ -532,6 +540,7 @@ export async function readCanonicalScope(
     manifestKeysByBody.set(manifest, key);
   }
 
+  if (timings) { timings.manifestMs += performance.now() - phaseStart; phaseStart = performance.now(); }
   // Size the whole session from its manifests before reading a chunk. A
   // session past either bound is not read at all: it is marked partial (see
   // indexSearchScope), never folded from a subset of its records, which could
@@ -607,6 +616,14 @@ export async function readCanonicalScope(
     }
   }
 
+  if (timings) {
+    timings.chunkMs += performance.now() - phaseStart;
+    for (const { manifest } of parts) {
+      timings.chunks += manifest.raw.chunks.length;
+      timings.rawBytes += manifest.raw.chunks.reduce((n, c) => n + Math.max(c.bytes, c.stored_raw_bytes ?? 0), 0);
+    }
+    phaseStart = performance.now();
+  }
   deps.admitParts?.(parts);
   // The passes below are synchronous over every record (fold, owners, projection, directory metadata); let other
   // requests run between them (shared/loop-yield.ts), so one large session never holds the process for all of them.
@@ -775,6 +792,7 @@ export async function readCanonicalScope(
       else displayOmitted = code;
     }
   }
+  if (timings) timings.projectMs += performance.now() - phaseStart;
   return {
     records: canonicalRecords,
     projectionRows: [

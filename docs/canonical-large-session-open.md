@@ -97,6 +97,21 @@ whatever the cache settings. Fetch concurrency also bounds the chunk bodies held
 stored), so 64 suits sessions of many small chunks, not sessions of few large ones. A starting point for a 2Gi pod: snapshot cache 128MiB, chunk cache 64MiB (stored,
 compressed bytes), concurrency 64.
 
+## Diagnostics (`READ_API_CANONICAL_DIAGNOSTICS`, default off)
+
+With it set to exactly `true`, every canonical read writes one `canonical read diagnostics` line. The line carries:
+the request's `correlation_id`; `canonical_cache`, saying how the read was served (`uncached`, `absent`, `hit`,
+`joined`, `built` or `unshared`); `outcome` (`ok` or `failed`); `duration_ms`; `canonical_pointer_ms` and
+`canonical_wait_ms`; and, only on the line of the request that ran the read, `canonical_manifest_ms`,
+`canonical_chunk_ms`, `canonical_project_ms`, `chunk_count`, `bytes_raw`, `chunk_cache_hits` and
+`chunk_cache_misses`. A failed read is described only by closed sets: `canonical_reason` (the CanonicalReadError
+reason, the same closed set as the session-open retry line), `canonical_detail` (its first detail code) with
+`canonical_detail_count` (capped at 64), or `canonical_store_error` (an ObjectStoreError's code, e.g.
+`invalid_argument` for the 4 MiB manifest cap). Anything outside its set is `other`. Every field is on the log
+allowlist with a closed shape. The line never carries a session, org or workspace id, a hash of one, a source
+generation, an object key or an error's text, and `error_code` is unchanged.
+Comparing generations safely is left for a separate proposal.
+
 ## Still open
 
 - **Compaction.** Merging many small chunks into a few large ones would cut the GETs of a cold read and of the

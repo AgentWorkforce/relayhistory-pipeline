@@ -95,7 +95,9 @@ export interface CanonicalDeps {
    * address (canonical-snapshot-cache.ts ChunkBodies), so a new generation fetches only its new chunks. Every
    * per-chunk check still runs on a kept body. Unset (every hosted Worker/Lambda caller): every chunk is fetched.
    */
-  chunkBodies?: import("./canonical-snapshot-cache.ts").ChunkBodies;
+  chunkBodies?: import("./canonical-snapshot-cache.ts").ChunkBodyStore;
+  /** READ_API_CANONICAL_DIAGNOSTICS only (service-canonical.ts): filled with this read's phases and counts. */
+  timings?: import("./canonical-diagnostics.ts").CanonicalReadTimings;
   /** share-transcript only: the ownership proof over every stored record (SearchIndexDeps.admitParts). */
   admitParts?: Parameters<typeof readCanonicalScope>[2]["admitParts"];
 }
@@ -285,6 +287,7 @@ async function snapshotWithLimits(
       decompress: deps.decompress,
       ...(deps.fetchConcurrency !== undefined ? { fetchConcurrency: deps.fetchConcurrency } : {}),
       ...(deps.chunkBodies ? { chunkBodies: deps.chunkBodies } : {}),
+      ...(deps.timings ? { timings: deps.timings } : {}),
       ...(deps.admitParts ? { admitParts: deps.admitParts } : {}),
       reader: {
         ...reader,

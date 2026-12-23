@@ -21,7 +21,7 @@ import { readCapped } from "../../packages/pipeline/src/lib/pipeline/adapter.ts"
 import { readerChunkBody } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
 import type { ObjectKey, ObjectStore } from "../../packages/object-store/src/index.ts";
 import { createHash } from "node:crypto";
-import { ChunkBodies } from "./canonical-snapshot-cache.ts";
+import { ChunkBodies, type ChunkBodyStore } from "./canonical-snapshot-cache.ts";
 
 export async function* boundedPrefetch<K, V>(
   keys: readonly K[],
@@ -67,7 +67,7 @@ export async function readChunkBody(
    * exactly as a fetched one. A fetched body is kept only when its stored digest matches. Absent, or with a reader
    * maximum (each object's own scrub metadata is then checked on every GET, which a kept body would skip): unchanged.
    */
-  cache?: { bodies: ChunkBodies; storedSha256: string },
+  cache?: { bodies: ChunkBodyStore; storedSha256: string },
 ): Promise<Uint8Array | null> {
   const cacheKey = cache && maximum === undefined ? ChunkBodies.key(key, cache.storedSha256, marker, maximum) : undefined;
   const kept = cacheKey !== undefined ? cache!.bodies.get(cacheKey) : undefined;
