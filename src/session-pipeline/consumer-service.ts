@@ -147,6 +147,8 @@ export interface ConsumerTickSummary {
   tombstoned: number;
   overflow: boolean;
   complete: boolean;
+  /** The object listing reached its tail, independently of search freshness. */
+  listingComplete: boolean;
   /** Set when the whole batch threw: every body counts as failed, and the
    * service persists attempts before rethrowing for its failure counter. */
   batchError?: unknown;
@@ -346,6 +348,7 @@ export async function runConsumerTick(io: ConsumerTickIo, since: Date): Promise<
     stale: freshness.stale,
     tombstoned: freshness.tombstoned,
     overflow: freshness.overflow || !link.complete,
+    listingComplete: link.complete,
     complete:
       batchError === undefined &&
       link.complete &&
@@ -409,6 +412,24 @@ export function retryDelayMs(attempts: number): number {
 export function computeSince(nowMs: number, lookbackMs: number, lastCompleteAt: Date | null): Date {
   if (!lastCompleteAt) return new Date(nowMs - lookbackMs);
   return new Date(Math.min(nowMs - lookbackMs, lastCompleteAt.getTime() - HIGH_WATER_MARGIN_MS));
+}
+
+/**
+ * A paginated listing is not a snapshot: a new key can land behind its cursor.
+ * On completion, keep the next listing's lower bound at or before this sweep's
+ * start, even when the sweep spans many polls. A known start lets a new sweep
+ * catch up immediately even with an old coverage floor. After a process restart,
+ * `since + lookbackMs` conservatively bounds the legacy sweep until it finishes.
+ * Keep the overlap before the sweep start: object timestamps can round down
+ * or lag the poll clock. After restart, reserve at most half the lookback for
+ * overlap so even repeated restarts with a short lookback advance the floor.
+ */
+export function reconcileCoverageMark(since: Date, lookbackMs: number, at: Date, startedAt?: Date): Date {
+  if (startedAt) return new Date(Math.min(at.getTime(), startedAt.getTime()));
+  const estimatedStart = since.getTime() + lookbackMs;
+  const overlap = Math.min(HIGH_WATER_MARGIN_MS, lookbackMs / 2);
+  // computeSince subtracts the full margin. Add back just the unused part.
+  return new Date(Math.min(at.getTime(), estimatedStart + (HIGH_WATER_MARGIN_MS - overlap)));
 }
 
 export interface PendingRow {
@@ -633,6 +654,22 @@ export interface ReconcileCursor {
   keyPrefix: string;
 }
 
+export interface ActiveReconcileSweep extends ReconcileCursor {
+  startedAt: Date | undefined;
+}
+
+/** Only a continuation this process saved can inherit its known sweep start. */
+export function reconcileSweepStartedAt(
+  stored: ReconcileCursor | null,
+  active: ActiveReconcileSweep | undefined,
+  at: Date,
+): Date | undefined {
+  if (stored === null) return at;
+  if (!active || stored.cursor !== active.cursor || stored.since.getTime() !== active.since.getTime()
+    || stored.lookbackMinutes !== active.lookbackMinutes || stored.keyPrefix !== active.keyPrefix) return undefined;
+  return active.startedAt;
+}
+
 /**
  * Resume only when the stored chain matches this tick's listing namespace:
  * same key prefix and same window. Anything else restarts from scratch.
@@ -696,12 +733,46 @@ export async function loadHighWaterMark(db: SqlExecutor, backendId: string): Pro
   return mark ? new Date(mark) : null;
 }
 
-export async function storeHighWaterMark(db: SqlExecutor, backendId: string, at: Date): Promise<void> {
+export async function storeHighWaterMark(db: SqlExecutor, backendId: string, mark: Date, at: Date = mark): Promise<void> {
   await db.query(
-    `INSERT INTO sessions.search_consumer_progress(backend_id,last_complete_at,updated_at) VALUES($1,$2,$2)
+    `INSERT INTO sessions.search_consumer_progress(backend_id,last_complete_at,updated_at) VALUES($1,$2,$3)
      ON CONFLICT(backend_id) DO UPDATE SET last_complete_at=excluded.last_complete_at,updated_at=excluded.updated_at`,
-    [backendId, at.toISOString()],
+    [backendId, mark.toISOString(), at.toISOString()],
   );
+}
+
+/** Listing continuation must not get pinned to the tail by partial search work. */
+export async function storeConsumerProgress(
+  db: SqlExecutor,
+  backendId: string,
+  summary: Pick<ConsumerTickSummary, "complete" | "listingComplete" | "nextCursor">,
+  sweep: { since: Date; lookbackMinutes: number; keyPrefix: string; at: Date; startedAt?: Date },
+): Promise<void> {
+  const { since, lookbackMinutes, keyPrefix, at, startedAt } = sweep;
+  if (summary.complete) {
+    await storeHighWaterMark(db, backendId, reconcileCoverageMark(since, lookbackMinutes * 60_000, at, startedAt), at);
+  } else if (summary.listingComplete) {
+    // A first sweep may have no prior mark. Clearing its cursor must not lose
+    // its lower bound: after a restart, a moving lookback could exclude a key
+    // inserted behind that cursor. Seed only an absent bound, conservatively
+    // from the original since (computeSince subtracts the margin again).
+    // Persist before clearing; a failed seed leaves the continuation intact.
+    const floor = new Date(Math.min(at.getTime(), since.getTime() + HIGH_WATER_MARGIN_MS));
+    await db.query(
+      `INSERT INTO sessions.search_consumer_progress(backend_id,last_complete_at,updated_at) VALUES($1,$2,$3)
+       ON CONFLICT(backend_id) DO UPDATE SET
+         last_complete_at=COALESCE(sessions.search_consumer_progress.last_complete_at,excluded.last_complete_at),
+         updated_at=excluded.updated_at`,
+      [backendId, floor.toISOString(), at.toISOString()],
+    );
+  }
+  if (summary.listingComplete) {
+    // Pending retries and the retained high-water bound keep unfinished work.
+    // Next poll must start at the head, including keys inserted behind this cursor.
+    await storeReconcileCursor(db, backendId, null, at);
+  } else if (summary.nextCursor !== undefined) {
+    await storeReconcileCursor(db, backendId, { cursor: summary.nextCursor, since, lookbackMinutes, keyPrefix }, at);
+  }
 }
 
 const likeEscape = (value: string) => value.replace(/[\\%_]/g, (c) => `\\${c}`);
@@ -1490,6 +1561,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
     Promise.all([advances.close(), pointerLane.close(), searchLane.close(), largeLane?.close(), certifyLane?.close()]), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
 
   let lastRun = 0;
+  let activeSweep: ActiveReconcileSweep | undefined;
   let consecutiveFailures = 0;
   const analytics = createAnalyticsSink(config.analytics ?? ANALYTICS_OFF, "session-pipeline-consumer", "service", {
     report: (counters) => log.warn("analytics export degraded", analyticsCounterFields(analytics.destination, counters)),
@@ -1516,6 +1588,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
           // from scratch instead of skipping keys in a new namespace.
           const stored = selectResumeCursor(await loadReconcileCursor(db, config.backendId), config.lookbackMinutes, config.keyPrefix);
           const since = stored !== null ? stored.since : computeSince(now, lookbackMs, mark);
+          const startedAt = reconcileSweepStartedAt(stored, activeSweep, new Date(now));
           const due = await loadPendingDue(db, config.backendId, MAX_PENDING_ROWS, new Date(now));
           // Freshness and tombstone re-sends skip keys still inside their
           // backoff: without the gate every tick re-sent a failing key and
@@ -1632,17 +1705,14 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
             });
           }
           await storePending(db, config.backendId, store, at);
-          if (summary.complete) {
-            await storeHighWaterMark(db, config.backendId, at);
-            await storeReconcileCursor(db, config.backendId, null, at);
-          } else if (summary.nextCursor !== undefined) {
-            await storeReconcileCursor(
-              db,
-              config.backendId,
-              { cursor: summary.nextCursor, since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix },
-              at,
-            );
-          }
+          await storeConsumerProgress(db, config.backendId, summary, {
+            since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix, at, startedAt,
+          });
+          // Set only after successful progress persistence. A restart or a foreign
+          // checkpoint falls back conservatively until that sweep completes.
+          activeSweep = !summary.listingComplete && summary.nextCursor !== undefined
+            ? { cursor: summary.nextCursor, since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix, startedAt }
+            : undefined;
           // Attempts are persisted above, so rethrowing still converges: the
           // failure counter below counts this tick, and five in a row exit.
           if (summary.batchError !== undefined) throw summary.batchError;
