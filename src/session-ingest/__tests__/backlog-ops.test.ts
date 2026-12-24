@@ -2437,7 +2437,9 @@ test("the credential step, a quiet that credited direct-path attempts: needs its
   const expect_ = { sha, run: QUIET, scope: MARKER_SCOPE(), scopeSize: 1, stopDeployRun: STOP, stopAtMs: STOP_AT };
   const digest = "e".repeat(32) + "f".repeat(32);
   const fence = { attested: true, deployment_id: "hosted_upload_admission", deployment_digest_a: "d" + "e".repeat(32), deployment_digest_b: "d" + "f".repeat(32), read_at_ms: now - 1, claimers: 3 };
-  const direct = (f: unknown = fence) => quietReceipt({ end, summary: { guarantee: "observed_quiet_direct_waiting", ...(f === null ? {} : { direct_fence: f }) } });
+  const base = quietSummary("pass");
+  const counted = (n: number) => ({ org_results: { org_1: { ...base.org_results.org_1, inbox_direct_r1: n } }, totals: { ...base.totals, inbox_direct_r1: n } });
+  const direct = (f: unknown = fence) => quietReceipt({ end, summary: { guarantee: "observed_quiet_direct_waiting", ...counted(1), ...(f === null ? {} : { direct_fence: f }) } });
   const live = { id: "hosted_upload_admission", digest };
   expect(checkMarkerQuietReceipt(direct(), expect_, now, live)).toBe(end);
   const code = (raw: string, dep: { id: string; digest: string } | null) => codeSync(() => checkMarkerQuietReceipt(raw, expect_, now, dep));
@@ -2451,6 +2453,22 @@ test("the credential step, a quiet that credited direct-path attempts: needs its
   expect(code(direct(), { ...live, id: "other_deployment" })).toBe("backlog_ops_bound_quiet_direct_drift");
   // Every other guarantee is untouched by the read-back.
   expect(checkMarkerQuietReceipt(quietReceipt({ end }), expect_, now)).toBe(end);
+  // Malformed or downgraded receipts, with no read-back given: each its own closed code.
+  const noRb = (summary: Record<string, unknown>) => codeSync(() => checkMarkerQuietReceipt(quietReceipt({ end, summary }), expect_, now));
+  expect(noRb({ guarantee: undefined })).toBe("backlog_ops_bound_quiet_guarantee_missing");
+  expect(noRb({ guarantee: 7 })).toBe("backlog_ops_bound_quiet_guarantee_missing");
+  expect(noRb({ guarantee: "observed_quiet_everything" })).toBe("backlog_ops_bound_quiet_guarantee_unknown");
+  for (const g of ["observed_quiet", "observed_quiet_settle", "observed_quiet_with_stale"]) {
+    expect(noRb({ guarantee: g, ...counted(1) })).toBe("backlog_ops_bound_quiet_direct_downgraded");
+    expect(noRb({ guarantee: g, org_results: { org_1: { ...base.org_results.org_1, inbox_direct_r3: 2 } } })).toBe("backlog_ops_bound_quiet_direct_downgraded");
+    expect(noRb({ guarantee: g, totals: { ...base.totals, inbox_direct_r2: 1 } })).toBe("backlog_ops_bound_quiet_direct_downgraded");
+    expect(noRb({ guarantee: g, ...counted(1), direct_fence: fence })).toBe("backlog_ops_bound_quiet_direct_downgraded");
+  }
+  expect(noRb({ guarantee: "observed_quiet_direct_waiting", ...counted(0), direct_fence: fence })).toBe("backlog_ops_bound_quiet_direct_empty");
+  expect(noRb({ guarantee: "observed_quiet_direct_waiting", direct_fence: fence })).toBe("backlog_ops_bound_quiet_direct_empty");
+  expect(noRb({ guarantee: "observed_quiet", ...counted(-1) })).toBe("backlog_ops_bound_quiet_direct_counts");
+  expect(noRb({ guarantee: "observed_quiet", totals: { ...base.totals, inbox_direct_r1: 0.5 } })).toBe("backlog_ops_bound_quiet_direct_counts");
+  expect(noRb({ guarantee: "observed_quiet", ...counted(0) })).toBeNull();
 });
 
 test("the credential step, the bound quiet receipt: this sha and run, the run's scope, the same stop deploy still in force, verdict pass over the scope, stop_at the readback's, read3_end fresh", () => {

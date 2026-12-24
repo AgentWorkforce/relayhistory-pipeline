@@ -940,7 +940,7 @@ Direct-path attempts are credited only on a **direct-fence attestation** beside 
 (`directFenceAttestation`, checked by `checkDirectFenceAttestation`). It must be built by the caller from a read-back
 of the deployment's configuration, never typed. It names the deployment (id and sha256 digest), exactly the run's
 orgs, its read time (at most 15 minutes old when the run starts), and every claimer role (`admission`, `replay`,
-`shepherd`), each on the S3 ledger with `fence_authority: "required"` and `await_authority: true`. Each problem
+`shepherd`: exactly three entries, one per role, none combined, repeated or unknown), each on the S3 ledger with `fence_authority: "required"` and `await_authority: true`. Each problem
 refuses with its own code: `admission_quiet_attest_shape`, `_claimers`, `_sql` (every claimer on SQL), `_mixed` (some
 on SQL), `_unfenced`, `_scope` and `_stale`. With a valid attestation, each LIST also reads the org's fence-authority
 marker and the deployment-wide one; either present fails the org (`fence_marker_present`). An attempt is then
@@ -949,13 +949,18 @@ carries the status's receipt (`r=`) and received time (`a=`). The status sits in
 in the user-and-origin machine directory, so their `m=` segments differ by design. An inconsistent or invalid status
 fails the org (`inbox_direct_unlinked`); a consistent status naming another, finished attempt is neutral. Status
 objects are listed after the attempts, per workspace with a pending attempt, only those modified no earlier than one
-hour before that workspace's own oldest pending attempt. Each is at most 4 KiB (`admission_quiet_status_too_large`),
-eight are read at a time, and the run's budget is checked on every page and read (`admission_quiet_budget`). A store
+hour before that workspace's own oldest pending attempt. Each is at most 4 KiB (`admission_quiet_status_too_large`), read
+incrementally and cancelled at the first byte past it. At most 20,000 pending keys and 20,000 status keys are kept per
+org and LIST (`admission_quiet_pending_cap`, `admission_quiet_status_cap`; an unattested run keeps no key, it only
+counts). Eight are read at a time, and the run's budget is checked on every page and read (`admission_quiet_budget`). A store
 error refuses (`admission_quiet_status_<code>`, `admission_quiet_marker_<code>`). The reads use the read role's existing
 `s3:GetObject` under `96bulls/*`. The summary records the attested deployment (`direct_fence`: `deployment_id`, the
 digest in two halves `deployment_digest_a`/`_b`, `read_at_ms`, `claimers`).
 
-**Marker handoff.** marker-execute's credential step (`checkMarkerQuietReceipt`) refuses a quiet that passed as
+**Marker handoff.** marker-execute's credential step (`checkMarkerQuietReceipt`) first holds the quiet's guarantee to
+the closed set (`backlog_ops_bound_quiet_guarantee_missing`, `_guarantee_unknown`) and to its direct-path counts: every
+`inbox_direct_r*` (per org and total) a non-negative integer (`backlog_ops_bound_quiet_direct_counts`), a positive one
+only under `observed_quiet_direct_waiting` (`_direct_downgraded`), which needs one (`_direct_empty`). It then refuses a quiet that passed as
 `observed_quiet_direct_waiting` unless its summary carries the attestation (`backlog_ops_bound_quiet_direct_unattested`)
 and the live deployment, read back right before the write, is given (`backlog_ops_bound_quiet_direct_no_readback`) and
 equal to it (`backlog_ops_bound_quiet_direct_drift`). The runner (`scripts/ops/direct-s3-empty-cohort.sh`) requires the

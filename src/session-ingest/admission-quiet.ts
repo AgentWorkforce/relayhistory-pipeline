@@ -49,7 +49,7 @@
  * (inbox_direct_unlinked); a consistent status naming another (finished) attempt is neutral. Status objects are listed
  * AFTER the attempts (promoteUpload writes the status first), per workspace with a pending attempt, only those modified
  * no earlier than ADMISSION_QUIET_STATUS_MARGIN_MS before that workspace's own oldest pending attempt; each is at most
- * UPLOAD_STATUS_MAX_BYTES (larger refuses: admission_quiet_status_too_large), read ADMISSION_QUIET_STATUS_CONCURRENCY at
+ * UPLOAD_STATUS_MAX_BYTES (larger refuses: admission_quiet_status_too_large; read incrementally and cancelled at the first byte past it), at most ADMISSION_QUIET_MAX_STATUS_KEYS kept (admission_quiet_status_cap; pending keys likewise, admission_quiet_pending_cap), read ADMISSION_QUIET_STATUS_CONCURRENCY at
  * a time, and the run's budget is checked on every page and read (admission_quiet_budget). A store error refuses
  * (admission_quiet_status_<code>, admission_quiet_marker_<code>). The reads use the read role's existing s3:GetObject
  * under the key root.
@@ -92,7 +92,7 @@
  */
 import { presenceClientOptions } from "./session-presence.ts";
 import { pendingAdmissions } from "./async-admission.ts";
-import { isObjectStoreError, objectKey, readAll, type ObjectStore } from "../shared/vendor.ts";
+import { isObjectStoreError, objectKey, type ObjectStore } from "../shared/vendor.ts";
 import { UPLOAD_STATUS_KEY, UPLOAD_STATUS_MAX_BYTES, uploadStatusLink } from "./upload-admission.ts";
 import { fenceAuthorityKey, orgFenceAuthorityKey } from "./ledger-s3.ts";
 
@@ -270,6 +270,34 @@ export interface QuietInboxOptions {
 export const ADMISSION_QUIET_STATUS_MARGIN_MS = 60 * 60 * 1000;
 /** Status object reads in flight at once, per LIST. */
 export const ADMISSION_QUIET_STATUS_CONCURRENCY = 8;
+/** Attested runs: the most pending attempt keys kept for one org's LIST (more refuses: admission_quiet_pending_cap). */
+export const ADMISSION_QUIET_MAX_PENDING_KEYS = 20_000;
+/** Attested runs: the most status keys kept to read for one org's LIST (more refuses: admission_quiet_status_cap). */
+export const ADMISSION_QUIET_MAX_STATUS_KEYS = 20_000;
+
+/**
+ * A body read incrementally, at most `max` bytes: at the first byte past it the stream is cancelled and the read
+ * refuses (admission_quiet_status_too_large), so an oversized object is never buffered whole.
+ */
+export async function readCapped(body: ReadableStream<Uint8Array>, max: number): Promise<Uint8Array> {
+  const reader = body.getReader(), parts: Uint8Array[] = [];
+  let n = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      n += value.length;
+      if (n > max) { await reader.cancel().catch(() => undefined); fail("admission_quiet_status_too_large"); }
+      parts.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
 const ATTEMPT_MS = /\/a=([0-9]{15})-[0-9a-f]{16}\.ndjson\.zst$/u;
 const storeCode = (e: unknown) => String((e as { code: string }).code).replace(/[^a-z0-9_]/gu, "_").slice(0, 20);
 const storeFail = (prefix: string, e: unknown): never => {
@@ -289,13 +317,20 @@ export async function admissionQuietInbox(store: ObjectStore, org: string, opts:
   if (!ORG_UUID.test(org)) fail("admission_quiet_args");
   const now = opts.now ?? Date.now;
   const budget = () => { if (opts.deadlineMs !== undefined && now() > opts.deadlineMs) fail("admission_quiet_budget"); };
+  // Unattested: a streaming count, no key kept (as before). Attested: the keys, at most ADMISSION_QUIET_MAX_PENDING_KEYS.
   const pending: string[] = [];
+  let total = 0;
   try {
-    for await (const m of pendingAdmissions(store, ADMISSION_QUIET_KEY_ROOT, { nowMs: 0, olderThanMs: Number.NEGATIVE_INFINITY, orgId: org, onPage: budget })) pending.push(m.key);
+    for await (const m of pendingAdmissions(store, ADMISSION_QUIET_KEY_ROOT, { nowMs: 0, olderThanMs: Number.NEGATIVE_INFINITY, orgId: org, onPage: budget })) {
+      total++;
+      if (!opts.classify) continue;
+      if (pending.length >= ADMISSION_QUIET_MAX_PENDING_KEYS) fail("admission_quiet_pending_cap");
+      pending.push(m.key);
+    }
   } catch (e) {
     storeFail("inbox", e);
   }
-  if (!opts.classify) return { inbox: pending.length, inbox_direct: 0, inbox_unlinked: 0, marker_present: 0 };
+  if (!opts.classify) return { inbox: total, inbox_direct: 0, inbox_unlinked: 0, marker_present: 0 };
   // The marker, the org's own or the deployment-wide one: either lets claims through, so the deferral no longer holds.
   let marker = 0;
   for (const key of [orgFenceAuthorityKey(ADMISSION_QUIET_KEY_ROOT, org), fenceAuthorityKey(ADMISSION_QUIET_KEY_ROOT)]) {
@@ -313,7 +348,7 @@ export async function admissionQuietInbox(store: ObjectStore, org: string, opts:
     oldest.set(ws[1]!, Math.min(oldest.get(ws[1]!) ?? Number.POSITIVE_INFINITY, t));
   }
   const linked = new Set<string>();
-  let unlinked = 0;
+  let unlinked = 0, retained = 0;
   for (const [ws, first] of [...oldest].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     const prefix = `${orgPrefix}v1/${ws}/`, since = first - ADMISSION_QUIET_STATUS_MARGIN_MS;
     const candidates: string[] = [];
@@ -326,6 +361,7 @@ export async function admissionQuietInbox(store: ObjectStore, org: string, opts:
         const key = String(item.key);
         if (!key.startsWith(prefix) || !UPLOAD_STATUS_KEY.test(key) || item.lastModified.getTime() < since) continue;
         if (item.size > UPLOAD_STATUS_MAX_BYTES) fail("admission_quiet_status_too_large");
+        if (++retained > ADMISSION_QUIET_MAX_STATUS_KEYS) fail("admission_quiet_status_cap");
         candidates.push(key);
       }
       cursor = page.nextCursor;
@@ -338,12 +374,11 @@ export async function admissionQuietInbox(store: ObjectStore, org: string, opts:
         const key = candidates[next++]!;
         budget();
         let raw: Uint8Array;
-        try { raw = await readAll((await store.getObject(objectKey(key))).body); } catch (e) {
+        try { raw = await readCapped((await store.getObject(objectKey(key))).body, UPLOAD_STATUS_MAX_BYTES); } catch (e) {
           // Gone since the listing: it names nothing now (an attempt it named stays counted, the safe side).
           if (isObjectStoreError(e, "not_found")) continue;
           return storeFail("status", e);
         }
-        if (raw.length > UPLOAD_STATUS_MAX_BYTES) fail("admission_quiet_status_too_large");
         const link = uploadStatusLink(raw);
         if (link === null) { unlinked++; continue; }
         if (link.state !== "handed_off") continue;
@@ -353,6 +388,7 @@ export async function admissionQuietInbox(store: ObjectStore, org: string, opts:
       }
     };
     await Promise.all(Array.from({ length: Math.min(ADMISSION_QUIET_STATUS_CONCURRENCY, candidates.length) }, worker));
+    budget();   // after the last read too: a slow final GET never passes the deadline unnoticed
   }
   const direct = pending.filter((k) => linked.has(k)).length;
   return { inbox: pending.length - direct, inbox_direct: direct, inbox_unlinked: unlinked, marker_present: marker };
@@ -383,13 +419,16 @@ export function checkDirectFenceAttestation(v: unknown, orgs: readonly string[],
       !keysAre(v.deployment, "digest,id") || typeof v.deployment.id !== "string" || !/^[a-z][a-z0-9_]{0,39}$/u.test(v.deployment.id) ||
       typeof v.deployment.digest !== "string" || !/^[0-9a-f]{64}$/u.test(v.deployment.digest) ||
       !Array.isArray(v.orgs) || v.orgs.length > ADMISSION_QUIET_MAX_ORGS || !v.orgs.every((o) => typeof o === "string" && ORG_UUID.test(o)) ||
-      !Array.isArray(v.claimers) || !v.claimers.every((c) => keysAre(c, "await_authority,fence_authority,ledger,role") &&
+      !Array.isArray(v.claimers) || v.claimers.length > 16 || !v.claimers.every((c) => keysAre(c, "await_authority,fence_authority,ledger,role") &&
         typeof c.role === "string" && (c.ledger === "s3" || c.ledger === "sql") && (c.fence_authority === "required" || c.fence_authority === "off") &&
         typeof c.await_authority === "boolean"))
     fail("admission_quiet_attest_shape");
   const a = v as unknown as DirectFenceAttestation;
-  const roles = a.claimers.map((c) => c.role).sort();
-  if (roles.join(",") !== [...DIRECT_FENCE_CLAIMER_ROLES].sort().join(",")) fail("admission_quiet_attest_claimers");
+  // Exactly one entry per role, each a member of the enum (never a combined, duplicate, unknown or missing role).
+  const roles = a.claimers.map((c) => c.role);
+  if (roles.length !== DIRECT_FENCE_CLAIMER_ROLES.length || new Set(roles).size !== roles.length ||
+      !roles.every((r) => (DIRECT_FENCE_CLAIMER_ROLES as readonly string[]).includes(r)))
+    fail("admission_quiet_attest_claimers");
   const sql = a.claimers.filter((c) => c.ledger === "sql").length;
   if (sql === a.claimers.length) fail("admission_quiet_attest_sql");
   if (sql !== 0) fail("admission_quiet_attest_mixed");

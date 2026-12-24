@@ -10,7 +10,10 @@ import { countsOnly } from "../backlog-ops.ts";
 import { ObjectStoreError, objectKey, type ObjectStore } from "../../shared/vendor.ts";
 import {
   ADMISSION_QUIET_SETTLE_MS,
+  ADMISSION_QUIET_MAX_PENDING_KEYS,
+  ADMISSION_QUIET_MAX_STATUS_KEYS,
   ADMISSION_QUIET_STATUS_CONCURRENCY,
+  readCapped,
   checkDirectFenceAttestation,
   admissionQuietInbox,
   admissionQuietMain,
@@ -261,6 +264,13 @@ test("attestation: a fenced one for exactly the run's orgs passes; missing roles
   expect(checkDirectFenceAttestation(attestation(orgs, T), orgs, T).deployment.digest).toBe("e".repeat(64));
   const code = (v: unknown, now = T) => fail(() => checkDirectFenceAttestation(v, orgs, now));
   expect(code(attestation(orgs, T, { claimers: attestation(orgs, T).claimers.slice(0, 2) }))).toBe("admission_quiet_attest_claimers");
+  // One entry whose role is the three joined, a duplicate role, an unknown role: never read as the three.
+  const one = attestation(orgs, T).claimers[0]!;
+  expect(code(attestation(orgs, T, { claimers: [{ ...one, role: "admission,replay,shepherd" }] }))).toBe("admission_quiet_attest_claimers");
+  expect(code(attestation(orgs, T, { claimers: [{ ...one, role: "admission,replay" }, { ...one, role: "shepherd" }] }))).toBe("admission_quiet_attest_claimers");
+  expect(code(attestation(orgs, T, { claimers: ["admission", "admission", "replay"].map((role) => ({ ...one, role })) }))).toBe("admission_quiet_attest_claimers");
+  expect(code(attestation(orgs, T, { claimers: ["admission", "replay", "other"].map((role) => ({ ...one, role })) }))).toBe("admission_quiet_attest_claimers");
+  expect(code(attestation(orgs, T, { claimers: Array.from({ length: 17 }, () => one) }))).toBe("admission_quiet_attest_shape");
   expect(code(attestation(orgs, T, { claimers: [...attestation(orgs, T).claimers, attestation(orgs, T).claimers[0]] }))).toBe("admission_quiet_attest_claimers");
   expect(code(attestation(orgs, T, { claimers: attestation(orgs, T).claimers.map((c) => ({ ...c, ledger: "sql" })) }))).toBe("admission_quiet_attest_sql");
   expect(code(attestation(orgs, T, {}, { ledger: "sql" }))).toBe("admission_quiet_attest_mixed");
@@ -366,6 +376,41 @@ test("inbox, attested (cost): workspace-local cutoffs, bounded reads in flight, 
   // Gone between the listing and the read: names nothing (the attempt stays counted).
   const gone = { ...bodyStore([direct(ORG_A, 1, T)[1]!]), list: bodyStore(direct(ORG_A, 1, T)).list } as ObjectStore;
   expect(await admissionQuietInbox(gone, ORG_A, CLASSIFY)).toEqual(counts(1, 0));
+});
+
+test("readCapped: an oversized multi-chunk body is cancelled at the first byte past the cap, never buffered whole; a small one reads whole", async () => {
+  let pulls = 0, cancelled = false;
+  const big = new ReadableStream<Uint8Array>({ pull(c) { pulls++; c.enqueue(new Uint8Array(1024)); if (pulls === 100) c.close(); }, cancel() { cancelled = true; } }, { highWaterMark: 0 });
+  expect(await readCapped(big, 4096).then(() => null, (e) => (e as Error).message)).toBe("admission_quiet_status_too_large");
+  expect(cancelled).toBe(true);
+  expect(pulls).toBeLessThanOrEqual(6);
+  const small = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array([1, 2])); c.enqueue(new Uint8Array([3])); c.close(); } });
+  expect([...(await readCapped(small, 4096))]).toEqual([1, 2, 3]);
+  // Through the inbox: the listing says 10 bytes, the GET streams 100 KiB in chunks; the read stops early and refuses.
+  let gets = 0, served = 0;
+  const liar = { ...bodyStore([{ key: statusKey(ORG_A, 1), lastModified: T, size: 10 }, { key: attemptAt(ORG_A, T), size: 4096, lastModified: T }]),
+    getObject: async () => { gets++; return { body: new ReadableStream<Uint8Array>({ pull(c) { served++; c.enqueue(new Uint8Array(1024)); if (served === 100) c.close(); } }, { highWaterMark: 0 }) }; } } as unknown as ObjectStore;
+  expect(await admissionQuietInbox(liar, ORG_A, CLASSIFY).then(() => null, (e) => (e as Error).message)).toBe("admission_quiet_status_too_large");
+  expect([gets, served <= 6]).toEqual([1, true]);
+});
+
+test("inbox: unattested counts by streaming (no cap applies); attested keeps keys only up to its caps (closed codes); the deadline is checked after the last read", async () => {
+  const n = ADMISSION_QUIET_MAX_PENDING_KEYS + 1;
+  const many = Array.from({ length: n }, (_, i) => ({ key: attemptAt(ORG_A, T + i), size: 4096, lastModified: T }));
+  expect(await admissionQuietInbox(bodyStore(many), ORG_A)).toEqual(counts(n, 0));
+  expect(await admissionQuietInbox(bodyStore(many), ORG_A, CLASSIFY).then(() => null, (e) => (e as Error).message)).toBe("admission_quiet_pending_cap");
+  const statuses = Array.from({ length: ADMISSION_QUIET_MAX_STATUS_KEYS + 1 }, (_, i) => ({ key: statusKey(ORG_A, i + 1), lastModified: T, size: 100 }));
+  const gets: string[] = [];
+  expect(await admissionQuietInbox(bodyStore([...statuses, { key: attemptAt(ORG_A, T), size: 4096, lastModified: T }], gets), ORG_A, CLASSIFY)
+    .then(() => null, (e) => (e as Error).message)).toBe("admission_quiet_status_cap");
+  expect(gets).toEqual([]);   // refused while listing, before any read
+  // The only GET outlasts the deadline: refused after it, never returned as a count.
+  let clock = 0;
+  const slow = { ...bodyStore(direct(ORG_A, 1, T)) } as Record<string, any>;
+  const get = slow.getObject;
+  slow.getObject = async (k: unknown) => { const r = await get(k); clock = 100; return r; };
+  expect(await admissionQuietInbox(slow as ObjectStore, ORG_A, { classify: true, deadlineMs: 50, now: () => clock }).then(() => null, (e) => (e as Error).message))
+    .toBe("admission_quiet_budget");
 });
 
 test("main: unattested runs pass classify=false and refuse an answer that credits anything; a LIST answer that is not counts refuses", async () => {
