@@ -25,9 +25,11 @@
 //   node flows/lib/remote-ci.mjs idle
 //
 // The idle check AGENTS.md ("Overlapping runs") asks for before a dispatch:
-// it reads every run of both gate workflows and exits 0 with IDLE only when
-// none is unfinished, other than the original queued attempts of the
-// WEDGED_RUNS GitHub will not end. It grants no authority to dispatch.
+// it reads every run of both gate workflows, then re-checks the newest runs,
+// every unfinished state and the wedged runs themselves, and exits 0 with
+// IDLE only when none is unfinished other than the original queued attempts
+// of the WEDGED_RUNS GitHub will not end. Changed or unverifiable evidence
+// prints NOT IDLE (freeze). It grants no authority to dispatch.
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -234,14 +236,20 @@ function listingGap(file, pages) {
   return "";
 }
 
+const runsPath = (file, page) => `repos/{owner}/{repo}/actions/workflows/${file}/runs?per_page=${RUNS_PAGE}&page=${page}`;
+const statePath = (file, state) => `repos/{owner}/{repo}/actions/workflows/${file}/runs?status=${state}&per_page=${RUNS_PAGE}`;
+const runPath = (id) => `repos/{owner}/{repo}/actions/runs/${id}`;
+// A failed read throws: an unreadable workflow is never taken for an idle one.
+const ghJson = (path) => JSON.parse(gh("api", path));
+
 /**
- * Reads one gate workflow's complete run listing, page by page, with `fetchPage(file, page)` (gh by default). It
- * stops at total_count, at an empty page, or one page past what total_count allows; idleVerdict judges the result.
+ * Reads one gate workflow's complete run listing, page by page, with `getJson(path)` (gh by default). It stops at
+ * total_count, at an empty page, or one page past what total_count allows; idleVerdict judges the result.
  */
-export function listRuns(file, fetchPage = ghRunsPage) {
+export function listRuns(file, getJson = ghJson) {
   const pages = [];
   for (let page = 1; ; page++) {
-    const body = fetchPage(file, page);
+    const body = getJson(runsPath(file, page));
     pages.push(body);
     const total = pages[0]?.total_count;
     const seen = pages.reduce((n, p) => n + (Array.isArray(p?.workflow_runs) ? p.workflow_runs.length : 0), 0);
@@ -250,13 +258,64 @@ export function listRuns(file, fetchPage = ghRunsPage) {
   }
 }
 
-// A failed read throws: an unreadable workflow is never taken for an idle one.
-const ghRunsPage = (file, page) =>
-  JSON.parse(gh("api", `repos/{owner}/{repo}/actions/workflows/${file}/runs?per_page=${RUNS_PAGE}&page=${page}`));
+/** Every run status GitHub counts as unfinished, for the final check's filtered reads. */
+export const ACTIVE_STATES = Object.freeze(["queued", "waiting", "pending", "requested", "in_progress"]);
+/** The final check must finish within this, or its evidence is stale. */
+export const FRESHNESS_BUDGET_MS = 30_000;
 
-/** The idle check against GitHub, for this checkout's repository. */
-export function idle(files = Object.keys(WORKFLOWS), fetchPage = ghRunsPage) {
-  return idleVerdict(files.map((file) => ({ file, pages: listRuns(file, fetchPage) })));
+/**
+ * The final freshness check, run after a complete scan read idle and immediately before IDLE is reported: the scan
+ * takes minutes and its pages are read at different times, so a run that started, was rerun or was picked up after
+ * its page was read is invisible to it. For each workflow it re-reads (a few seconds, bounded by
+ * FRESHNESS_BUDGET_MS):
+ *   - the newest page: the same total_count and the same newest run ids, in order, as the scan's first page, so no
+ *     run was created or deleted since the scan;
+ *   - every unfinished state (status-filtered, complete pages only): any run there other than a wedged original
+ *     attempt in `queued` is busy, which also covers an older run rerun during the scan;
+ * and each wedged run the scan ignored, directly by id, which must still be its original queued attempt.
+ * `busy` holds what is running now; `changed` holds evidence that changed or could not be verified (freeze).
+ */
+export function freshness(scan, ignored, getJson = ghJson, now = Date.now) {
+  const busy = [], changed = [];
+  const started = now();
+  const ids = (runs) => (Array.isArray(runs) ? runs.map((r) => r?.id).join(",") : "");
+  for (const { file, pages } of scan) {
+    const before = pages[0];
+    const first = getJson(runsPath(file, 1));
+    if (first?.total_count !== before.total_count) changed.push(`${file}: total_count ${before.total_count} -> ${first?.total_count}`);
+    else if (ids(first.workflow_runs) !== ids(before.workflow_runs)) changed.push(`${file}: the newest runs changed`);
+    for (const state of ACTIVE_STATES) {
+      const page = getJson(statePath(file, state));
+      const runs = page?.workflow_runs;
+      if (!Array.isArray(runs) || !Number.isSafeInteger(page.total_count) || page.total_count !== runs.length) {
+        changed.push(`${file} ${state}: listing unverifiable`);
+        continue;
+      }
+      for (const run of runs) {
+        if (state === "queued" && wedged(file, run)) continue;
+        busy.push({ file, id: run?.id, status: run?.status ?? state, attempt: run?.run_attempt, url: run?.html_url });
+      }
+    }
+  }
+  for (const w of WEDGED_RUNS.filter((w) => ignored.includes(w.id))) {
+    const run = getJson(runPath(w.id));
+    if (!wedged(w.file, run)) changed.push(`${w.file} run ${w.id} is no longer its original queued attempt`);
+  }
+  const spent = now() - started;
+  if (!(spent <= FRESHNESS_BUDGET_MS)) changed.push(`the final check took ${spent} ms (budget ${FRESHNESS_BUDGET_MS} ms)`);
+  return { busy, changed };
+}
+
+/**
+ * The idle check against GitHub, for this checkout's repository: a complete scan (idleVerdict), then, only if it
+ * read idle, the final freshness check. `changed` is non-empty when the evidence moved or could not be verified.
+ */
+export function idle(files = Object.keys(WORKFLOWS), getJson = ghJson, now = Date.now) {
+  const scan = files.map((file) => ({ file, pages: listRuns(file, getJson) }));
+  const verdict = idleVerdict(scan);
+  if (verdict.busy.length || verdict.incomplete.length) return { ...verdict, changed: [] };
+  const fresh = freshness(scan, verdict.ignored, getJson, now);
+  return { ...verdict, busy: fresh.busy, changed: fresh.changed };
 }
 
 /** The workflow files to dispatch, validated against WORKFLOWS. */
@@ -365,12 +424,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (command === "watch") process.exitCode = (await watch(base, csv)) ? 0 : 1;
     else if (command === "dispatchable") console.log(dispatchable(base || undefined) ? 1 : 0);
     else if (command === "idle") {
-      const { busy, ignored, incomplete } = idle();
+      const { busy, ignored, incomplete, changed } = idle();
       for (const run of busy) console.log(`busy ${run.file} run ${run.id} attempt ${run.attempt} ${run.status} ${run.url ?? ""}`.trim());
       for (const listing of incomplete) console.log(`unreadable listing: ${listing}`);
+      for (const what of changed) console.log(`changed or unverifiable: ${what}`);
       if (ignored.length) console.log(`ignored wedged run(s): ${ignored.join(", ")}`);
-      console.log(busy.length || incomplete.length ? "NOT IDLE" : "IDLE");
-      process.exitCode = busy.length || incomplete.length ? 1 : 0;
+      const freeze = incomplete.length || changed.length;
+      console.log(freeze ? "NOT IDLE (freeze: evidence changed or unverifiable)" : busy.length ? "NOT IDLE" : "IDLE");
+      process.exitCode = busy.length || freeze ? 1 : 0;
     }
     else throw new Error("usage: remote-ci.mjs watch <base-sha> <workflow>[,<workflow>] | dispatchable [ref] | idle");
   } catch (error) {

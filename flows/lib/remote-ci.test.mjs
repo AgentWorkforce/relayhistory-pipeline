@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { SECRET_LIKE, WEDGED_RUNS, WORKFLOWS, idle, idleVerdict, latestRuns, listRuns, parseWorkflows, refuseToPublish, snapshot, staleSnapshots, reviewedNpmrc } from "./remote-ci.mjs";
+import { FRESHNESS_BUDGET_MS, SECRET_LIKE, WEDGED_RUNS, WORKFLOWS, freshness, idle, idleVerdict, latestRuns, listRuns, parseWorkflows, refuseToPublish, snapshot, staleSnapshots, reviewedNpmrc } from "./remote-ci.mjs";
 
 test("the gate dispatches only ci.yml and pg-proof.yml, and both keep their push triggers", () => {
   assert.deepEqual(parseWorkflows("ci.yml,pg-proof.yml"), ["ci.yml", "pg-proof.yml"]);
@@ -103,38 +103,111 @@ test("a listing that is not provably complete is never idle", () => {
   assert.equal(v.incomplete.length, 1);
 });
 
-test("a run changing state while the pages are read is still seen, and a moving listing fails closed", () => {
-  // A paged fake of GitHub's newest-first unfiltered listing, with a hook that changes the runs between page reads.
-  const fake = (runs, between = () => {}) => {
-    let calls = 0;
-    return (file, page) => {
-      if (calls++) between(runs, calls);
-      const own = runs.filter((r) => r.path === `.github/workflows/${file}`).sort((x, y) => y.id - x.id);
-      return { total_count: own.length, workflow_runs: own.slice((page - 1) * 100, page * 100) };
-    };
+// A fake of GitHub's REST reads the idle check makes, over a mutable run table. Every response is a structuredClone,
+// as each real JSON.parse is: changing a run later never rewrites a page already read. `hook(runs, path, call)` runs
+// before every read, so a test can change GitHub between any two reads.
+const fakeGitHub = (runs, hook = () => {}) => {
+  let call = 0;
+  return (path) => {
+    hook(runs, path, call++);
+    const own = (file) => runs.filter((r) => r.path === `.github/workflows/${file}`).sort((x, y) => y.id - x.id);
+    let m;
+    if ((m = /\/workflows\/([^/]+)\/runs\?status=(\w+)&per_page=100$/.exec(path))) {
+      const hits = own(m[1]).filter((r) => r.status === m[2]);
+      return structuredClone({ total_count: hits.length, workflow_runs: hits });
+    }
+    if ((m = /\/workflows\/([^/]+)\/runs\?per_page=100&page=(\d+)$/.exec(path))) {
+      const all = own(m[1]);
+      return structuredClone({ total_count: all.length, workflow_runs: all.slice((m[2] - 1) * 100, m[2] * 100) });
+    }
+    if ((m = /\/actions\/runs\/(\d+)$/.exec(path))) {
+      const run = runs.find((r) => r.id === Number(m[1]));
+      if (!run) throw new Error("HTTP 404");
+      return structuredClone(run);
+    }
+    throw new Error(`unexpected read ${path}`);
   };
-  const history = (file, from, n) => Array.from({ length: n }, (_, i) => ghRun(file, from + i, "completed"));
-  // 250 ci runs over three pages; an old run moves waiting -> queued after page 1 is read: it is busy either way.
-  const waiting = ghRun("ci.yml", 1000, "waiting");
-  const runs = [...history("ci.yml", 2000, 249), waiting, ciWedged(), pgWedged()];
-  const moved = idle(["ci.yml", "pg-proof.yml"], fake(runs, () => { waiting.status = "queued"; }));
-  assert.deepEqual(moved.busy.map((r) => [r.id, r.status]), [[1000, "queued"]]);
-  assert.deepEqual(moved.incomplete, []);
-  // A wedged run picked up mid-read is busy.
-  const runs2 = [...history("ci.yml", 2000, 249), ciWedged()];
-  const picked = idle(["ci.yml"], fake(runs2, (rs) => { rs.find((r) => r.id === 47900218750).status = "in_progress"; }));
-  assert.deepEqual(picked.busy.map((r) => [r.id, r.status]), [[47900218750, "in_progress"]]);
-  // A run created or deleted while paging shifts the listing: NOT IDLE, never a silent miss.
-  const created = idle(["ci.yml"], fake([...history("ci.yml", 2000, 250), ciWedged()], (rs, n) => { if (n === 2) rs.push(ghRun("ci.yml", 9999, "queued")); }));
-  assert.equal(created.incomplete.length, 1);
-  const deleted = idle(["ci.yml"], fake([...history("ci.yml", 2000, 250), ciWedged()], (rs, n) => { if (n === 2) rs.splice(0, 1); }));
-  assert.equal(deleted.incomplete.length, 1);
-  // Paging stops at total_count, and at an empty page short of it (which then fails closed).
+};
+const history = (file, from, n) => Array.from({ length: n }, (_, i) => ghRun(file, from + i, "completed", { conclusion: "success" }));
+// 250 ci runs over three pages (the wedged one sorts onto page 1, ahead of 2000..2248) and 120 pg-proof runs.
+const table = () => [...history("ci.yml", 2000, 249), ciWedged(), ...history("pg-proof.yml", 3000, 119), pgWedged()];
+const scanDone = (path) => /pg-proof\.yml\/runs\?per_page=100&page=2$/.test(path); // the scan's last page read
+
+test("a quiet repository reads IDLE after the scan and the final check", () => {
+  const v = idle(Object.keys(WORKFLOWS), fakeGitHub(table()));
+  assert.deepEqual(v, { busy: [], ignored: [47900218750, 47900221129], incomplete: [], changed: [] });
+});
+
+test("a run changing state while the pages are read is still seen", () => {
+  const runs = table();
+  const old = runs.find((r) => r.id === 2000); // last ci page
+  old.status = "waiting";
+  const v = idle(Object.keys(WORKFLOWS), fakeGitHub(runs, (rs, path, call) => { if (call === 1) old.status = "queued"; }));
+  assert.deepEqual(v.busy.map((r) => [r.id, r.status]), [[2000, "queued"]]);
+});
+
+test("a wedged run picked up after its page was read is caught by the final check", () => {
+  // Page 1 (holding the wedged ci run, queued) is read first; the run is picked up while later pages are read.
+  const v = idle(Object.keys(WORKFLOWS), fakeGitHub(table(), (rs, path, call) => {
+    if (call === 2) rs.find((r) => r.id === 47900218750).status = "in_progress";
+  }));
+  assert.deepEqual(v.busy.map((r) => [r.id, r.status]), [[47900218750, "in_progress"]]);
+  assert.ok(v.changed.some((c) => c.includes("47900218750")));
+});
+
+test("a ci run created while pg-proof is scanned is caught by the final check", () => {
+  const v = idle(Object.keys(WORKFLOWS), fakeGitHub(table(), (rs, path) => {
+    if (scanDone(path) && !rs.some((r) => r.id === 9999)) rs.push(ghRun("ci.yml", 9999, "queued"));
+  }));
+  assert.deepEqual(v.busy.map((r) => [r.file, r.id]), [["ci.yml", 9999]]);
+  assert.ok(v.changed.some((c) => c.startsWith("ci.yml: total_count 250 -> 251")));
+});
+
+test("an older ci run rerun while pg-proof is scanned is caught by the final check", () => {
+  // Same total and the same newest ids: only the filtered reads of unfinished states can see it.
+  const v = idle(Object.keys(WORKFLOWS), fakeGitHub(table(), (rs, path) => {
+    if (scanDone(path)) Object.assign(rs.find((r) => r.id === 2010), { status: "queued", run_attempt: 2 });
+  }));
+  assert.deepEqual(v.busy.map((r) => [r.id, r.status, r.attempt]), [[2010, "queued", 2]]);
+  assert.deepEqual(v.changed, []);
+});
+
+test("the final check freezes on changed or unverifiable evidence", () => {
+  const scanOf = (runs) => Object.keys(WORKFLOWS).map((file) => ({ file, pages: listRuns(file, fakeGitHub(runs)) }));
+  const ignored = [47900218750, 47900221129];
+  // A wedged run whose own record moved to a rerun, though the listings still show it queued.
+  const runs = table();
+  const reads = fakeGitHub(runs);
+  const stale = (path) => (/actions\/runs\/47900221129$/.test(path) ? { ...pgWedged(), run_attempt: 2 } : reads(path));
+  assert.ok(freshness(scanOf(runs), ignored, stale).changed.some((c) => c.includes("47900221129")));
+  // A filtered listing whose total does not match its rows.
+  const short = (path) => (/status=waiting/.test(path) ? { total_count: 1, workflow_runs: [] } : reads(path));
+  assert.ok(freshness(scanOf(runs), ignored, short).changed.some((c) => c.includes("waiting: listing unverifiable")));
+  // A deleted run: the newest page no longer matches.
+  const gone = table();
+  const scan = scanOf(gone);
+  gone.splice(gone.findIndex((r) => r.id === 2248), 1);
+  assert.ok(freshness(scan, ignored, fakeGitHub(gone)).changed.some((c) => c.startsWith("ci.yml: total_count")));
+  // A final check slower than its budget is stale.
+  let t = 0;
+  const clock = () => (t += FRESHNESS_BUDGET_MS + 1);
+  assert.ok(freshness(scanOf(runs), ignored, reads, clock).changed.some((c) => c.includes("budget")));
+  // A wedged run that is gone by the final check (a 404) throws: never idle.
+  const vanished = table().filter((r) => r.id !== 47900221129);
+  assert.throws(() => freshness(scanOf(runs), ignored, fakeGitHub(vanished)), /404/);
+});
+
+test("paging stops at total_count, and at an empty page short of it, which fails closed", () => {
   let reads = 0;
-  listRuns("ci.yml", (file, page) => { reads++; return { total_count: 150, workflow_runs: page === 1 ? history("ci.yml", 1, 100) : history("ci.yml", 101, 50) }; });
+  listRuns("ci.yml", (path) => { reads++; return { total_count: 150, workflow_runs: path.endsWith("page=1") ? history("ci.yml", 1, 100) : history("ci.yml", 101, 50) }; });
   assert.equal(reads, 2);
-  const short = listRuns("ci.yml", (file, page) => ({ total_count: 150, workflow_runs: page === 1 ? history("ci.yml", 1, 100) : [] }));
+  const short = listRuns("ci.yml", (path) => ({ total_count: 150, workflow_runs: path.endsWith("page=1") ? history("ci.yml", 1, 100) : [] }));
   assert.equal(idleVerdict([{ file: "ci.yml", pages: short }]).incomplete.length, 1);
+  // A run created or deleted while paging shifts the listing: NOT IDLE, never a silent miss.
+  const created = idle(["ci.yml"], fakeGitHub([...history("ci.yml", 2000, 250), ciWedged()], (rs, path, call) => { if (call === 1) rs.push(ghRun("ci.yml", 9999, "queued")); }));
+  assert.equal(created.incomplete.length, 1);
+  const deleted = idle(["ci.yml"], fakeGitHub([...history("ci.yml", 2000, 250), ciWedged()], (rs, path, call) => { if (call === 1) rs.splice(0, 1); }));
+  assert.equal(deleted.incomplete.length, 1);
 });
 
 test("only this dispatch's newest run per workflow counts", () => {
