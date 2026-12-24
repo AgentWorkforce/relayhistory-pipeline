@@ -37,7 +37,9 @@ Org ids never go into this repository, a log line, a run input or Relay. Runs re
   (58a3e788): it credits a handed-off direct attempt only under a trusted direct-fence attestation, and the marker
   handoff still needs a live deployment read-back. That branch is not on main. GAP: the attestation builder (a trusted
   source of the deployment read-back) is not written, so even with 58a3e788 on main such an org's quiet cannot reach
-  `marker-execute`. See "Interim path" below. Orgs with no direct uploads are not affected.
+  `marker-execute`. **Such an org is a hard stop for this runbook:** it does not enter a lane-B cohort, and a cohort
+  that finds one stops at step 0a or step 3 (below). It waits until the attestation builder is reviewed and on main.
+  Orgs with no direct uploads are not affected.
 - **Turns.** For every org listed on the stop list, relayhistory's `TURNS_WRITE_PATH` must be `neon` (unset). Turns
   and recovery have no direct path.
 - **The stop-list mechanics from lane A**, all still required:
@@ -66,14 +68,22 @@ Org ids never go into this repository, a log line, a run input or Relay. Runs re
   - The catch-up is bound under 3 h, by `marker-execute` (`marker_deadline_passed`) and by every `drain-execute`
     dispatch.
   - The quiet run's last read must be at most 10 minutes old when the marker writes (`backlog_ops_bound_quiet_stale`).
-- **Overlapping runs and idle checks (AGENTS.md).** The executor's protected window runs from its first protected
-  action, the stop-list write, through its final read-back. Throughout it, the executor records every run of
-  `backlog-ops.yml` and `deploy-private-ingest-worker.yml` and every write to the variables involved, against the
-  writes it expects to make.
+- **Overlapping runs and idle checks (AGENTS.md).** The executor's protected window runs from its **first** action,
+  the `BACKLOG_OPS_ORGS` write in step 0, through the FULL run, every later step, step 9's cleanup and the final
+  read-back after it. Throughout that whole window, the executor records:
+  - every run of `backlog-ops.yml` and `deploy-private-ingest-worker.yml`, dry runs included;
+  - every write to the secrets and variables involved, against the writes it expects to make. These are
+    `BACKLOG_OPS_ORGS` on both backlog environments, `PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS`,
+    `PRIVATE_INGEST_S3_FENCE_MIRROR`, `PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER` and the `BACKLOG_OPS_REARM_*`
+    expectation. Read their `updated_at` at the start, before and after each of its own writes, and at the end.
+
+  The rules inside the window:
   - Before each dispatch, confirm both workflows are idle. Read server-side counts per status (`queued`, `waiting`,
     `pending`, `requested`, `in_progress`), each must be zero.
-  - After the window, confirm that nothing unexpected happened.
+  - After the window, confirm that nothing it did not expect happened.
   - Any unexpected run or write, or any gap in that evidence, means **freeze and report**.
+
+  These checks add to the single-dispatcher, concurrency and stop-list rules below and replace none of them.
 - **Concurrency groups.**
   - Every backlog-ops run holds `guarded-session-schema-production`, so one backlog operation runs at a time, queued
     behind any schema apply.
@@ -86,8 +96,17 @@ Org ids never go into this repository, a log line, a run input or Relay. Runs re
   - Dry modes run in environment `session-schema-production` and executes in `session-backlog-execute`; the
     environment is derived from the mode, never an input.
   - Ingest plans and deploys run in `private-ingest-production`.
-  - Each run waits for its environment's approval. Every write and every deploy is a gated action under the
-    platform's rules (`request_owner_approval`, read back by the executor). Dry runs are not gated.
+- **Dispatch authority, for every dispatch, dry runs included.** Each dispatch in this runbook needs the executor's
+  dispatch authority for that exact dispatch, under AGENTS.md "Owner authority". That covers every dry mode, both quiet
+  runs, `verify-dry`, the ingest plans, and every write, deploy, variable and secret change.
+  - Authority comes from a platform approval (`request_owner_approval`, filed by the executor and read back with
+    `get_owner_approval_request` immediately before acting, its items matching the dispatch exactly), a
+    delegate-marked approval, or the owner's own direct message.
+  - When it rests on a platform approval, **its redemption must succeed** before the dispatch. A refused or
+    unavailable redemption means stop and report. This runbook is stricter here than AGENTS.md's single-use allowance.
+  - **Environment approval is separate.** The GitHub environment's protection (`session-schema-production`,
+    `session-backlog-execute`, `private-ingest-production`) is approved on the run itself, after dispatch. It does not
+    substitute for dispatch authority, and dispatch authority does not substitute for it.
 - **Stop rule for every step.** A run that does not conclude `success`, a refused org, a moved `main` or a scope
   mismatch stops the cohort where it is.
   - Before the marker, a stopped org's uploads get a retryable 503 and the desktop keeps its batches.
@@ -99,11 +118,20 @@ Org ids never go into this repository, a log line, a run input or Relay. Runs re
 Inputs are the workflow's dispatch inputs, and `<sha>` is the frozen `main`. A confirmation is typed exactly as the
 contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
 
+### 0a. Direct-upload check: HARD STOP
+
+- Before step 0, exclude every org whose desktops already upload direct, meaning attempts waiting in its admission
+  inbox for a marker. **If the cohort contains one, stop here.** Take the org out and build the scope without it. Do
+  not run steps 0 to 9 for it. It waits for the attestation builder ("Release conditions").
+- GAP: no mode on main reports per-org direct-upload attempts before the stop. Use the read-only inventory. Step 3 is
+  the backstop: its `inbox_pending` is the same hard stop.
+
 ### 0. Scope
 
 - **Mode and inputs:** none. Set `BACKLOG_OPS_ORGS` (the cohort, comma-separated lowercase UUIDs) on both backlog
   environments, the same value.
-- **Who, and approval:** owner-approved secret write (a gated action).
+- **Dispatch authority:** for the secret write on both environments, with its redemption succeeded.
+- **Who, and approval:** the executor. There is no environment approval: this is a secret write, not a run.
 - **Read-back and pass:** every later receipt's `scope` equals `orgs_<32 hex>`, computed as `backlogOpsScope` does.
   Confirm before starting that no lane-A cohort is open.
 - **Stop and rollback:** restore the secret's prior value. Nothing has run yet.
@@ -119,6 +147,8 @@ contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
   - `backfill-execute`: `sha`, `dry_run=<backfill-dry>`, confirmation `BACKFILL-EXECUTE <sha> DRY <dry>`.
   - Optional on both: `slots_read=org` and `slot_pace_ms`, sized so the sum over the scope fits the job's 355 minutes
     (`docs/backlog-ops-workflow.md`, "Pacing").
+- **Dispatch authority:** for `backfill-dry` and, separately, for `backfill-execute`, each redeemed successfully
+  before its dispatch.
 - **Who, and approval:** the pinned dispatcher. The dry run is approved in `session-schema-production`. The execute is
   approved in `session-backlog-execute` and is a gated write: fences, owner stubs and revision shards.
 - **Read-back and pass:**
@@ -138,6 +168,7 @@ contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
   3. After reviewing the plan (only the stop list changes), run the deploy.
 
   The deploy run is `stop_deploy_run` for every later step.
+- **Dispatch authority:** for the variable write, the plan and the deploy, each redeemed successfully before it.
 - **Who, and approval:** the single dispatcher of `private-ingest-production`. The variable write and the deploy are
   gated. Run the idle pre-check before writing the variable and before each dispatch.
 - **Read-back and pass:**
@@ -163,6 +194,7 @@ contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
 
 - **Mode and inputs:** `admission-quiet-dry`, `sha`, `stop_deploy_run`, optional `quiet_seconds` (300 to 1800; empty
   means 600). No confirmation.
+- **Dispatch authority:** for this dry run, redeemed successfully before the dispatch.
 - **Who, and approval:** the pinned dispatcher, approved in `session-schema-production`. It is read-only and holds the
   guarded group for about `quiet_seconds` plus 2 to 3 minutes, at most 50.
 - **Read-back and pass:**
@@ -174,8 +206,10 @@ contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
 - **Stop and rollback:**
   - A `claim_after_stop` or `inbox_pending` failure means the stop did not take, or uploads are still arriving.
     Recheck step 2.
-  - For an org whose desktops upload direct, `inbox_pending` is the deadlock under "Release conditions". Take that org
-    out of the cohort: new scope, new chain.
+  - **HARD STOP:** `inbox_pending` from direct-upload attempts waiting for the marker is the deadlock under "Release
+    conditions". Do not go on to step 4 for this cohort. End this chain: roll the stop back as in step 2 (before any
+    marker exists), or leave the orgs stopped. Exclude the org at step 0a, and start a new chain with a new scope and
+    a new FULL.
 - **Irreversible:** nothing. It writes nothing.
 
 ### 4. Catch-up: SQL to the S3 ledger, after the stop
@@ -187,9 +221,19 @@ contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
   - `backfill-catchup-execute`: `sha`, `dry_run`, `full_backfill_run`, confirmation
     `BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry> FULL <full>`.
   - `t` (the FULL run's `created_at` minus 15 minutes) comes from the gate, never an input.
+- **Dispatch authority:** for `backfill-catchup-dry` and, separately, for `backfill-catchup-execute`, each redeemed
+  successfully before its dispatch.
 - **Who, and approval:** the pinned dispatcher. The execute is a gated write in `session-backlog-execute`.
 - **Read-back and pass:** all three sections `complete` with `failed` 0, and `revisions_since_ms` equal to the gate's
   `t`. **The 3-hour window starts at this run's `created_at`.** Steps 5 to 8 must fit inside it.
+- **A new catch-up means a new export.** After ANY new `backfill-catchup-execute` (a rerun for `marker_sql_moved`, a
+  pending control, or a lapsed window), repeat `export-execute` (step 5) before any drain. The drain binds a catch-up
+  only with an export created after it. A new catch-up invalidates, for the drain and the marker:
+  - every earlier `export-execute`;
+  - the earlier `marker-dry`, whose `bound_runs` must name exactly the execute's catch-up. Repeat step 6, and step 7
+    with a fresh quiet, if the markers are not yet written. A written marker stays and reports `present`;
+  - any planned `drain-execute` that would bind the old catch-up or the old export;
+  - the old 3-hour window, which is replaced by the new catch-up's.
 - **Stop and rollback:** rerun the catch-up, which restarts the window. Its writes are monotone.
 - **Irreversible:** the same monotone ledger writes as step 1.
 
@@ -203,13 +247,16 @@ contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
   - `export-execute`: `sha`, `dry_run=<export-dry>`, `backfill_run=<FULL>`, confirmation
     `EXPORT-EXECUTE <sha> DRY <dry> BACKFILL <FULL>`. The export binds the **FULL** run, not the catch-up, and must be
     created after the catch-up.
+- **Dispatch authority:** for `export-dry`, `drain-dry` and `export-execute`, each redeemed successfully before its
+  dispatch.
 - **Who, and approval:** the pinned dispatcher. The execute is a gated write: accepted sidecars and per-org
   completion.
 - **Read-back and pass:** the export receipt has `failed = 0`, `fence_late = 0` and `orgs.incomplete = 0`. A nonzero
   `failed` is broken down in `failed_codes`, including `export_proof_mismatch` and `export_lock_lost`. The export
   refuses while the v2 claim-sessions reader gate is off (`export_claim_sessions_gate_off`).
 - **Stop and rollback:** rerun the export. `export_lock_lost` is a hard stop. If the 3-hour window would run out
-  before the drain, start over at step 4.
+  before the drain, start over at step 4, then repeat this step: an export from before the new catch-up can no longer
+  be bound by the drain.
 - **Irreversible:** the sidecars and completion records it writes.
 
 ### 6. Marker dry run
@@ -218,6 +265,7 @@ contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
 
 - **Mode and inputs:** `marker-dry`, `sha`, `backfill_run=<catch-up execute>`, `full_backfill_run=<FULL>`. No
   confirmation.
+- **Dispatch authority:** for this dry run, redeemed successfully before the dispatch.
 - **Who, and approval:** the pinned dispatcher, approved in `session-schema-production`. Read-only.
 - **Read-back and pass:**
   - The receipt shows `sql: unchanged`, the `reshard` counts clean, and every org `ready` or `present`
@@ -241,6 +289,8 @@ contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
      - `stop_deploy_run`, `quiet_run=<this quiet>`;
      - confirmation
        `MARKER-EXECUTE <sha> DRY <dry> BACKFILL <catch-up> FULL <full> STOP <stop> QUIET <quiet> ATTEST <scope id> worker_http_admission_off,control_mirror_on`.
+- **Dispatch authority:** for the quiet run and, separately, for `marker-execute`, each redeemed successfully before
+  its dispatch.
 - **Who, and approval:** the pinned dispatcher, the single dispatcher of `private-ingest-production`. The execute
   holds that group for its whole run, so run the idle pre-check right before it. It is approved in
   `session-backlog-execute` and is a gated write. Check both attested facts against the operator evidence before
@@ -269,6 +319,8 @@ contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
     `DRAIN-EXECUTE <sha> DRY <dry> BACKFILL <catch-up> FULL <full> EXPORT <export> VERIFY_AFTER`.
   - `verify_after` is refused with `max_objects`. When draining in slices, every slice is dispatched while the
     catch-up is under 3 h old, and you run `verify-dry` after the last slice.
+- **Dispatch authority:** for each `drain-execute` (every slice) and for `verify-dry`, each redeemed successfully
+  before its dispatch.
 - **Who, and approval:** the pinned dispatcher. Gated writes in `session-backlog-execute`: the canonical layout, the
   index, re-arm and the `drained` markers.
 - **Read-back and pass:**
@@ -278,8 +330,9 @@ contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
     `.drain/lock.json` lease.
 - **Stop and rollback:**
   - A rerun skips what earlier runs wrote, through the create-only `drained` markers.
-  - If the window passes before the drain is done, start over at step 4: a new catch-up, then export, marker-dry and
-    drain. The marker already written is a no-op `present`. A new `drain-execute` must bind the new catch-up.
+  - If the window passes before the drain is done, start over at step 4: a new catch-up, then a **new
+    `export-execute`**, then the drain. The new `drain-execute` binds the new catch-up and the new export. The old
+    export is invalid for it. The marker already written stays, a no-op `present`.
   - `missing` with stages already drained: use `rematerialize=on`, after checking with `verify-dry`.
 - **Irreversible:** the canonical bytes and the `drained` markers.
 - **Pacing:** marking and draining orgs with large sessions can flood the indexer. Watch its queue depth between
@@ -299,6 +352,8 @@ contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
   2. Afterwards, restore `BACKLOG_OPS_ORGS`.
 
   Remove the cohort only with `..._STOPPED_BY_MARKER=true` deployed, and only if at least one other org stays listed.
+- **Dispatch authority:** for the variable write, the plan, the deploy and the secret restore, each redeemed
+  successfully before it.
 - **Who, and approval:** the single dispatcher. Gated: a variable write, a deploy and a secret write.
 - **Read-back and pass:**
   - The deploy's read-back passes.
@@ -316,23 +371,15 @@ contract builds it (`docs/backlog-ops-workflow.md`, "Modes and order").
   idle checks and the cancelled-run post-checks, all counts only.
 - GAP: no mode on main builds a cohort-level receipt binding these together. Keep them with the executor's report.
 
-## Interim path for orgs that already upload direct (owner-gated exception, not a default)
+## Dec 22 (historical only)
 
-Until the attestation builder exists, such an org cannot pass step 7. The only way through is the exception used on
-Dec 22: **an operator writes the org's fence-authority marker by hand, on an explicit owner decision**.
+On Dec 22 a fence-authority marker was written by an operator on an owner decision, outside this workflow. That is
+recorded here as history only. **It is not a path in this runbook**, and nothing in this runbook leads to it.
 
-- File it with `request_owner_approval`. Name the exact action (marker writes for a named scope id and org count), the
-  conditions, and the stop criteria. Read the decision back before acting. A leader's decision never substitutes for
-  it.
-- **What it gives up:** `marker-execute`'s bound quiet observation and its live stop re-proof right before the write.
-- **What still applies:**
-  - steps 1 to 6, with a passing `marker-dry` (`orgs_ready`) inside the catch-up's 3-hour window;
-  - the stop and mirror evidence;
-  - the drain (step 8), which still requires a valid marker.
-
-  Record why the quiet could not pass (`inbox_pending` from waiting direct attempts) with the evidence.
-- GAP: no mode on main writes a buffered marker without a passing quiet. This exception runs outside
-  `backlog-ops.yml`, so none of the workflow's gates apply to that write.
+Any future exception would need its own separately reviewed, owner-authorized exception. That exception must
+explicitly cover the failed quiet and the missing live proofs (the bound quiet observation and `marker-execute`'s live
+stop re-proof right before the write). It is never part of this runbook's flow. Until the attestation builder is on
+main, an org with direct-upload attempts stops at step 0a or step 3.
 
 ## Gaps on main, collected
 
@@ -340,9 +387,11 @@ Dec 22: **an operator writes the org's fence-authority marker by hand, on an exp
 2. No tool writes or reads back the stop list or `BACKLOG_OPS_ORGS` for a lane-B cohort (steps 0, 2 and 9).
 3. No mode reads the bucket policy or lifecycle, or checks Desktop compatibility (the release conditions).
 4. No trusted direct-fence attestation builder. The quiet side is on 58a3e788, not on main. Orgs that already upload
-   direct deadlock at quiet.
-5. No mode binds an admission-quiet receipt to the catch-up (`backlog_ops_bound_admission_receipt`). The first quiet
+   direct deadlock at quiet, a hard stop at step 0a or step 3.
+5. No mode reports per-org direct-upload attempts before the stop (step 0a).
+6. No mode binds an admission-quiet receipt to the catch-up (`backlog_ops_bound_admission_receipt`). The first quiet
    gates the catch-up only by the operator's reading.
-6. No mode reads back the admission inbox emptying after the marker (8b).
-7. No mode writes a buffered marker without a passing quiet (the interim path).
-8. No cohort-level receipt (step 10).
+7. No mode reads back the admission inbox emptying after the marker (8b).
+8. No mode writes a buffered marker without a passing quiet. By design this runbook offers no exception (see "Dec 22
+   (historical only)").
+9. No cohort-level receipt (step 10).
