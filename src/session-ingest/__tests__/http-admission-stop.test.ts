@@ -10,7 +10,7 @@ import { sqlLedger } from "../ledger-sql.ts";
 import { HTTP_ADMISSION_STOPPED_ORGS_VAR, HTTP_ADMISSION_STOPPED_RETRY_AFTER_SECONDS, httpAdmissionStoppedOrgs } from "../http-admission-stop.ts";
 import { orgMarkerDoc } from "../fence-authority-marker.ts";
 import { fenceAuthorityKey, orgFenceAuthorityKey } from "../ledger-s3.ts";
-import worker, { ingestApp, ingestSettings, reserveAnalyticsSubrequests, type IngestWorkerEnv } from "../worker.ts";
+import worker, { admitQueueBatch, ingestApp, ingestSettings, reserveAnalyticsSubrequests, type IngestWorkerEnv } from "../worker.ts";
 import { prepareDelivery } from "../vendor/delivery/prepare.ts";
 import { RECOVERY_CONTENT_TYPE, RECOVERY_PROTOCOL } from "../recovery-protocol.ts";
 import { batch, record, scratchStore, TENANT } from "./support.ts";
@@ -109,6 +109,54 @@ describe("the Worker settings", () => {
     await post("unrelated-org");
     expect(sql.length).toBeGreaterThan(0);
   });
+  test("the fleet stop closes legacy uploads for any org and retries late admission messages without opening SQL", async () => {
+    const s = scratchStore();
+    cleanups.push(s.done);
+    const run = (async () => { throw new Error("unexpected SQL"); }) as never;
+    const target = { store: s.store, keyRoot: "96bulls", sleep: async () => {} };
+    const env: IngestWorkerEnv = {
+      ...full,
+      INGEST_ACCEPTANCE_MODE: "buffered",
+      INGEST_EXPECT_GENERATION: "a".repeat(64),
+      INGEST_INLINE_MAX_SESSIONS: "0",
+      INGEST_ASYNC_ADMISSION: "on",
+      INGEST_ADMISSION: { async send() { throw new Error("unexpected queue send"); }, async sendBatch() { throw new Error("unexpected queue send"); } },
+      INGEST_LEGACY_ADMISSION_STOPPED_ALL: "true",
+    };
+    const settings = (await ingestSettings(env))!;
+    const app = ingestApp(env, settings, run, target);
+    const request = (path: string, orgId: string, method: "GET" | "POST" = "POST") => {
+      const identity = encodeIdentity({ ...TENANT, orgId, scopes: [SYNC_SCOPE] });
+      const body = new TextEncoder().encode(method === "POST" ? "{not json" : "");
+      return app.request(path, {
+        method, ...(method === "POST" ? { body } : {}),
+        headers: { [IDENTITY_HEADER]: identity,
+          [SIGNATURE_HEADER]: signRequest(settings.signingKey, Math.floor(Date.now() / 1000), method, path, identity, body) },
+      });
+    };
+    expect(settings.legacyAdmissionStoppedAll).toBe(true);
+    expect((await ingestSettings(full))?.legacyAdmissionStoppedAll).toBeUndefined();
+    expect((await ingestSettings({ ...env, INGEST_LEGACY_ADMISSION_STOPPED_ALL: "false" }))?.legacyAdmissionStoppedAll).toBeUndefined();
+    await expect(ingestSettings({ ...env, INGEST_LEGACY_ADMISSION_STOPPED_ALL: "TRUE" })).rejects.toThrow("INGEST_LEGACY_ADMISSION_STOPPED_ALL");
+    for (const orgId of [TENANT.orgId, "unmarked-org"]) {
+      for (const path of ["/v1/delivery/batches", "/v1/turns/batches", "/v1/delivery/recovery"]) {
+        const result = await request(path, orgId);
+        expect(result.status).toBe(503);
+        expect(result.headers.get("retry-after")).toBe(String(HTTP_ADMISSION_STOPPED_RETRY_AFTER_SECONDS));
+        expect(await result.json()).toMatchObject({ error: { code: "delivery_unavailable" } });
+      }
+    }
+    expect((await request("/v1/delivery/limits", TENANT.orgId, "GET")).status).toBe(200);
+
+    const retries: Array<number | undefined> = [];
+    await admitQueueBatch([{
+      body: { kind: "ingest-admission" },
+      retry: (options) => retries.push(options?.delaySeconds),
+      ack: () => { throw new Error("unexpected queue acknowledgement"); },
+    }], env, settings, () => { throw new Error("unexpected SQL connection"); }, target);
+    expect(retries).toEqual([300]);
+  });
+
   test("a marker GET that would exhaust the retention budget refuses only HTTP admission", async () => {
     const s = scratchStore();
     cleanups.push(s.done);

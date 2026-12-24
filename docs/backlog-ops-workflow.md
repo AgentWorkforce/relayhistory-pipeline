@@ -838,6 +838,25 @@ before anything else, even while executes are dormant.
 - **When to use it.** It is needed only where a drain ran on a build without materialization. Check first with
   `verify-dry` (`missing` > 0 with the stages already drained).
 
+## Fleet cutover after all cohorts
+
+Reconcile the current workspace roster against the completed cohorts. For every workspace, verify the signed Desktop
+upload reaches S3, the legacy admission stop is in force, and the drain and isolation checks pass. Include pending
+admissions, retries, dead letters, and staged data in the final drain readback. Recheck the roster and legacy queue
+immediately before deploying. Keep the per-org markers because the authenticated direct-upload readiness probe
+reads them.
+
+With the applicable owner approvals, write and read back the deployment-wide `fence-authority.json` after the full
+backfill. Set `PRIVATE_INGEST_LEGACY_ADMISSION_STOPPED_ALL=true` in the protected private-ingest environment and run
+the guarded plan and deploy with a live readback. The new Worker refuses all legacy uploads and retries any late
+legacy queue delivery without writing to SQL or acknowledging the message. The S3 consumer still uses its own
+fence-authority checks. The `.stop.json` object is the emergency stop for S3 claims.
+
+After the deploy, confirm a signed legacy request receives a retryable 503 and the Worker logs `http_admission_stopped`.
+Confirm a direct upload reaches an admitted receipt and check that no legacy SQL admission follows the deploy. Reconcile
+any unexpected queue retry against the drain evidence. An approved rollback uses an explicit `false` value in
+the same guarded release, retaining the per-org stops.
+
 ## Admission quiet (admission-quiet-dry)
 
 **Purpose.** A **point-in-time quiet observation** of a scope of 1 to 64 orgs after its ingest-admission stop, before

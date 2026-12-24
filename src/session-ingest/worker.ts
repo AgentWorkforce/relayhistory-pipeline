@@ -185,6 +185,8 @@ export interface IngestWorkerEnv {
   INGEST_HTTP_ADMISSION_STOPPED_ORGS?: string;
   /** Exact "true": a valid own marker also stops HTTP admission (http-admission-stop.ts). */
   [HTTP_ADMISSION_STOPPED_BY_MARKER_VAR]?: string;
+  /** Exact "true": stop legacy uploads after the fleet has drained and moved to S3. */
+  INGEST_LEGACY_ADMISSION_STOPPED_ALL?: string;
   /** off (default) | allowlist | on (upload-admission.ts): the ?uploadKey= admission status only. */
   HISTORY_UPLOAD_DIRECT?: string;
   /** HISTORY_UPLOAD_DIRECT=allowlist: comma-separated org:<id> / ws:<id>. */
@@ -368,6 +370,8 @@ export interface IngestSettings {
   httpAdmissionStoppedOrgs?: ReadonlySet<string>;
   /** Exact-true marker-based HTTP admission stops. Defaults to off. */
   httpAdmissionStoppedByMarker?: true;
+  /** Stop all legacy upload admission after cutover. Defaults to off. */
+  legacyAdmissionStoppedAll?: true;
   /** INGEST_CONTROL_MIRROR_ROLE=on, with s3FenceMirror and HYPERDRIVE_CONTROL_MIRROR. Absent (the default): off. */
   controlMirrorRole?: true;
 }
@@ -442,6 +446,10 @@ export async function ingestSettings(env: IngestWorkerEnv): Promise<IngestSettin
   const controlMirrorRole = controlMirrorRoleFlag(env.INGEST_CONTROL_MIRROR_ROLE, fenceMirror, env.HYPERDRIVE_CONTROL_MIRROR);
   // The fence-authority precondition (decision 0005): a malformed stop list is a loud configuration error, never off.
   const stoppedOrgs = httpAdmissionStoppedOrgs(env.INGEST_HTTP_ADMISSION_STOPPED_ORGS);
+  const stoppedAll = env.INGEST_LEGACY_ADMISSION_STOPPED_ALL ?? "";
+  if (stoppedAll !== "" && stoppedAll !== "true" && stoppedAll !== "false") {
+    throw new Error('session ingest: INGEST_LEGACY_ADMISSION_STOPPED_ALL must be "true" or "false"');
+  }
   // Bounded buffered lock retry (deliver.ts withLockRetry): a budget the deadlines cannot hold refuses startup.
   const lockRetryBudget = lockRetryBudgetMs(env.INGEST_LOCK_RETRY_BUDGET_MS, acceptanceMode);
   // Default off; the secrets are read and validated only when the flag is exactly "1". Isolated: the
@@ -507,6 +515,7 @@ export async function ingestSettings(env: IngestWorkerEnv): Promise<IngestSettin
     ...(fenceMirror ? { s3FenceMirror: true as const } : {}),
     ...(stoppedOrgs ? { httpAdmissionStoppedOrgs: stoppedOrgs } : {}),
     ...(env[HTTP_ADMISSION_STOPPED_BY_MARKER_VAR] === "true" ? { httpAdmissionStoppedByMarker: true as const } : {}),
+    ...(stoppedAll === "true" ? { legacyAdmissionStoppedAll: true as const } : {}),
     ...(controlMirrorRole ? { controlMirrorRole: true as const } : {}),
   };
 }
@@ -688,6 +697,7 @@ export function ingestApp(env: IngestWorkerEnv, settings: IngestSettings, run: R
     ...(settings.sessionErase ? { sessionErase: settings.sessionErase } : {}),
     ...(settings.uploadDirect ? { uploadDirect: settings.uploadDirect } : {}),
     ...(settings.httpAdmissionStoppedOrgs ? { httpAdmissionStoppedOrgs: settings.httpAdmissionStoppedOrgs } : {}),
+    ...(settings.legacyAdmissionStoppedAll ? { legacyAdmissionStoppedAll: true as const } : {}),
     ...(settings.httpAdmissionStoppedByMarker
       ? { httpAdmissionStoppedByMarker: async (orgId: string) => {
         if (markerBudgetExhausted) throw new IngestUnavailable("http_admission", "http_admission_marker_budget_exhausted");
@@ -713,9 +723,10 @@ interface QueueMessage { body: unknown; attempts?: number; ack(): void; retry(o?
  * pg client per batch; every transient failure retries with backoff, then the DLQ.
  */
 export async function admitQueueBatch(messages: QueueMessage[], env: IngestWorkerEnv, settings: IngestSettings | null, connect: (() => { run: Run; end: () => Promise<void> }) | null, target: WriteTarget | null): Promise<void> {
-  if (!settings || !connect || !target) {
+  if (!settings || !connect || !target || settings.legacyAdmissionStoppedAll) {
+    // A late queue delivery after fleet cutover must not reopen SQL or acknowledge an unadmitted upload.
     for (const message of messages) message.retry({ delaySeconds: 300 });
-    log.error("session ingest admission refused", { reason: "not_configured" });
+    log.error("session ingest admission refused", { reason: settings?.legacyAdmissionStoppedAll ? "legacy_admission_stopped_all" : "not_configured" });
     return;
   }
   let custody: ReturnType<typeof custodyConfig>;

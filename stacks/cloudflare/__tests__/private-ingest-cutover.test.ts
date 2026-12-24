@@ -398,6 +398,30 @@ test("turn-fence registration control is strict and independently default-off", 
 });
 
 
+test("the guarded release binds the fleet stop and its explicit rollback to the live Worker version", () => {
+  const env = "PRIVATE_INGEST_LEGACY_ADMISSION_STOPPED_ALL";
+  const name = "INGEST_LEGACY_ADMISSION_STOPPED_ALL";
+  const phase = "baseline-drain";
+  const cutover = { httpAdmissionStoppedByMarker: true, s3FenceMirror: "on" };
+  const old = at(phase, cutover);
+  const stopped = at(phase, { ...cutover, ...privateIngestCutoverFromEnv({ [env]: "true" }) });
+  const rollback = at(phase, { ...cutover, ...privateIngestCutoverFromEnv({ [env]: "false" }) });
+  expect(privateIngestCutoverFromEnv({ [env]: "" })).toEqual({});
+  expect(PRIVATE_INGEST_CUTOVER_KEYS).toContain("legacyAdmissionStoppedAll");
+  expect(sessionIngestVars(stopped.sessionIngest)).toEqual({ ...sessionIngestVars(old.sessionIngest), [name]: "true" });
+  expect(sessionIngestVars(rollback.sessionIngest)).toEqual({ ...sessionIngestVars(old.sessionIngest), [name]: "false" });
+  expect(code(() => privateIngestCutoverFromEnv({ [env]: "TRUE" }))).toBe("private_ingest_profile_stopped_all");
+  const before = live(old), after = live(stopped), reverted = live(rollback);
+  expect(privateIngestTransitionReadback(stopped, before.active, before.version)).toMatchObject({ from: phase, to: phase });
+  expect(privateIngestVersionReadback(stopped, after.active, after.version)).toMatchObject({ phase });
+  expect(() => privateIngestVersionReadback(stopped, before.active, before.version)).toThrow();
+  expect(privateIngestTransitionReadback(rollback, after.active, after.version)).toMatchObject({ from: phase, to: phase });
+  expect(privateIngestVersionReadback(rollback, reverted.active, reverted.version)).toMatchObject({ phase });
+  const invalid = live(old, [{ name, type: "plain_text", text: "TRUE" }]);
+  expect(code(() => privateIngestTransitionReadback(stopped, invalid.active, invalid.version))).toBe("private_ingest_live_cutover");
+  expect(readFileSync(".github/workflows/deploy-private-ingest-worker.yml", "utf8")).toContain(`${env}: \${{ vars.${env} }}`);
+});
+
 test("the guarded release accepts and reads back the marker stop at the current rollout phase", () => {
   const env = "PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER";
   const name = "INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER";

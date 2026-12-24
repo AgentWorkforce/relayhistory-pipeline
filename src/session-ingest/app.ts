@@ -254,6 +254,8 @@ export interface IngestAppDeps {
    * are untouched. It is the fence-authority marker's `workerHttpAdmission: "off"` precondition.
    */
   httpAdmissionStoppedOrgs?: ReadonlySet<string>;
+  /** At fleet cutover the hosted Worker closes every legacy HTTP upload entry. */
+  legacyAdmissionStoppedAll?: true;
   /** When enabled, a valid own fence-authority marker also stops the org's HTTP admission. */
   httpAdmissionStoppedByMarker?: (orgId: string) => Promise<boolean>;
   /**
@@ -626,7 +628,9 @@ export function createIngestApp(deps: IngestAppDeps) {
   const stoppedOrgs = deps.httpAdmissionStoppedOrgs;
   /** INGEST_HTTP_ADMISSION_STOPPED_ORGS: throws the retryable refusal for a stopped org, before the body is parsed and before any ledger call (the /v1 middleware's bounded body read, identity check and, with async admission on, privacy-journal read still run first). */
   const assertHttpAdmissionOpen = async (orgId: string) => {
-    if (stoppedOrgs?.has(orgId) || await deps.httpAdmissionStoppedByMarker?.(orgId)) throw new HttpAdmissionStopped();
+    if (deps.legacyAdmissionStoppedAll || stoppedOrgs?.has(orgId) || await deps.httpAdmissionStoppedByMarker?.(orgId)) {
+      throw new HttpAdmissionStopped();
+    }
   };
   /**
    * A reset or re-enable, bracketed by the privacy journal (async-admission.ts) while async admission
