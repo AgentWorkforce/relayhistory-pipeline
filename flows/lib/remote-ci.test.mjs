@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { SECRET_LIKE, WORKFLOWS, latestRuns, parseWorkflows, refuseToPublish, snapshot, staleSnapshots, reviewedNpmrc } from "./remote-ci.mjs";
+import { ACTIVE_STATES, SECRET_LIKE, WEDGED_RUNS, WORKFLOWS, idleVerdict, latestRuns, parseWorkflows, refuseToPublish, snapshot, staleSnapshots, reviewedNpmrc } from "./remote-ci.mjs";
 
 test("the gate dispatches only ci.yml and pg-proof.yml, and both keep their push triggers", () => {
   assert.deepEqual(parseWorkflows("ci.yml,pg-proof.yml"), ["ci.yml", "pg-proof.yml"]);
@@ -39,6 +39,32 @@ test("the added-line identifier scan finds what a diff adds and ignores what it 
     "-old MARK", "+fine", "+++ MARK hidden as a header", "+MARK plain",
   ].join("\n");
   assert.deepEqual(scanAddedLines(tricky, flag).map((h) => `${h.path}:${h.line}`), ["docs/y.md:4", "docs/y.md:5"]);
+});
+
+test("the idle check ignores exactly the two wedged Dec 7 runs and counts every other unfinished run", () => {
+  assert.deepEqual(WEDGED_RUNS, [{ file: "ci.yml", id: 47900218750 }, { file: "pg-proof.yml", id: 47900221129 }]);
+  assert.ok(Object.isFrozen(WEDGED_RUNS) && WEDGED_RUNS.every(Object.isFrozen));
+  assert.deepEqual(ACTIVE_STATES, ["queued", "waiting", "pending", "requested", "in_progress"]);
+  const page = (file, state, runs, total = runs.length) => ({ file, state, total_count: total, workflow_runs: runs });
+  const run = (id, status) => ({ id, status, html_url: `https://example.invalid/${id}` });
+  // Only the wedged pair is queued: idle.
+  const wedgedOnly = [page("ci.yml", "queued", [run(47900218750, "queued")]), page("pg-proof.yml", "queued", [run(47900221129, "queued")])];
+  assert.deepEqual(idleVerdict(wedgedOnly), { busy: [], ignored: [47900218750, 47900221129], incomplete: [] });
+  // Any other unfinished run, in any active state and either workflow, is busy, beside the wedged ones too.
+  for (const state of ACTIVE_STATES) {
+    const v = idleVerdict([...wedgedOnly, page("pg-proof.yml", state, [run(51000000001, state)])]);
+    assert.deepEqual(v.busy.map((r) => [r.file, r.id, r.status]), [["pg-proof.yml", 51000000001, state]], state);
+  }
+  // The exclusion is by exact numeric id: a near id, the id as a string, or a missing id still counts.
+  for (const id of [47900218751, 4790021875, "47900218750", undefined]) {
+    assert.equal(idleVerdict([page("ci.yml", "queued", [run(id, "queued")])]).busy.length, 1, String(id));
+  }
+  // A wedged id in another workflow's listing is not one of the wedged runs.
+  assert.equal(idleVerdict([page("pg-proof.yml", "queued", [run(47900218750, "queued")])]).busy.length, 1);
+  // A listing GitHub truncated (more runs than the page holds) or malformed fails closed: it is never read as idle.
+  assert.deepEqual(idleVerdict([page("ci.yml", "queued", [run(47900218750, "queued")], 2)]).incomplete, ["ci.yml queued"]);
+  assert.deepEqual(idleVerdict([{ file: "ci.yml", state: "queued", total_count: 1 }]).incomplete, ["ci.yml queued"]);
+  assert.deepEqual(idleVerdict([{ file: "ci.yml", state: "queued", workflow_runs: [] }]).incomplete, ["ci.yml queued"]);
 });
 
 test("only this dispatch's newest run per workflow counts", () => {

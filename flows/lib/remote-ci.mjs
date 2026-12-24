@@ -21,6 +21,12 @@
 //    exit 1 unless every run passed. A SIGTERM or SIGINT (the fleet stopping
 //    this step) deletes the branch too, and each watch first sweeps snapshot
 //    branches an earlier, harder kill left behind.
+//
+//   node flows/lib/remote-ci.mjs idle
+//
+// The idle check AGENTS.md ("Overlapping runs") asks for before a dispatch:
+// exit 0 and IDLE only when neither gate workflow has an unfinished run,
+// other than the WEDGED_RUNS GitHub will not end.
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -157,6 +163,54 @@ export function latestRuns(runs, since, workflows) {
   return [...byWorkflow.values()];
 }
 
+/**
+ * Gate runs GitHub lists as queued but will not end: queued since 2026-12-07 on a commit long gone, they refuse
+ * `gh run cancel` ("completed"), force-cancel (409, "not been queued yet") and delete (403). The idle check (AGENTS.md,
+ * "Overlapping runs") ignores exactly these, each by its numeric id in its own workflow; every other unfinished run
+ * still counts. Remove an entry once GitHub lists that run as completed or gone.
+ */
+export const WEDGED_RUNS = Object.freeze([
+  Object.freeze({ file: "ci.yml", id: 47900218750 }),
+  Object.freeze({ file: "pg-proof.yml", id: 47900221129 }),
+]);
+/** Every run status GitHub counts as unfinished. */
+export const ACTIVE_STATES = Object.freeze(["queued", "waiting", "pending", "requested", "in_progress"]);
+const RUNS_PAGE = 100;
+
+/**
+ * The idle check over the gate workflows' listings, one per workflow file and active state (GitHub's
+ * /actions/workflows/<file>/runs?status=<state> response, with its `file` and `state`): `busy` holds every listed run
+ * that is not a wedged run of that same workflow, `ignored` the wedged ids seen, and `incomplete` each listing that is
+ * malformed or holds fewer runs than its total_count. Idle means `busy` and `incomplete` are both empty.
+ */
+export function idleVerdict(listings) {
+  const busy = [], ignored = [], incomplete = [];
+  for (const { file, state, total_count: total, workflow_runs: runs } of listings) {
+    if (!Array.isArray(runs) || !Number.isInteger(total) || runs.length < total) {
+      incomplete.push(`${file} ${state}`);
+      continue;
+    }
+    for (const run of runs) {
+      if (WEDGED_RUNS.some((w) => w.file === file && w.id === run?.id)) ignored.push(run.id);
+      else busy.push({ file, id: run?.id, status: run?.status ?? state, url: run?.html_url });
+    }
+  }
+  return { busy, ignored, incomplete };
+}
+
+/** Lists the gate workflows' unfinished runs with gh (this checkout's repository) and judges them with idleVerdict. */
+export function idle(files = Object.keys(WORKFLOWS)) {
+  const listings = [];
+  for (const file of files) {
+    for (const state of ACTIVE_STATES) {
+      // A failed listing throws: an unreadable workflow is never taken for an idle one.
+      const page = JSON.parse(gh("api", `repos/{owner}/{repo}/actions/workflows/${file}/runs?status=${state}&per_page=${RUNS_PAGE}`));
+      listings.push({ file, state, total_count: page.total_count, workflow_runs: page.workflow_runs });
+    }
+  }
+  return idleVerdict(listings);
+}
+
 /** The workflow files to dispatch, validated against WORKFLOWS. */
 export function parseWorkflows(csv) {
   const files = String(csv ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -262,7 +316,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     if (command === "watch") process.exitCode = (await watch(base, csv)) ? 0 : 1;
     else if (command === "dispatchable") console.log(dispatchable(base || undefined) ? 1 : 0);
-    else throw new Error("usage: remote-ci.mjs watch <base-sha> <workflow>[,<workflow>] | dispatchable [ref]");
+    else if (command === "idle") {
+      const { busy, ignored, incomplete } = idle();
+      for (const run of busy) console.log(`busy ${run.file} run ${run.id} ${run.status} ${run.url ?? ""}`.trim());
+      for (const listing of incomplete) console.log(`unreadable listing: ${listing}`);
+      if (ignored.length) console.log(`ignored wedged run(s): ${ignored.join(", ")}`);
+      console.log(busy.length || incomplete.length ? "NOT IDLE" : "IDLE");
+      process.exitCode = busy.length || incomplete.length ? 1 : 0;
+    }
+    else throw new Error("usage: remote-ci.mjs watch <base-sha> <workflow>[,<workflow>] | dispatchable [ref] | idle");
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

@@ -39,7 +39,8 @@ kept close to it so fixes can move both ways:
   `lib/review.ts`; `lib/changes.ts` (this repo's machine-local dirs; the lane
   selector is `lib/classify.mjs`); `lib/remote-ci.mjs` (dispatches `ci.yml` and
   `pg-proof.yml`, and refuses secret-like files and production identifiers
-  before a push); `ci.flow.ts` (this repo's lanes and the classifier).
+  before a push; `idle` is the pre-dispatch idle check, which ignores only the
+  `WEDGED_RUNS` GitHub will not end); `ci.flow.ts` (this repo's lanes and the classifier).
 - **New here**: `lib/classify.mjs` (path rules, optional Jev escalation),
   `lib/lane.sh` (credential-free lanes), `lib/publish-guard.mjs`,
   `lib/check-lockfiles.mjs`, `pipeline-e2e.flow.ts`, and their tests.
