@@ -78,13 +78,14 @@ const RUN_STAMP = `search-state-upgrade-test:${process.pid}:${Date.now()}:${Math
  * one side aborts; an abort here drops nothing and is reported. A role someone else created, or one that something
  * still depends on, is left in place.
  */
-async function dropReaderIfOurs(stamp: string = RUN_STAMP): Promise<"absent" | "no_custody" | "not_ours" | "dropped"> {
+async function dropReaderIfOurs(stamp: string = RUN_STAMP, onBackend?: (pid: number) => void): Promise<"absent" | "no_custody" | "not_ours" | "dropped"> {
   const url = process.env.SEARCH_STATE_UPGRADE_PG_URL;
   if (!url) return "absent";
   // Without disposable custody nothing was created, so cleanup makes no connection at all.
   if (process.env.SEARCH_STATE_UPGRADE_PG_DISPOSABLE !== "1") return "no_custody";
   const admin = new pg.Client({ connectionString: url });
   await admin.connect();
+  if (onBackend) onBackend((await admin.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid);
   try {
     await admin.query("BEGIN");
     try {
@@ -354,11 +355,15 @@ test.skipIf(!REAL)("disposable only: a drop waits on a holder of the role row an
     const locked = (await holder.query<{ oid: string }>(`SELECT oid::text AS oid FROM pg_authid WHERE rolname=$1 FOR UPDATE`, [READER])).rows[0]!;
     expect((await holder.query<{ s: string | null }>(`SELECT shobj_description($1::oid,'pg_authid') AS s`, [locked.oid])).rows[0]!.s).toBe(RUN_STAMP);
     const holderPid = (await holder.query<{ pid: number }>(`SELECT pg_backend_pid() AS pid`)).rows[0]!.pid;
-    const pending = dropReaderIfOurs().then((r) => ({ r }), (e: unknown) => ({ e: e as Error & { code?: string } }));
-    // Bounded, observed wait: some backend must be blocked by the holder before the holder replaces the role.
+    let dropPid: number | null = null;
+    const pending = dropReaderIfOurs(RUN_STAMP, (pid) => { dropPid = pid; })
+      .then((r) => ({ r }), (e: unknown) => ({ e: e as Error & { code?: string } }));
+    // Bounded, observed wait: the pending drop itself must be blocked by the holder before the holder replaces the role.
     let waited = false;
     for (let i = 0; i < 100 && !waited; i++) {
-      const rows = await adminQuery<{ n: number }>(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`, [holderPid]);
+      // Only the pending drop's own backend counts: an unrelated waiter on the holder must not satisfy the wait.
+      const rows = dropPid === null ? [{ n: 0 }]
+        : await adminQuery<{ n: number }>(`SELECT (CASE WHEN $1 = ANY(pg_blocking_pids($2)) THEN 1 ELSE 0 END)::int AS n`, [holderPid, dropPid]);
       waited = rows[0]!.n > 0;
       if (!waited) await new Promise((r) => setTimeout(r, 100));
     }
