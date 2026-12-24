@@ -181,8 +181,32 @@ const RUNS_PAGE = 100;
 
 /** Whether `run` (a REST workflow run listed for `file`) is one of the WEDGED_RUNS, still in its original queued attempt. */
 export function wedged(file, run) {
-  return WEDGED_RUNS.some((w) => w.file === file && w.id === run.id && w.createdAt === run.created_at &&
+  return !runGap(file, run) && WEDGED_RUNS.some((w) => w.file === file && w.id === run.id && w.createdAt === run.created_at &&
     run.run_attempt === 1 && run.status === "queued");
+}
+
+/** Why `run` is not a well-formed REST run of `file`'s own workflow (its actual path), or "" when it is. */
+function runGap(file, run) {
+  if (!Number.isSafeInteger(run?.id) || typeof run.status !== "string" || !run.status ||
+    !Number.isSafeInteger(run.run_attempt) || typeof run.created_at !== "string") return "malformed run";
+  if (run.path !== `.github/workflows/${file}`) return "a run of another workflow";
+  return "";
+}
+
+/**
+ * Why `page` is not one well-formed page of `file`'s runs, or "": total_count a nonnegative safe integer, at most a
+ * page of runs, each well-formed (runGap) and not already in `seen` (ids across the pages of one listing).
+ */
+function pageGap(file, page, seen = new Set()) {
+  if (!Number.isSafeInteger(page?.total_count) || page.total_count < 0) return "total_count is not a nonnegative integer";
+  if (!Array.isArray(page.workflow_runs) || page.workflow_runs.length > RUNS_PAGE) return "malformed page";
+  for (const run of page.workflow_runs) {
+    const gap = runGap(file, run);
+    if (gap) return gap;
+    if (seen.has(run.id)) return "a run was listed twice (the listing shifted)";
+    seen.add(run.id);
+  }
+  return "";
 }
 
 /**
@@ -219,20 +243,13 @@ export function idleVerdict(listings) {
 function listingGap(file, pages) {
   if (!Array.isArray(pages) || !pages.length) return "no pages";
   const total = pages[0]?.total_count;
-  if (!Number.isSafeInteger(total) || total < 0) return "total_count is not a nonnegative integer";
-  const ids = new Set();
+  const seen = new Set();
   for (const page of pages) {
-    if (page?.total_count !== total) return "total_count changed while paging";
-    if (!Array.isArray(page.workflow_runs) || page.workflow_runs.length > RUNS_PAGE) return "malformed page";
-    for (const run of page.workflow_runs) {
-      if (!Number.isSafeInteger(run?.id) || typeof run.status !== "string" || !run.status ||
-        !Number.isSafeInteger(run.run_attempt) || typeof run.created_at !== "string" ||
-        run.path !== `.github/workflows/${file}`) return "malformed run";
-      if (ids.has(run.id)) return "a run was listed twice (the listing shifted)";
-      ids.add(run.id);
-    }
+    const gap = pageGap(file, page, seen);
+    if (gap) return gap;
+    if (page.total_count !== total) return "total_count changed while paging";
   }
-  if (ids.size !== total) return `listed ${ids.size} runs of total_count ${total}`;
+  if (seen.size !== total) return `listed ${seen.size} runs of total_count ${total}`;
   return "";
 }
 
@@ -270,6 +287,8 @@ export const FRESHNESS_BUDGET_MS = 30_000;
  * FRESHNESS_BUDGET_MS):
  *   - the newest page: the same total_count and the same newest run ids, in order, as the scan's first page, so no
  *     run was created or deleted since the scan;
+ * Every page and record it reads is validated as the scan's are (well-formed unique runs of that workflow's own path,
+ * a nonnegative safe total), and ids are compared as numbers, strictly and in order.
  *   - every unfinished state (status-filtered, complete pages only): any run there other than a wedged original
  *     attempt in `queued` is busy, which also covers an older run rerun during the scan;
  * and each wedged run the scan ignored, directly by id, which must still be its original queued attempt.
@@ -278,28 +297,32 @@ export const FRESHNESS_BUDGET_MS = 30_000;
 export function freshness(scan, ignored, getJson = ghJson, now = Date.now) {
   const busy = [], changed = [];
   const started = now();
-  const ids = (runs) => (Array.isArray(runs) ? runs.map((r) => r?.id).join(",") : "");
+  // Both sides are validated pages, so ids are safe integers: compared strictly, in order.
+  const sameIds = (a, b) => a.length === b.length && a.every((run, i) => run.id === b[i].id);
   for (const { file, pages } of scan) {
     const before = pages[0];
     const first = getJson(runsPath(file, 1));
-    if (first?.total_count !== before.total_count) changed.push(`${file}: total_count ${before.total_count} -> ${first?.total_count}`);
-    else if (ids(first.workflow_runs) !== ids(before.workflow_runs)) changed.push(`${file}: the newest runs changed`);
+    const firstGap = pageGap(file, first);
+    if (firstGap) changed.push(`${file} newest page: ${firstGap}`);
+    else if (first.total_count !== before.total_count) changed.push(`${file}: total_count ${before.total_count} -> ${first.total_count}`);
+    else if (!sameIds(first.workflow_runs, before.workflow_runs)) changed.push(`${file}: the newest runs changed`);
     for (const state of ACTIVE_STATES) {
       const page = getJson(statePath(file, state));
-      const runs = page?.workflow_runs;
-      if (!Array.isArray(runs) || !Number.isSafeInteger(page.total_count) || page.total_count !== runs.length) {
-        changed.push(`${file} ${state}: listing unverifiable`);
+      const gap = pageGap(file, page);
+      if (gap || page.total_count !== page.workflow_runs.length) {
+        changed.push(`${file} ${state}: listing unverifiable${gap ? ` (${gap})` : ""}`);
         continue;
       }
-      for (const run of runs) {
+      for (const run of page.workflow_runs) {
         if (state === "queued" && wedged(file, run)) continue;
-        busy.push({ file, id: run?.id, status: run?.status ?? state, attempt: run?.run_attempt, url: run?.html_url });
+        busy.push({ file, id: run.id, status: run.status, attempt: run.run_attempt, url: run.html_url });
       }
     }
   }
   for (const w of WEDGED_RUNS.filter((w) => ignored.includes(w.id))) {
     const run = getJson(runPath(w.id));
-    if (!wedged(w.file, run)) changed.push(`${w.file} run ${w.id} is no longer its original queued attempt`);
+    // wedged() checks the run's own path, so a record of another workflow (or none) never passes.
+    if (run?.id !== w.id || !wedged(w.file, run)) changed.push(`${w.file} run ${w.id} is no longer its original queued attempt`);
   }
   const spent = now() - started;
   if (!(spent <= FRESHNESS_BUDGET_MS)) changed.push(`the final check took ${spent} ms (budget ${FRESHNESS_BUDGET_MS} ms)`);

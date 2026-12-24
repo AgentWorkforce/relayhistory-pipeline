@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { FRESHNESS_BUDGET_MS, SECRET_LIKE, WEDGED_RUNS, WORKFLOWS, freshness, idle, idleVerdict, latestRuns, listRuns, parseWorkflows, refuseToPublish, snapshot, staleSnapshots, reviewedNpmrc } from "./remote-ci.mjs";
+import { FRESHNESS_BUDGET_MS, SECRET_LIKE, WEDGED_RUNS, WORKFLOWS, freshness, idle, idleVerdict, latestRuns, listRuns, wedged, parseWorkflows, refuseToPublish, snapshot, staleSnapshots, reviewedNpmrc } from "./remote-ci.mjs";
 
 test("the gate dispatches only ci.yml and pg-proof.yml, and both keep their push triggers", () => {
   assert.deepEqual(parseWorkflows("ci.yml,pg-proof.yml"), ["ci.yml", "pg-proof.yml"]);
@@ -192,6 +192,34 @@ test("the final check freezes on changed or unverifiable evidence", () => {
   let t = 0;
   const clock = () => (t += FRESHNESS_BUDGET_MS + 1);
   assert.ok(freshness(scanOf(runs), ignored, reads, clock).changed.some((c) => c.includes("budget")));
+  // A queued page claiming two runs that are one wedged row twice could hide another run: unverifiable.
+  const doubled = (path) => (/pg-proof\.yml\/runs\?status=queued/.test(path) ? { total_count: 2, workflow_runs: [pgWedged(), pgWedged()] } : reads(path));
+  assert.ok(freshness(scanOf(runs), ignored, doubled).changed.some((c) => c.includes("pg-proof.yml queued: listing unverifiable")));
+  // A queued page listing a run of the other workflow: unverifiable.
+  const foreign = (path) => (/ci\.yml\/runs\?status=queued/.test(path) ? { total_count: 2, workflow_runs: [ciWedged(), pgWedged()] } : reads(path));
+  assert.ok(freshness(scanOf(runs), ignored, foreign).changed.some((c) => c.includes("ci.yml queued: listing unverifiable")));
+  // A direct record with the expected id, time, attempt and status but a wrong or missing path: changed.
+  for (const path of [".github/workflows/ci.yml", undefined]) {
+    const wrong = (p) => (/actions\/runs\/47900221129$/.test(p) ? { ...pgWedged(), path } : reads(p));
+    assert.ok(freshness(scanOf(runs), ignored, wrong).changed.some((c) => c.includes("47900221129")), String(path));
+  }
+  assert.equal(wedged("pg-proof.yml", { ...pgWedged(), path: undefined }), false);
+  // A zero-run scan, then a newest page with no workflow_runs at all: unverifiable, not "the same empty list".
+  const empty = [{ file: "ci.yml", pages: [{ total_count: 0, workflow_runs: [] }] }];
+  const noRows = (path) => (/ci\.yml\/runs\?per_page=100&page=1$/.test(path) ? { total_count: 0 } : { total_count: 0, workflow_runs: [] });
+  assert.ok(freshness(empty, [], noRows).changed.some((c) => c.startsWith("ci.yml newest page: malformed page")));
+  // String ids on the newest page never match the scan's numeric ids.
+  const stringIds = (path) => {
+    const body = reads(path);
+    return /ci\.yml\/runs\?per_page=100&page=1$/.test(path) ? { ...body, workflow_runs: body.workflow_runs.map((r) => ({ ...r, id: String(r.id) })) } : body;
+  };
+  assert.ok(freshness(scanOf(runs), ignored, stringIds).changed.some((c) => c.startsWith("ci.yml newest page: malformed run")));
+  // The same ids in another order: changed.
+  const reordered = (path) => {
+    const body = reads(path);
+    return /ci\.yml\/runs\?per_page=100&page=1$/.test(path) ? { ...body, workflow_runs: [...body.workflow_runs].reverse() } : body;
+  };
+  assert.ok(freshness(scanOf(runs), ignored, reordered).changed.some((c) => c === "ci.yml: the newest runs changed"));
   // A wedged run that is gone by the final check (a 404) throws: never idle.
   const vanished = table().filter((r) => r.id !== 47900221129);
   assert.throws(() => freshness(scanOf(runs), ignored, fakeGitHub(vanished)), /404/);
