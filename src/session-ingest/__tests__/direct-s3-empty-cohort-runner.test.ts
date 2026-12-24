@@ -309,6 +309,14 @@ test("quiet: the guarantee is a closed set; observed_quiet_direct_waiting needs 
   const fence = { attested: true, deployment_id: "hosted_upload_admission", deployment_digest_a: "d" + "e".repeat(32), deployment_digest_b: "d" + "f".repeat(32) };
   expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", ...DIRECT_COUNTED })).err).toContain("without a direct-fence attestation");
   expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", ...DIRECT_COUNTED, direct_fence: { ...fence, attested: false } })).err).toContain("without a direct-fence attestation");
+  // attested must be the JSON boolean true, as backlog-ops requires: never the string "True" or "true", or the number 1.
+  for (const attested of ["True", "true", 1, null]) expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", ...DIRECT_COUNTED,
+    direct_fence: { ...fence, attested } })).err).toContain("without a direct-fence attestation");
+  // The digests and deployment id typed too: a number id, or a digest with a trailing newline, refuses.
+  expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", ...DIRECT_COUNTED, direct_fence: { ...fence, deployment_id: 7 } })).err)
+    .toContain("without a direct-fence attestation");
+  expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", ...DIRECT_COUNTED, direct_fence: { ...fence, deployment_digest_a: fence.deployment_digest_a + "\n" } })).err)
+    .toContain("without a direct-fence attestation");
   expect(tryQuiet(quietEnvelope({ guarantee: "observed_something_new" })).err).toContain("backlog_ops_bound_quiet_guarantee_unknown");
   for (const g of ["observed_quiet", "observed_quiet_settle", "observed_quiet_with_stale"]) expect(tryQuiet(quietEnvelope({ guarantee: g })).code).toBe(0);
   expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", ...DIRECT_COUNTED, direct_fence: fence })).code).toBe(0);

@@ -2451,6 +2451,11 @@ test("the credential step, a quiet that credited direct-path attempts: needs its
   expect(codeSync(() => checkMarkerQuietReceipt(direct(), expect_, now))).toBe("backlog_ops_bound_quiet_direct_no_readback");
   expect(code(direct(null), live)).toBe("backlog_ops_bound_quiet_direct_unattested");
   expect(code(direct({ ...fence, attested: false }), live)).toBe("backlog_ops_bound_quiet_direct_unattested");
+  // attested is the JSON boolean true only (the runner's direct_fence_check matches): "True", "true" and 1 refuse. The
+  // receipt writer refuses "True" itself (not a receipt code), so each is set in the receipt text as a reader would meet it.
+  const withAttested = (v: unknown) => { const raw = direct(); expect(raw.split('"attested":true').length).toBe(2); return raw.replace('"attested":true', `"attested":${JSON.stringify(v)}`); };
+  for (const attested of ["True", "true", 1]) expect(code(withAttested(attested), live)).toBe("backlog_ops_bound_quiet_direct_unattested");
+  expect(code(withAttested(true), live)).toBeNull();
   expect(code(direct({ ...fence, deployment_digest_b: "x" }), live)).toBe("backlog_ops_bound_quiet_direct_unattested");
   // Deployment drift between quiet and the marker handoff: another digest or another deployment.
   expect(code(direct(), { ...live, digest: "e".repeat(64) })).toBe("backlog_ops_bound_quiet_direct_drift");

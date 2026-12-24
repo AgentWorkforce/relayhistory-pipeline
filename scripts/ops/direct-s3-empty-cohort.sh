@@ -327,10 +327,7 @@ verify_quiet() { # $1 run id
   case "$(rf "$j" summary.guarantee)" in
     observed_quiet|observed_quiet_settle|observed_quiet_with_stale) ;;
     observed_quiet_direct_waiting)
-      [ "$(rf "$j" summary.direct_fence.attested)" = True ] &&
-        [[ "$(rf "$j" summary.direct_fence.deployment_digest_a)" =~ ^d[0-9a-f]{32}$ ]] &&
-        [[ "$(rf "$j" summary.direct_fence.deployment_digest_b)" =~ ^d[0-9a-f]{32}$ ]] &&
-        [[ "$(rf "$j" summary.direct_fence.deployment_id)" =~ ^[a-z][a-z0-9_]{0,39}$ ]] ||
+      [ "$(direct_fence_check "$j")" = ok ] ||
         die "quiet passed as observed_quiet_direct_waiting without a direct-fence attestation in its summary" ;;
     *) die "quiet guarantee '$(rf "$j" summary.guarantee)' is not one this runner knows" ;;
   esac
@@ -338,6 +335,19 @@ verify_quiet() { # $1 run id
   want=$(cat "$STATE/stop-readback-created-ms" 2>/dev/null || true)
   [[ "$want" =~ ^[0-9]+$ ]] || die "no live readback recorded for this chain's stop deploy"
   [ "$(rf "$j" summary.stop_at)" = "$want" ] || die "quiet observed stop_at $(rf "$j" summary.stop_at), not this chain's stop deploy ($want)"
+}
+
+# The direct-fence attestation of a direct_waiting quiet, typed as backlog-ops.ts checkMarkerQuietReceipt types it:
+# attested the JSON boolean true (never the string "True"/"true" or the number 1), and the digests and deployment id
+# JSON strings of their exact shape (rf prints text, so it cannot tell these apart). Prints ok or no.
+direct_fence_check() { # $1 receipt
+  python3 -I -c 'import json,re,sys
+try: s=json.load(open(sys.argv[1])).get("summary")
+except Exception: print("no"); sys.exit(0)
+f=s.get("direct_fence") if isinstance(s,dict) else None
+d=lambda k,p: isinstance(f.get(k),str) and re.fullmatch(p,f[k]) is not None
+print("ok" if isinstance(f,dict) and f.get("attested") is True and d("deployment_digest_a",r"d[0-9a-f]{32}")
+  and d("deployment_digest_b",r"d[0-9a-f]{32}") and d("deployment_id",r"[a-z][a-z0-9_]{0,39}") else "no")' "$1"
 }
 
 # backlog-ops.ts checkQuietGuarantee, mirrored exactly: prints ok or the closed code it would refuse with.
