@@ -14,7 +14,11 @@
  * The read role is cluster-wide, so dropping the databases does not remove it. pg-proof runs this test on the same
  * cluster as scripts/pg-proof/auth-upgrade-proof.ts, which refuses a bulls96_read_api that does not match
  * supabase/bootstrap/session_read_api_roles.sql (a plain CREATE ROLE is INHERIT). So the role is dropped again at
- * the end when this test created it, and a role that already existed is left alone.
+ * the end when this run created it, and a role that already existed is left alone. Ownership is proven, not
+ * remembered: the run stamps the role it creates with a per-run nonce (COMMENT ON ROLE) and drops it only while
+ * the stamp is still its own and nothing in any database depends on it (pg_shdepend is cluster-wide), so a role
+ * someone else created or still uses is never dropped. Cleanup attempts every step on its own: each database is
+ * dropped even if another's drop failed, the role step runs after all of them, and every failure is reported.
  */
 import { expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
@@ -63,21 +67,46 @@ ORDER BY 1, 2`;
 
 interface Db { exec(sql: string): Promise<void>; query<T>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>; close(): Promise<void> }
 
-/** Set when this test created the read role on the real server; dropReaderIfCreated removes it. */
-let createdReader = false;
+/** This run's ownership stamp for a read role it creates; a role without exactly this comment is not ours. */
+const RUN_STAMP = `search-state-upgrade-test:${process.pid}:${Date.now()}:${Math.floor(Math.random() * 1e9)}`;
 
-/** Drop the cluster-wide read role if this test created it (after every database that granted to it is dropped). */
-async function dropReaderIfCreated(): Promise<void> {
+/**
+ * Drop the cluster-wide read role only if this run created it (its comment is still RUN_STAMP) and no object or
+ * privilege in any database depends on it. Returns what it did; a role left in place because something still
+ * depends on it is reported, not dropped.
+ */
+async function dropReaderIfOurs(): Promise<"absent" | "not_ours" | "dropped"> {
   const url = process.env.SEARCH_STATE_UPGRADE_PG_URL;
-  if (!url || !createdReader) return;
+  if (!url) return "absent";
   const admin = new pg.Client({ connectionString: url });
   await admin.connect();
   try {
-    await admin.query(`DROP ROLE IF EXISTS ${READER}`);
-    createdReader = false;
+    const role = (await admin.query<{ oid: string; stamp: string | null; deps: number }>(
+      `SELECT r.oid::text AS oid, shobj_description(r.oid,'pg_authid') AS stamp,
+              (SELECT count(*)::int FROM pg_shdepend d WHERE d.refclassid='pg_authid'::regclass AND d.refobjid=r.oid) AS deps
+         FROM pg_roles r WHERE r.rolname=$1`, [READER])).rows[0];
+    if (!role) return "absent";
+    if (role.stamp !== RUN_STAMP) return "not_ours";
+    if (role.deps > 0) throw new Error(`read_role_still_depended_on deps=${role.deps}`);
+    await admin.query(`DROP ROLE ${READER}`);
+    return "dropped";
   } finally {
     await admin.end();
   }
+}
+
+/**
+ * Run every cleanup step even when an earlier one fails, then the final step (the role) after all of them, and
+ * throw every failure together. The failure regressions below drive it directly.
+ */
+async function cleanupAll(steps: Array<() => Promise<unknown>>, last: () => Promise<unknown>): Promise<void> {
+  const errors: unknown[] = [];
+  for (const step of steps) {
+    try { await step(); } catch (error) { errors.push(error); }
+  }
+  try { await last(); } catch (error) { errors.push(error); }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, "cleanup_failed");
 }
 
 /** A fresh database with the read role: PGlite, or a new database on the real server (dropped by close). */
@@ -91,20 +120,32 @@ async function database(): Promise<Db> {
   const admin = new pg.Client({ connectionString: url });
   await admin.connect();
   const name = `search_state_upgrade_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
-  await admin.query(`CREATE DATABASE ${name}`);
-  const existed = (await admin.query<{ existed: boolean }>(`SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='${READER}') AS existed`)).rows[0]!.existed;
-  if (!existed) {
-    await admin.query(`CREATE ROLE ${READER}`);
-    createdReader = true;
+  let created = false;
+  let client: pg.Client | null = null;
+  // A partial setup undoes what it made (the client, the database, the admin connection), each step on its own.
+  const undo = () => cleanupAll([
+    async () => { if (client) await client.end(); },
+    async () => { if (created) await admin.query(`DROP DATABASE IF EXISTS ${name}`); },
+  ], () => admin.end());
+  try {
+    await admin.query(`CREATE DATABASE ${name}`);
+    created = true;
+    // Create-and-stamp is one statement block, so a role this run did not create is never stamped as ours.
+    await admin.query(`DO $$ BEGIN IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='${READER}') THEN
+      CREATE ROLE ${READER}; COMMENT ON ROLE ${READER} IS '${RUN_STAMP}'; END IF; END $$`);
+    const target = new URL(url);
+    target.pathname = `/${name}`;
+    client = new pg.Client({ connectionString: target.toString() });
+    await client.connect();
+  } catch (error) {
+    await undo().catch(() => undefined);
+    throw error;
   }
-  const target = new URL(url);
-  target.pathname = `/${name}`;
-  const client = new pg.Client({ connectionString: target.toString() });
-  await client.connect();
+  const db = client;
   return {
-    exec: async (sql) => { await client.query(sql); },
-    query: (sql, params) => client.query(sql, params as never[]) as never,
-    close: async () => { await client.end(); await admin.query(`DROP DATABASE ${name}`); await admin.end(); },
+    exec: async (sql) => { await db.query(sql); },
+    query: (sql, params) => db.query(sql, params as never[]) as never,
+    close: undo,
   };
 }
 
@@ -112,9 +153,13 @@ const bootstrap = (db: Db) => postgresSearchState({ backendId: "upgrade-pg", fro
 const catalog = async (db: Db) => (await db.query<{ kind: string; name: string; def: string }>(CATALOG)).rows;
 
 test("fresh, main-lineage upgrade and re-run end with the same projection_state catalog; rows survive, uncertified", async () => {
-  const fresh = await database();
-  const upgraded = await database();
+  const opened: Db[] = [];
+  const cleanup = () => cleanupAll(opened.map((db) => () => db.close()), () => dropReaderIfOurs());
   try {
+    const fresh = await database();
+    opened.push(fresh);
+    const upgraded = await database();
+    opened.push(upgraded);
     await bootstrap(fresh);
     const expected = await catalog(fresh);
     // Every lag-safe column is there, nullable, and the read role can read exactly the readable ones.
@@ -139,11 +184,36 @@ test("fresh, main-lineage upgrade and re-run end with the same projection_state 
     expect(await catalog(upgraded)).toEqual(expected);
     expect(await catalog(fresh)).toEqual(expected);
   } finally {
-    try {
-      await fresh.close();
-      await upgraded.close();
-    } finally {
-      await dropReaderIfCreated();
-    }
+    await cleanup();
   }
 }, 120_000);
+
+test("cleanup runs every step and the role step even when a database drop fails, and reports each failure", async () => {
+  const ran: string[] = [];
+  const fail = (label: string) => async () => { ran.push(label); throw new Error(label); };
+  const ok = (label: string) => async () => { ran.push(label); };
+  await expect(cleanupAll([fail("fresh"), ok("upgraded")], ok("role"))).rejects.toThrow("fresh");
+  expect(ran).toEqual(["fresh", "upgraded", "role"]);
+  ran.length = 0;
+  const both = await cleanupAll([fail("fresh"), fail("upgraded")], fail("role")).catch((error: unknown) => error);
+  expect(both).toBeInstanceOf(AggregateError);
+  expect((both as AggregateError).errors.map((e) => (e as Error).message)).toEqual(["fresh", "upgraded", "role"]);
+  expect(ran).toEqual(["fresh", "upgraded", "role"]);
+  ran.length = 0;
+  await cleanupAll([ok("only")], ok("role"));
+  expect(ran).toEqual(["only", "role"]);
+});
+
+test("a setup that fails after its first database leaves nothing open and still closes the first", async () => {
+  // The case's own shape: the second database() throws, the first is already in `opened`, cleanup closes it.
+  const ran: string[] = [];
+  const opened = [{ close: async () => { ran.push("first"); } }];
+  const second = async () => { throw new Error("second_setup_failed"); };
+  const result = await (async () => {
+    try { await second(); return "no_error"; } finally {
+      await cleanupAll(opened.map((db) => () => db.close()), async () => { ran.push("role"); });
+    }
+  })().catch((error: unknown) => (error as Error).message);
+  expect(result).toBe("second_setup_failed");
+  expect(ran).toEqual(["first", "role"]);
+});
