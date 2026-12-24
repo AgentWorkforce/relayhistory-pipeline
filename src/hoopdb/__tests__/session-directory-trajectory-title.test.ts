@@ -60,6 +60,17 @@ describe("session directory title with trajectory records", () => {
     }
   });
 
+  test("a later title that is blank within its first 200 code points keeps the earlier title and its locator", () => {
+    for (const kind of ["trajectory", "history", "session_event"]) {
+      const result = directory([
+        record("h", "history", 0, { prompt: "start", task_title: "Fix the billing cache" }),
+        record("t", kind, 10, { task_description: "plan", prompt: "later", role: "user", text: "later", task_title: " ".repeat(200) + "x" }),
+      ]);
+      expect(result.taskTitle).toBe("Fix the billing cache");
+      expect(winner(result)).toEqual(["history", "h"]);
+    }
+  });
+
   test("an earlier trajectory's real title wins over a later trajectory's object title", () => {
     const result = directory([
       record("t1", "trajectory", 0, { task_description: "first", task_title: "Real trajectory title" }),

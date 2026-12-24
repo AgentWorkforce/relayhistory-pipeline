@@ -1580,6 +1580,20 @@ describe("task titles on delivery records", () => {
     ).toEqual([null, null, null, null, null, null, null]);
   });
 
+  it("gives null when the kept 200 code points are blank, whatever follows the cut", () => {
+    for (const kind of ["trajectory", "history"]) {
+      const payload = { prompt: "x", task_title: " ".repeat(200) + "x" };
+      expect(titles([{ id: "t", kind, payload }]).map(([, title]) => title)).toEqual([null]);
+      const tabs = { prompt: "x", task_title: "\t\n ".repeat(70) + "Real title" };
+      expect(titles([{ id: "u", kind, payload: tabs }]).map(([, title]) => title)).toEqual([null]);
+    }
+  });
+
+  it("keeps a title whose kept part has text even when it starts with 199 spaces", () => {
+    const [[, title]] = titles([{ id: "t", kind: "trajectory", payload: { task_title: " ".repeat(199) + "xy" } }]);
+    expect(title).toBe(" ".repeat(199) + "x");
+  });
+
   it("keeps a short trajectory title exactly as sent", () => {
     expect(
       titles([{ id: "t", kind: "trajectory", payload: { task_title: "  Ship the cache fix  " } }]),

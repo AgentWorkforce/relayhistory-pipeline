@@ -123,11 +123,14 @@ function nullIfEmpty(value: string | null): string | null {
 function taskTitle(payload: Json): string | null {
   // Only a real string: text() would stringify an object or a number into a "title".
   const value = payload.task_title;
-  if (typeof value !== "string" || value.trim() === "") return null;
+  if (typeof value !== "string") return null;
   // At most TASK_TITLE_MAX code points: the directory refuses a longer title for the WHOLE session
   // (session-directory-events.ts, session_directory.task_title CHECK), so a long one is cut, never fatal.
   const points = [...value];
-  return points.length > TASK_TITLE_MAX ? points.slice(0, TASK_TITLE_MAX).join("") : value;
+  const capped = points.length > TASK_TITLE_MAX ? points.slice(0, TASK_TITLE_MAX).join("") : value;
+  // Blankness is judged on what is kept, after the cut: 200 spaces then text cuts to 200 spaces, and a
+  // blank non-null title would displace the session's real one (the directory keeps the latest non-null).
+  return capped.trim() === "" ? null : capped;
 }
 /** session_directory.task_title's bound (code points). */
 const TASK_TITLE_MAX = 200;
