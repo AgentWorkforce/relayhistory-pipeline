@@ -332,39 +332,39 @@ test("quiet: the guarantee is a closed set; observed_quiet_direct_waiting needs 
     .toContain("backlog_ops_bound_quiet_direct_counts");
 });
 
-test("marker-execute: a pinned quiet whose counts, rows or row guarantees contradict its guarantee refuses before any intent or dispatch", () => {
-  const W = "observed_quiet_direct_waiting";
-  for (const [downgrade, code] of [
+// One test per case: each runs the real script through marker-dry and marker-execute, which under a loaded CI shard
+// takes several seconds, so a single looping test overran the file's 60 s default timeout.
+const W_DIRECT = "observed_quiet_direct_waiting";
+test.each([
     // Downgrades: a positive count per org, or in total, under a plain guarantee.
     [{ org_results: directRows({ org_1: { inbox_direct_r1: 1 } }), totals: ZERO }, "direct_downgraded"],
     [{ totals: { ...ZERO, inbox_direct_r2: 1 } }, "direct_downgraded"],
     // The lander's counterexample: orgs=2, plain, zero totals, only org_1, a zero direct_waiting row.
-    [{ orgs: 2, totals: ZERO, org_results: { org_1: { guarantee: W, ...ZERO } } }, "direct_rows"],
+    [{ orgs: 2, totals: ZERO, org_results: { org_1: { guarantee: W_DIRECT, ...ZERO } } }, "direct_rows"],
     // The same with the cohort's own count (3): rows org_1 only.
-    [{ totals: ZERO, org_results: { org_1: { guarantee: W, ...ZERO } } }, "direct_rows"],
+    [{ totals: ZERO, org_results: { org_1: { guarantee: W_DIRECT, ...ZERO } } }, "direct_rows"],
     // An extra row, and an out-of-range one (a gap) in place of org_3.
     [{ totals: ZERO, org_results: { ...directRows(), org_4: { guarantee: "observed_quiet", ...ZERO } } }, "direct_rows"],
     [{ totals: ZERO, org_results: { org_1: directRows().org_1, org_2: directRows().org_2, org_7: directRows().org_3 } }, "direct_rows"],
     // Every row present, one direct_waiting with zero counts.
-    [{ totals: ZERO, org_results: directRows({ org_2: { guarantee: W } }) }, "row_guarantee"],
+    [{ totals: ZERO, org_results: directRows({ org_2: { guarantee: W_DIRECT } }) }, "row_guarantee"],
     // Every row consistent, the run's guarantee not their weakest.
     [{ totals: ZERO, org_results: directRows({ org_3: { guarantee: "observed_quiet_settle" } }) }, "row_combination"],
-  ] as Array<[Record<string, unknown>, string]>) {
-    rmSync(state, { recursive: true, force: true }); rmSync(join(fake, "dispatches"), { force: true });
-    put("receipt_admission-quiet-dry", quietEnvelope({ guarantee: "observed_quiet" }));
-    const { dry, quiet } = throughMarkerDry();
-    // The pinned receipt carries the downgrade (as one an older runner pinned would): marker-execute re-verifies it.
-    const pinned = join(state, SCOPE, SHA, `quiet-${quiet}.json`), j = JSON.parse(readFileSync(pinned, "utf8"));
-    j.summary = { ...j.summary, ...downgrade }; writeFileSync(pinned, JSON.stringify(j));
-    const before = dispatches();
-    const r = run("marker-execute", dry);
-    expect(r.code).not.toBe(0);
-    expect(r.err).toContain(`backlog_ops_bound_quiet_${code}`);
-    expect(chain()).not.toContain("marker_execute_intent");
-    expect(dispatches()).toBe(before);
-  }
-  // Legacy: a plain pinned receipt with no direct field still reaches the write (intent and dispatch).
-  rmSync(state, { recursive: true, force: true }); rmSync(join(fake, "dispatches"), { force: true });
+] as Array<[Record<string, unknown>, string]>)("marker-execute: a pinned quiet contradicting its guarantee (%o) refuses with %s before any intent or dispatch", (downgrade, code) => {
+  put("receipt_admission-quiet-dry", quietEnvelope({ guarantee: "observed_quiet" }));
+  const { dry, quiet } = throughMarkerDry();
+  // The pinned receipt carries the downgrade (as one an older runner pinned would): marker-execute re-verifies it.
+  const pinned = join(state, SCOPE, SHA, `quiet-${quiet}.json`), j = JSON.parse(readFileSync(pinned, "utf8"));
+  j.summary = { ...j.summary, ...downgrade }; writeFileSync(pinned, JSON.stringify(j));
+  const before = dispatches();
+  const r = run("marker-execute", dry);
+  expect(r.code).not.toBe(0);
+  expect(r.err).toContain(`backlog_ops_bound_quiet_${code}`);
+  expect(chain()).not.toContain("marker_execute_intent");
+  expect(dispatches()).toBe(before);
+});
+
+test("marker-execute: a legacy plain pinned quiet with no direct field still reaches the write (intent and dispatch)", () => {
   put("receipt_admission-quiet-dry", quietEnvelope({ guarantee: "observed_quiet" }));
   const { dry } = throughMarkerDry(), before = dispatches();
   ok(run("marker-execute", dry));
