@@ -141,6 +141,20 @@ function validStatus(v: unknown): v is StoredStatus {
   return s.state === "handed_off" && typeof s.originId === "string" && typeof s.receiptId === "string" && RECEIPT.test(s.receiptId) && typeof s.inboxKey === "string";
 }
 
+/** A status object's key, relative to its org's admission prefix (`v1/ws=<ws>/m=srv_<uh>/u=<sha256>.json`). */
+export const UPLOAD_STATUS_KEY = /\/v1\/ws=[^/]+\/m=srv_[^/]+\/u=[0-9a-f]{64}\.json$/u;
+
+/**
+ * What a status object's bytes say, for a reader outside promotion (admission-quiet.ts): the attempt key a
+ * `handed_off` status names, `other` for a valid `refused` status, or null when the bytes are not a valid status.
+ */
+export function uploadStatusLink(raw: Uint8Array): { state: "handed_off"; inboxKey: string } | { state: "other" } | null {
+  let v: unknown;
+  try { v = JSON.parse(decoder.decode(raw)); } catch { return null; }
+  if (!validStatus(v)) return null;
+  return v.state === "handed_off" ? { state: "handed_off", inboxKey: v.inboxKey } : { state: "other" };
+}
+
 /** The stored status, or null when absent. A malformed status object is a store fault (throws, retry). */
 async function readStatus(store: ObjectStore, key: string): Promise<StoredStatus | null> {
   let raw: Uint8Array;

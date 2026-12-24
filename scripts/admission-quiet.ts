@@ -12,7 +12,7 @@
  * SQL 2, LIST 2, SQL 3, LIST 3 (admission-quiet.ts header):
  * each SQL read on its own connection (30 s connect bound) in one REPEATABLE READ READ ONLY transaction (SHOW
  * transaction_read_only checked, always rolled back) with default_transaction_read_only=on; each LIST of every scoped
- * org's admission inbox in the Locker bucket with the dry role's AWS_* session (s3:ListBucket only; it reads no object). Output: one JSON line of counts, booleans and epoch-ms times only (orgs
+ * org's admission inbox in the Locker bucket with the dry role's AWS_* session (s3:ListBucket, plus s3:GetObject of the upload status objects that can name a pending attempt, only when one is pending). Output: one JSON line of counts, booleans and epoch-ms times only (orgs
  * keyed org_1..org_n, never an org id, a key or a URL), exit 0 on pass and 1 on fail, or {"refused": <code>} with exit
  * code 1.
  */

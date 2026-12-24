@@ -927,7 +927,23 @@ in the S3 inbox before any SQL claim, so SQL alone cannot see it. Every untombst
 there is no clock comparison, so an object stamped ahead of the runner's clock still counts. This needs
 `s3:ListBucket` on the transcripts bucket for that prefix, which the read role already has (`marker-dry` lists the same
 prefix). A listing error refuses the run, never skips it (`admission_quiet_inbox_unauthorized` when the role cannot
-list, `admission_quiet_inbox_<code>` otherwise). A database error refuses with a closed code (`sqlstate_<code>`,
+list, `admission_quiet_inbox_<code>` otherwise).
+
+**Direct-path attempts.** A direct upload becomes the same kind of attempt object (`promoteUpload` in
+`upload-admission.ts` hands it to `enqueueAdmission`). With `SELFHOST_ADMISSION_AWAIT_AUTHORITY=on`, an org with no
+fence-authority marker yet defers every claim (`requireFenceAuthority` in `ledger-s3.ts`, before anything is written)
+and its bytes wait in the inbox. Counted as pending, those would deadlock the chain: quiet would wait for the marker,
+and the marker waits for quiet. So each LIST splits an org's pending attempts by path. An attempt is **direct-path**
+only when a `handed_off` upload status object in the same org (`…/v1/ws=<ws>/m=srv_<uh>/u=<sha256>.json`) names
+exactly its key. Every other attempt is HTTP-path, and only HTTP-path attempts fail the org (`inbox_pending`).
+Direct-path ones are reported as `inbox_direct_r1`..`r3` and give the weakest guarantee
+(`observed_quiet_direct_waiting`). The status objects are listed after the attempts, only when some attempt is
+pending, only in the workspaces that have one, and only those modified no earlier than one hour before the oldest
+pending attempt's received time. `promoteUpload` writes the status before the attempt, so a direct-path attempt the
+LIST saw always has its status there. Anything ambiguous counts against the org: an attempt that no readable status
+names stays HTTP-path, and a status object that is not a valid status, or whose `handed_off` key lies outside the
+org's prefix, fails the org (`inbox_direct_unlinked`). A store error reading a status refuses the run
+(`admission_quiet_status_<code>`). That read uses the read role's existing `s3:GetObject` under `96bulls/*`. A database error refuses with a closed code (`sqlstate_<code>`,
 `admission_quiet_*` or `internal_error`). The run must finish within the settle wait plus `quiet_seconds` plus 15
 minutes (`admission_quiet_budget`), and the tool step has a hard 50-minute timeout for this mode.
 
@@ -959,7 +975,8 @@ these hold (the first failing one is the org's `reason`):
 | No batch claimed before stop_at committed at or after stop_at + 60 s (a resume, not an in-flight finisher) | `late_finishers` = 0 | `finisher_late` |
 | No stale batch shows activity after stop_at: a commit, an outbox row or stage intent created after stop_at (any read), or a change in its claim-attempt set across the reads | `stale_active` = 0, `stale_attempts_same` | `stale_batch_active` |
 | The committed set is identical in all three reads (a commit visible only after SQL 1 fails, whatever its `committed_at`) | `committed_same` | `commit_after_read1` |
-| No pending admission inbox object at LIST 1, LIST 2 or LIST 3 | `inbox_r1` = `inbox_r2` = `inbox_r3` = 0 | `inbox_pending` |
+| No status object that is not a valid status or names a key outside the org, at any LIST | `inbox_unlinked` = 0 | `inbox_direct_unlinked` |
+| No pending HTTP-path admission inbox object at LIST 1, LIST 2 or LIST 3 (direct-path attempts waiting for the marker never fail) | `inbox_r1` = `inbox_r2` = `inbox_r3` = 0 | `inbox_pending` |
 | The batch set (key, state, `claimed_at`, `committed_at`) is identical in all three reads | `batches_same` | `batches_moved` |
 | The outbox row set (key, `created_at`) is identical in all three reads | `outbox_same` | `outbox_moved` |
 | The stage intent set (`stage_token`, `created_at`) is identical in all three reads | `stage_same` | `stage_moved` |
@@ -981,6 +998,8 @@ claim, commit, outbox or stage time seen. The run's verdict is `pass` only when 
   resume after stop_at that started and finished inside those 60 s, and was visible by SQL 1, looks exactly like an
   in-flight finisher.
 - `observed_quiet_with_stale`: stale uncommitted batches were present, inactive while observed.
+- `observed_quiet_direct_waiting`: direct-path attempts were pending (`inbox_direct_r*` above 0), waiting for the
+  marker. Quiet was observed for every other path; the marker that follows releases them. This is the weakest.
 
 `finishers_multi_attempt` counts finisher batches with more than one claim attempt, for the reader. It does not fail
 the org, because a retry before the stop looks the same.
@@ -988,7 +1007,7 @@ the org, because a retry before the stop looks the same.
 **Receipt.** The usual counts-only receipt, with `stop_deploy_run` (the bound deploy's run id) beside `run`, and
 `stop_in_force` (and `stop_refused` when false), and `gate: "quiet_observation"` (also on a refused run). Its summary
 is `{mode: "dry_run", gate: "quiet_observation", verdict: "pass"|"fail", guarantee: "observed_quiet"|
-"observed_quiet_settle"|"observed_quiet_with_stale", stop_at, settle_ms, quiet_seconds, read1_start, read1_end,
+"observed_quiet_settle"|"observed_quiet_with_stale"|"observed_quiet_direct_waiting", stop_at, settle_ms, quiet_seconds, read1_start, read1_end,
 read2_start, read2_end, read3_start, read3_end, gap_ms, orgs, org_results: {org_1..org_n}, totals}`, with times in
 epoch ms. Each `org_<i>` is the i-th org of the sorted scope and carries `verdict`, `reason`, `guarantee` and the
 fields above. `totals` sums them and adds `orgs_pass`, `orgs_fail` and the latest `last_activity_ms`. No org id, key,

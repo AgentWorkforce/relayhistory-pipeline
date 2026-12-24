@@ -18,6 +18,7 @@ import {
   admissionQuietSummary,
   parseAdmissionQuietArgs,
   parseAdmissionQuietInput,
+  type QuietInboxCount,
   type QuietOrgRead,
   type QuietSql,
 } from "../admission-quiet.ts";
@@ -27,11 +28,13 @@ const ORG_A = "00000000-0000-4000-8000-0000000000a1", ORG_B = "00000000-0000-400
 const STOP = Date.parse("2026-12-08T10:00:00.000Z");
 const fail = (fn: () => unknown) => { try { fn(); return null; } catch (e) { return (e as Error).message; } };
 const BUCKET_ARGS = ["--bucket", "test-locker-bucket", "--region", "us-east-1"];
+/** A LIST's counts: `n` HTTP-path pending attempts and nothing else. */
+const http = (n: number): QuietInboxCount => ({ inbox: n, inbox_direct: 0, inbox_unlinked: 0 });
 
 const read = (over: Partial<QuietOrgRead> = {}): QuietOrgRead => ({
   claims_after_stop: 0, commits_after_stop: 0, inflight_finishers: 0, late_finishers: 0, finishers_multi_attempt: 0, uncommitted_recent: 0,
   stale_uncommitted: 0, stale_active: 0, stale_attempts_fp: "0", committed: 5, committed_fp: "55", batches_fp: "66", attempts: 9, attempts_fp: "789",
-  outbox: 10, outbox_fp: "123", outbox_after_stop: 0, stage: 12, stage_fp: "-456", stage_after_stop: 0, inbox: 0, last_activity_ms: STOP - 5000, ...over,
+  outbox: 10, outbox_fp: "123", outbox_after_stop: 0, stage: 12, stage_fp: "-456", stage_after_stop: 0, inbox: 0, inbox_direct: 0, inbox_unlinked: 0, last_activity_ms: STOP - 5000, ...over,
 });
 /** SQL 3 (a full read, like the others). */
 const batch = read;
@@ -44,7 +47,7 @@ test("verdict: a quiet org passes as observed_quiet; finishers inside the settle
   const r = admissionQuietOrgVerdict(read(fin), read(fin), read(fin));
   expect(r).toEqual({ verdict: "pass", reason: "none", guarantee: "observed_quiet_settle", claims_after_stop: 0, commits_after_stop: 2, inflight_finishers: 2,
     late_finishers: 0, finishers_multi_attempt: 1, committed_r1: 5, committed_r2: 5, committed_r3: 5, committed_same: true, commits_after_read1: 0,
-    batches_same: true, inbox_r1: 0, inbox_r2: 0, inbox_r3: 0, outbox_r1: 10, outbox_r2: 10, outbox_r3: 10, outbox_same: true, stage_r1: 12, stage_r2: 12,
+    batches_same: true, inbox_r1: 0, inbox_r2: 0, inbox_r3: 0, inbox_direct_r1: 0, inbox_direct_r2: 0, inbox_direct_r3: 0, inbox_unlinked: 0, outbox_r1: 10, outbox_r2: 10, outbox_r3: 10, outbox_same: true, stage_r1: 12, stage_r2: 12,
     stage_r3: 12, stage_same: true, attempts_r1: 9, attempts_r2: 9, attempts_r3: 9, attempts_same: true, activity_after_stop: 0, stale_active: 0,
     stale_attempts_same: true, uncommitted_recent: 0, stale_uncommitted: 0, last_activity_ms: STOP - 5000 });
   const stale = { stale_uncommitted: 1, stale_attempts_fp: "7" };
@@ -192,9 +195,12 @@ test("inbox: counts every untombstoned attempt object under the org's own prefix
     { key: `${root}/${ORG_A}x/v1/ws=w/m=srv_1/${receipt}/a=000000000000003-0123456789abcdef.ndjson.zst`, size: 4096, lastModified: STOP },
   ];
   const prefixes: string[] = [];
-  expect(await admissionQuietInbox(fakeStore(items, prefixes), ORG_A)).toBe(1);
-  expect(prefixes).toEqual([`${root}/${ORG_A}`]);
-  expect(await admissionQuietInbox(fakeStore(items), ORG_B)).toBe(0);
+  expect(await admissionQuietInbox(fakeStore(items, prefixes), ORG_A)).toEqual(http(1));
+  // The attempts first, then (one pending) the status objects of its workspace only.
+  expect(prefixes).toEqual([`${root}/${ORG_A}`, `${root}/${ORG_A}/v1/ws=w`]);
+  const none: string[] = [];
+  expect(await admissionQuietInbox(fakeStore(items, none), ORG_B)).toEqual(http(0));
+  expect(none).toEqual([`${root}/${ORG_B}`]);
   const denied = { list: async () => { throw new ObjectStoreError("unauthorized", "s3", "AccessDenied on 96bulls/.admission-inbox/x"); } } as unknown as ObjectStore;
   expect(await admissionQuietInbox(denied, ORG_A).then(() => null, (e) => (e as Error).message)).toBe("admission_quiet_inbox_unauthorized");
   const down = { list: async () => { throw new ObjectStoreError("transient", "s3", "503"); } } as unknown as ObjectStore;
@@ -204,7 +210,80 @@ test("inbox: counts every untombstoned attempt object under the org's own prefix
 test("the lander's control: a pending inbox object stamped 1 s (or a day) ahead of this clock still counts; so does a very old one", async () => {
   const now = Date.now();
   for (const lastModified of [now + 1000, now + 86_400_000, 0, now - 365 * 86_400_000])
-    expect(await admissionQuietInbox(fakeStore([{ key: attemptKey(ORG_A, 7), size: 4096, lastModified }]), ORG_A)).toBe(1);
+    expect(await admissionQuietInbox(fakeStore([{ key: attemptKey(ORG_A, 7), size: 4096, lastModified }]), ORG_A)).toEqual(http(1));
+});
+
+/** A fake store whose objects also have bodies (getObject); `gets` logs every key read. */
+const bodyStore = (items: Array<{ key: string; size?: number; lastModified: number; body?: string }>, gets: string[] = [], getError?: Error) => ({
+  list: async (prefix: unknown) => ({ items: items.filter((i) => i.key.startsWith(String(prefix)))
+    .map((i) => ({ key: objectKey(i.key), size: i.size ?? (i.body ?? "").length, lastModified: new Date(i.lastModified) })) }),
+  getObject: async (key: unknown) => {
+    gets.push(String(key));
+    if (getError) throw getError;
+    const i = items.find((x) => x.key === String(key));
+    if (!i) throw new ObjectStoreError("not_found", "s3", "NoSuchKey");
+    const bytes = new TextEncoder().encode(i.body ?? "");
+    return { body: new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } }), meta: { lastModified: new Date(i.lastModified) } };
+  },
+}) as unknown as ObjectStore;
+const statusKey = (org: string, n: number, ws = "w") => `${root}/${org}/v1/ws=${ws}/m=srv_u1/u=${String(n).padStart(64, "0")}.json`;
+const handedOff = (inboxKey: string) => JSON.stringify({ v: 1, kind: "upload-admission-status", state: "handed_off", originId: "o1",
+  receiptId: "rhr_" + "b".repeat(64), inboxKey, receivedAtMs: 1 });
+/** A direct upload's attempt (received at `ms`) and the status naming it, written just before it. */
+const direct = (org: string, n: number, ms: number) => [
+  { key: statusKey(org, n), lastModified: ms, body: handedOff(attemptKey(org, ms)) },
+  { key: attemptKey(org, ms), size: 4096, lastModified: ms },
+];
+const T = STOP + 3_600_000;
+
+test("inbox, direct path: an attempt a handed_off status names exactly is direct-path, never pending; the verdict passes as observed_quiet_direct_waiting", async () => {
+  expect(await admissionQuietInbox(bodyStore(direct(ORG_A, 1, T)), ORG_A)).toEqual({ inbox: 0, inbox_direct: 1, inbox_unlinked: 0 });
+  const r = admissionQuietOrgVerdict(read({ inbox_direct: 1 }), read({ inbox_direct: 2 }), read({ inbox_direct: 2 }));
+  expect(r).toMatchObject({ verdict: "pass", reason: "none", guarantee: "observed_quiet_direct_waiting", inbox_r3: 0, inbox_direct_r1: 1, inbox_direct_r3: 2, inbox_unlinked: 0 });
+  // Weakest of all: a stale batch beside it does not hide it, at the org or the run.
+  const both = admissionQuietOrgVerdict(read({ inbox_direct: 1, stale_uncommitted: 1 }), read({ stale_uncommitted: 1 }), read({ stale_uncommitted: 1 }));
+  expect(both.guarantee).toBe("observed_quiet_direct_waiting");
+  const s = admissionQuietSummary([read(), read({ inbox_direct: 1 })], [read(), read()], [read(), read()], { stopAtMs: STOP, quietSeconds: 600, ...times });
+  expect([s.verdict, s.guarantee, s.totals.inbox_direct_r1, s.totals.inbox_r1]).toEqual(["pass", "observed_quiet_direct_waiting", 1, 0]);
+});
+
+test("inbox, direct path: a mixed org still fails inbox_pending on its HTTP-path attempt; an attempt no status names, or one whose status names another key, is HTTP-path", async () => {
+  const mixed = [...direct(ORG_A, 1, T), { key: attemptKey(ORG_A, T + 5), size: 4096, lastModified: T + 5 }];
+  expect(await admissionQuietInbox(bodyStore(mixed), ORG_A)).toEqual({ inbox: 1, inbox_direct: 1, inbox_unlinked: 0 });
+  expect(admissionQuietOrgVerdict(read({ inbox: 1, inbox_direct: 1 }), read(), read())).toMatchObject({ verdict: "fail", reason: "inbox_pending", inbox_r1: 1, inbox_direct_r1: 1 });
+  // The status names a different (finished) attempt: it links nothing pending.
+  const other = [{ key: statusKey(ORG_A, 1), lastModified: T, body: handedOff(attemptKey(ORG_A, T - 99)) }, { key: attemptKey(ORG_A, T), size: 4096, lastModified: T }];
+  expect(await admissionQuietInbox(bodyStore(other), ORG_A)).toEqual({ inbox: 1, inbox_direct: 0, inbox_unlinked: 0 });
+  // A refused status links nothing either.
+  const refused = [{ key: statusKey(ORG_A, 1), lastModified: T, body: JSON.stringify({ v: 1, kind: "upload-admission-status", state: "refused",
+    code: "upload_key_invalid", receivedAtMs: 1, decidedAtMs: 2 }) }, { key: attemptKey(ORG_A, T), size: 4096, lastModified: T }];
+  expect((await admissionQuietInbox(bodyStore(refused), ORG_A)).inbox).toBe(1);
+  // A status in another workspace, or written over an hour before the oldest pending attempt, is never read.
+  const gets: string[] = [];
+  const far = [{ key: statusKey(ORG_A, 1, "w2"), lastModified: T, body: handedOff(attemptKey(ORG_A, T)) },
+    { key: statusKey(ORG_A, 2), lastModified: T - 3_600_001, body: handedOff(attemptKey(ORG_A, T)) }, { key: attemptKey(ORG_A, T), size: 4096, lastModified: T }];
+  expect(await admissionQuietInbox(bodyStore(far, gets), ORG_A)).toEqual({ inbox: 1, inbox_direct: 0, inbox_unlinked: 0 });
+  expect(gets).toEqual([]);
+});
+
+test("inbox, direct path: a status that is not a valid status, or names a key outside the org, fails inbox_direct_unlinked; a store error reading one refuses", async () => {
+  const attempt = { key: attemptKey(ORG_A, T), size: 4096, lastModified: T };
+  for (const body of ["{", "null", JSON.stringify({ v: 1, kind: "upload-admission-status", state: "handed_off" }), handedOff(attemptKey(ORG_B, T))])
+    expect(await admissionQuietInbox(bodyStore([{ key: statusKey(ORG_A, 1), lastModified: T, body }, attempt]), ORG_A)).toEqual({ inbox: 1, inbox_direct: 0, inbox_unlinked: 1 });
+  // Unlinked outranks pending: it is the first rule of the two.
+  expect(admissionQuietOrgVerdict(read(), read({ inbox: 1, inbox_unlinked: 1 }), read())).toMatchObject({ verdict: "fail", reason: "inbox_direct_unlinked", inbox_unlinked: 1 });
+  expect(admissionQuietOrgVerdict(read(), read(), read({ inbox_direct: 1, inbox_unlinked: 1 }))).toMatchObject({ verdict: "fail", reason: "inbox_direct_unlinked" });
+  // Gone between the listing and the read: links nothing (the attempt stays HTTP-path).
+  const gone = { ...bodyStore([attempt]), list: bodyStore([{ key: statusKey(ORG_A, 1), lastModified: T, body: "x" }, attempt]).list } as ObjectStore;
+  expect(await admissionQuietInbox(gone, ORG_A)).toEqual({ inbox: 1, inbox_direct: 0, inbox_unlinked: 0 });
+  const denied = bodyStore(direct(ORG_A, 1, T), [], new ObjectStoreError("unauthorized", "s3", "AccessDenied on 96bulls/.admission-inbox/x"));
+  expect(await admissionQuietInbox(denied, ORG_A).then(() => null, (e) => (e as Error).message)).toBe("admission_quiet_status_unauthorized");
+  expect(admissionQuietRedactedReason(new Error("admission_quiet_status_unauthorized"))).toBe("admission_quiet_status_unauthorized");
+});
+
+test("main: a LIST answer that is not three counts refuses (admission_quiet_count_shape)", async () => {
+  const r = await runMain({ stopAt: STOP, start: STOP + 3600_000, inbox: () => ({ inbox: 0, inbox_direct: -1, inbox_unlinked: 0 }) });
+  expect(r.s).toEqual({ refused: "admission_quiet_count_shape" });
 });
 
 const argvFor = (stopAt: number, quiet = 600) => ["--dry-run", ...BUCKET_ARGS, "--stop-at-ms", String(stopAt), "--quiet-seconds", String(quiet), "--statement-timeout-ms", "60000",
@@ -216,7 +295,7 @@ const stdin = JSON.stringify({ dbUrl: "postgresql://u:p@h/d" });
  * SQL statement and LIST is logged in order.
  */
 async function runMain(o: { stopAt: number; start: number; answer?: (t: string, read: number) => Array<Record<string, unknown>>; quiet?: number; connectMs?: number[];
-  readMs?: number; sleepFactor?: number; inbox?: (org: string, list: number) => Promise<number> | number }) {
+  readMs?: number; sleepFactor?: number; inbox?: (org: string, list: number) => Promise<number | QuietInboxCount> | number | QuietInboxCount }) {
   let clock = o.start, connects = 0, lists = 0;
   const sleeps: number[] = [], beginsAt: number[] = [], events: string[] = [];
   const out = await admissionQuietMain(argvFor(o.stopAt, o.quiet), stdin, {
@@ -236,7 +315,7 @@ async function runMain(o: { stopAt: number; start: number; answer?: (t: string, 
       if (org === ORG_A) events.push(`LIST${Math.floor(lists / 2) + 1}`);  // 2 orgs per LIST
       const n = await (o.inbox?.(org, Math.floor(lists / 2)) ?? 0);
       lists++;
-      return n;
+      return typeof n === "number" ? http(n) : n;
     },
   });
   return { ...out, s: JSON.parse(out.line), sleeps, beginsAt, connects, events };
@@ -301,7 +380,7 @@ test("main: a delayed first connect never inflates the quiet gap; a short gap re
   const short = await runMain({ stopAt: STOP, start: STOP + 3600_000, sleepFactor: 0.5 });
   expect([short.code, short.line]).toEqual([1, JSON.stringify({ refused: "admission_quiet_gap_short" })]);
   const hung = await admissionQuietMain(argvFor(STOP), stdin, { now: () => STOP + 3600_000, sleep: async () => {}, connectTimeoutMs: 20,
-    connect: () => new Promise(() => {}), inbox: async () => 0 });
+    connect: () => new Promise(() => {}), inbox: async () => http(0) });
   expect(hung.line).toBe(JSON.stringify({ refused: "admission_quiet_connect_timeout" }));
   const over = await runMain({ stopAt: STOP, start: STOP + 3600_000, connectMs: [0, 0, 16 * 60_000] });
   expect(over.line).toBe(JSON.stringify({ refused: "admission_quiet_budget" }));
@@ -309,7 +388,7 @@ test("main: a delayed first connect never inflates the quiet gap; a short gap re
 
 test("main: every error is a closed code, never a message (a pg or S3 error can carry a host, a key or an org id)", async () => {
   const argv = argvFor(STOP);
-  const boom = (e: unknown) => admissionQuietMain(argv, JSON.stringify({ dbUrl: "x" }), { now: () => STOP + 3600_000, sleep: async () => {}, connect: async () => { throw e; }, inbox: async () => 0 });
+  const boom = (e: unknown) => admissionQuietMain(argv, JSON.stringify({ dbUrl: "x" }), { now: () => STOP + 3600_000, sleep: async () => {}, connect: async () => { throw e; }, inbox: async () => http(0) });
   expect((await boom(Object.assign(new Error(`no tenant ${ORG_A}`), { code: "XX000" }))).line).toBe(JSON.stringify({ refused: "sqlstate_xx000" }));
   expect((await boom(new Error(`could not reach host db.example ${ORG_A}`))).line).toBe(JSON.stringify({ refused: "internal_error" }));
   expect((await boom(Object.assign(new Error("x"), { name: "OwnerUrlError", code: "url" }))).line).toBe(JSON.stringify({ refused: "db_url_url" }));
@@ -318,5 +397,5 @@ test("main: every error is a closed code, never a message (a pg or S3 error can 
   const denied = await admissionQuietMain(argv, stdin, { now: () => STOP + 3600_000, sleep: async () => {}, connect: async () => mockClient(rowsFor(2)).sql,
     inbox: async () => { throw new Error("admission_quiet_inbox_unauthorized"); } });
   expect(denied.line).toBe(JSON.stringify({ refused: "admission_quiet_inbox_unauthorized" }));
-  expect((await admissionQuietMain(["--dry-run"], "", { connect: async () => { throw new Error("unreached"); }, inbox: async () => 0 })).line).toBe(JSON.stringify({ refused: "admission_quiet_args" }));
+  expect((await admissionQuietMain(["--dry-run"], "", { connect: async () => { throw new Error("unreached"); }, inbox: async () => http(0) })).line).toBe(JSON.stringify({ refused: "admission_quiet_args" }));
 });

@@ -20,7 +20,7 @@ import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts
 import { sqlLedger } from "../ledger-sql.ts";
 import { BACKLOG_OPS_STOP_READBACK_STATUS, countsOnly } from "../backlog-ops.ts";
 import { PRIVATE_INGEST_RELEASE } from "../private-ingest-release.ts";
-import { admissionQuietInbox, admissionQuietMain, admissionQuietRead, type QuietSql } from "../admission-quiet.ts";
+import { admissionQuietInbox, admissionQuietMain, admissionQuietRead, type QuietInboxCount, type QuietSql } from "../admission-quiet.ts";
 import { tombstoneInbox } from "../async-admission.ts";
 import { objectKey } from "../../shared/vendor.ts";
 import { DELIVERY_MAPPING_VERSION } from "../vendor/delivery/delivery-contracts.ts";
@@ -131,12 +131,13 @@ const fakeClock = () => { let t = Date.now(); return { now: () => t, sleep: asyn
  * answers each LIST (list 0 or 1); by default the real admissionQuietInbox over the fixture's scratch store.
  */
 async function quiet(f: Fixture, orgs: string[], between: () => Promise<unknown> = async () => {},
-  inbox?: (org: string, list: number) => Promise<number>, beforeRead3: () => Promise<unknown> = async () => {}) {
+  inbox?: (org: string, list: number) => Promise<number | QuietInboxCount>, beforeRead3: () => Promise<unknown> = async () => {}) {
   let reads = 0, lists = 0;
   const out = await admissionQuietMain(["--dry-run", "--bucket", "test-locker-bucket", "--region", "us-east-1", "--stop-at-ms", String(stopAt()),
     "--quiet-seconds", "300", "--statement-timeout-ms", "60000", ...orgs.flatMap((o) => ["--org", o])], JSON.stringify({ dbUrl: "postgresql://unused" }),
   { ...fakeClock(), connect: async () => { ++reads; if (reads === 2) await between(); if (reads === 3) await beforeRead3(); return f.sql; },
-    inbox: async (_args, org) => { const list = Math.floor(lists++ / orgs.length); return inbox ? inbox(org, list) : admissionQuietInbox(f.store, org); } });
+    inbox: async (_args, org) => { const list = Math.floor(lists++ / orgs.length); const n = inbox ? await inbox(org, list) : await admissionQuietInbox(f.store, org);
+      return typeof n === "number" ? { inbox: n, inbox_direct: 0, inbox_unlinked: 0 } : n; } });
   return { code: out.code, s: JSON.parse(out.line) };
 }
 /** An org's admission inbox attempt object (a pending admission: over 256 bytes at an attempt key). */
@@ -239,7 +240,7 @@ test("the lander's control: an admission pending in the inbox during SQL 2 that 
   // reads ORG the consumer claims it (a real buffered upload after the stop) and tombstones it, so LIST 2 finds nothing.
   const r = await quiet(f, [ORG], async () => { await f.store.put(objectKey(key), new Uint8Array(4096)); }, async (org, list) => {
     if (list === 1) {
-      expect(await admissionQuietInbox(f.store, org)).toBe(1);     // pending through SQL 2
+      expect((await admissionQuietInbox(f.store, org)).inbox).toBe(1);     // pending through SQL 2
       await f.upload(1);
       await tombstoneInbox(f.store, key);
     }
@@ -342,6 +343,29 @@ test("the lander's control: an inbox object placed after LIST 2 and before SQL 3
   expect([r.code, o.reason, o.inbox_r1, o.inbox_r2, o.inbox_r3]).toEqual([1, "inbox_pending", 0, 0, 1]);
 });
 
+/** A direct upload's handed_off status object (upload-admission.ts) naming `inbox`, in the same org. */
+const directStatus = async (f: Fixture, org: string, n: number, inbox: string) =>
+  f.store.put(objectKey(`96bulls/.admission-inbox/${org}/v1/ws=ws-a/m=srv_u1/u=${String(n).padStart(64, "0")}.json`), new TextEncoder().encode(JSON.stringify({
+    v: 1, kind: "upload-admission-status", state: "handed_off", originId: "o1", receiptId: "rhr_" + "b".repeat(64), inboxKey: inbox, receivedAtMs: Date.now() })));
+
+test("the quiet deadlock: an org whose only pending attempts are direct uploads waiting for the marker passes as observed_quiet_direct_waiting (real inbox store)", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  // promoteUpload's order: the status first, then the attempt it names. Received now, i.e. after the stop.
+  const attempt = inboxKey(ORG, Date.now());
+  await directStatus(f, ORG, 1, attempt);
+  await f.store.put(objectKey(attempt), new Uint8Array(4096));
+  const r = await quiet(f, [ORG, OTHER_ORG]);
+  const o = r.s.org_results.org_1;
+  expect([r.code, r.s.verdict, r.s.guarantee, o.reason, o.inbox_r1, o.inbox_r3, o.inbox_direct_r1, o.inbox_direct_r3, o.inbox_unlinked])
+    .toEqual([0, "pass", "observed_quiet_direct_waiting", "none", 0, 0, 1, 1, 0]);
+  expect(r.s.org_results.org_2.guarantee).toBe("observed_quiet");
+  // An HTTP-path attempt beside it (no status names it) still fails the org.
+  await f.store.put(objectKey(inboxKey(ORG, Date.now() + 1)), new Uint8Array(4096));
+  const mixed = await quiet(f, [ORG]);
+  expect([mixed.code, mixed.s.org_results.org_1.reason, mixed.s.org_results.org_1.inbox_r1, mixed.s.org_results.org_1.inbox_direct_r1]).toEqual([1, "inbox_pending", 1, 1]);
+});
+
 test("backlogOpsRun end to end: an idle org under a generic readback is refused; a stopped scope passes; no org id in the receipt or a log line", async () => {
   const f = await fixture();
   await quietOrg(f);
@@ -386,7 +410,7 @@ test("backlogOpsRun end to end: an idle org under a generic readback is refused;
     const inProcess = async (c: ChildSpec) => {
       spawned = c;
       // The real tool body on the child's own argv and stdin, against pglite (the URL is never dialled; no real wait; an empty inbox).
-      const out = await admissionQuietMain(c.args.slice(1), c.input ?? "", { connect: async () => f.sql, inbox: async () => 0, ...fakeClock() });
+      const out = await admissionQuietMain(c.args.slice(1), c.input ?? "", { connect: async () => f.sql, inbox: async () => ({ inbox: 0, inbox_direct: 0, inbox_unlinked: 0 }), ...fakeClock() });
       process.stdout.write(out.line + "\n");
       return { code: out.code, stdout: out.line + "\n" };
     };
