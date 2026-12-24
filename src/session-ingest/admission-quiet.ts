@@ -28,19 +28,31 @@
  * clock comparison). A listing error refuses the run (admission_quiet_inbox_<store code>); it is never skipped.
  *
  * Direct-path attempts. A direct upload becomes the same kind of attempt object (upload-admission.ts promoteUpload ->
- * enqueueAdmission), and with SELFHOST_ADMISSION_AWAIT_AUTHORITY=on an org without its fence-authority marker defers
- * every claim (ledger-s3.ts requireFenceAuthority, before any write) with the bytes left in the inbox. Counting those
- * as pending would deadlock the chain: quiet would wait for the marker, and the marker waits for quiet. So each LIST
- * splits the org's pending attempts by path. An attempt is DIRECT-PATH only when a `handed_off` upload status object
- * (`…/v1/ws=<ws>/m=srv_<uh>/u=<sha256>.json`) in the same org names exactly its key; every other attempt is HTTP-path
- * and is what `inbox` counts. The status objects are listed AFTER the attempts (only in the workspaces that have a
- * pending attempt, and only those last modified no earlier than ADMISSION_QUIET_STATUS_MARGIN_MS before the oldest
- * pending attempt's received time): promoteUpload writes the status before the attempt, so a direct-path attempt the
- * LIST saw always has its status there. Anything ambiguous counts against the org: an attempt no readable status
- * names stays HTTP-path (inbox_pending), and a status object whose bytes are not a valid status, or whose
- * `handed_off` key lies outside the org's own prefix, is `inbox_unlinked` (fails inbox_direct_unlinked). A store
- * error reading a status refuses the run (admission_quiet_status_<store code>), as a listing error does. That read uses
- * the read role's existing s3:GetObject under the key root (docs/backlog-ops-workflow.md, the AWS roles).
+ * enqueueAdmission). By DEFAULT every pending attempt counts, direct-path ones included, exactly as before: a pointer
+ * from a status object proves where an attempt came from, not that nothing can claim it. Direct-path attempts are
+ * credited (left out of `inbox`) only when the run is given trusted evidence that they cannot be claimed before the
+ * marker: a direct-fence ATTESTATION on stdin (checkDirectFenceAttestation; built by the caller from a read-back of
+ * the deployment's config, never typed). It must bind every claimer role (admission, replay, shepherd) to the S3
+ * ledger with fenceAuthority "required" and the await-authority deferral on; name exactly the run's orgs; carry the
+ * deployment's id and digest; and be fresh. Missing: nothing is credited. Invalid: the run refuses with a closed code
+ * (admission_quiet_attest_shape / _claimers / _sql / _mixed / _unfenced / _scope / _stale). With a valid attestation
+ * each LIST also reads the org's fence-authority marker and the deployment-wide one (ledger-s3.ts keys): a marker
+ * present fails the org (fence_marker_present: the deferral no longer holds). The summary records the attested
+ * deployment (direct_fence), and marker-execute re-checks it against the live deployment before the write
+ * (backlog-ops.ts checkMarkerQuietReceipt), so a deployment change between quiet and the marker refuses.
+ *
+ * Classifying (attested runs only). An attempt is direct-path only when a `handed_off` upload status object
+ * (`…/v1/ws=<ws>/m=srv_<uh>/u=<sha256>.json`) in the SAME workspace names exactly its key, and that key is the one
+ * handOff wrote: `…/v1/ws=<ws>/m=srv_<32 hex>/r=<the status's receipt hex>/a=<the status's receivedAtMs>-<nonce>…`
+ * (the status lives in the user's dir, the attempt in the user-and-origin machine dir, so the m= segments differ by
+ * design). A status whose key fails that check, or that is not a valid status, is `inbox_unlinked` and fails the org
+ * (inbox_direct_unlinked); a consistent status naming another (finished) attempt is neutral. Status objects are listed
+ * AFTER the attempts (promoteUpload writes the status first), per workspace with a pending attempt, only those modified
+ * no earlier than ADMISSION_QUIET_STATUS_MARGIN_MS before that workspace's own oldest pending attempt; each is at most
+ * UPLOAD_STATUS_MAX_BYTES (larger refuses: admission_quiet_status_too_large), read ADMISSION_QUIET_STATUS_CONCURRENCY at
+ * a time, and the run's budget is checked on every page and read (admission_quiet_budget). A store error refuses
+ * (admission_quiet_status_<code>, admission_quiet_marker_<code>). The reads use the read role's existing s3:GetObject
+ * under the key root.
  *
  * A finisher is a batch claimed before stop_at whose commit, outbox row and stage intents all date from before
  * stop_at + ADMISSION_QUIET_SETTLE_MS. A batch is STALE when claimed before stop_at - 24 h (a fixed cutoff, so the
@@ -54,9 +66,10 @@
  *   stale_batch_active    no stale batch shows activity after stop_at: a commit, an outbox row or stage intent created
  *                         after stop_at (any read), or a change in its claim-attempt set across the reads;
  *   commit_after_read1    the committed set is identical in all three reads;
- *   inbox_direct_unlinked no unreadable status object (header, "Direct-path attempts") at LIST 1, LIST 2 or LIST 3;
- *   inbox_pending         no pending HTTP-path admission inbox object at LIST 1, LIST 2 or LIST 3 (direct-path ones,
- *                         waiting for the marker, are reported as inbox_direct_r1..r3 and never fail);
+ *   fence_marker_present  attested runs: no fence-authority marker (the org's or the deployment-wide) at any LIST;
+ *   inbox_direct_unlinked attested runs: no inconsistent or invalid status object (header, "Classifying") at any LIST;
+ *   inbox_pending         no pending admission inbox object at LIST 1, LIST 2 or LIST 3, except, in an attested run,
+ *                         direct-path ones (reported as inbox_direct_r1..r3);
  *   batches_moved         the batch set (key, state, claimed_at, committed_at) is identical in all three reads;
  *   outbox_moved          the outbox row set (key, created_at) is identical in all three reads;
  *   stage_moved           the stage intent set (stage_token, created_at) is identical in all three reads;
@@ -70,8 +83,8 @@
  * uncommitted batch), observed_quiet_settle (finishers, all inside the settle window: claim attempts carry no creation
  * time and a resume keeps the batch's first claimed_at, so a resume that started and finished inside those 60 s looks
  * the same as an in-flight finisher), observed_quiet_with_stale (stale uncommitted batches present, inactive while
- * observed), observed_quiet_direct_waiting (direct-path attempts pending, waiting for the marker: quiet observed for
- * every other path, the weakest). finishers_multi_attempt counts finisher batches with more than one claim attempt.
+ * observed), observed_quiet_direct_waiting (attested runs: direct-path attempts pending, waiting for the marker; quiet
+ * observed for every other path; the weakest). finishers_multi_attempt counts finisher batches with more than one claim attempt.
  *
  * The output is counts, booleans, codes and epoch-ms times only: orgs are keyed org_1..org_n in the sorted scope order,
  * never by id; fingerprints are compared in-process and never emitted; no id, key or URL reaches stdout or a log. Exit 0
@@ -80,7 +93,8 @@
 import { presenceClientOptions } from "./session-presence.ts";
 import { pendingAdmissions } from "./async-admission.ts";
 import { isObjectStoreError, objectKey, readAll, type ObjectStore } from "../shared/vendor.ts";
-import { UPLOAD_STATUS_KEY, uploadStatusLink } from "./upload-admission.ts";
+import { UPLOAD_STATUS_KEY, UPLOAD_STATUS_MAX_BYTES, uploadStatusLink } from "./upload-admission.ts";
+import { fenceAuthorityKey, orgFenceAuthorityKey } from "./ledger-s3.ts";
 
 export interface QuietSql {
   query(text: string, params?: unknown[]): Promise<{ rows: Array<Record<string, unknown>> }>;
@@ -182,8 +196,11 @@ export interface QuietOrgRead {
   committed: number; committed_fp: string; batches_fp: string; attempts: number; attempts_fp: string;
   outbox: number; outbox_fp: string; outbox_after_stop: number;
   stage: number; stage_fp: string; stage_after_stop: number;
-  /** The LIST after it (admissionQuietInbox): HTTP-path pending attempts, direct-path ones, unreadable status objects. */
-  inbox: number; inbox_direct: number; inbox_unlinked: number;
+  /**
+   * The LIST after it (admissionQuietInbox): pending attempts that count, credited direct-path ones (attested runs
+   * only), inconsistent status objects, and 1 when a fence-authority marker was present (attested runs only).
+   */
+  inbox: number; inbox_direct: number; inbox_unlinked: number; marker_present: number;
   last_activity_ms: number | null;
 }
 export interface QuietRead { nowMs: number; orgs: QuietOrgRead[] }
@@ -230,7 +247,7 @@ export async function admissionQuietRead(sql: QuietSql, orgs: readonly string[],
         committed: count(b.committed), committed_fp: print(b.committed_fp), batches_fp: print(b.batches_fp),
         attempts: count(a.n), attempts_fp: print(a.fp),
         outbox: count(o.n), outbox_fp: print(o.fp), outbox_after_stop: count(o.after_stop),
-        stage: count(s.n), stage_fp: print(s.fp), stage_after_stop: count(s.after_stop), inbox: 0, inbox_direct: 0, inbox_unlinked: 0,
+        stage: count(s.n), stage_fp: print(s.fp), stage_after_stop: count(s.after_stop), inbox: 0, inbox_direct: 0, inbox_unlinked: 0, marker_present: 0,
         last_activity_ms: times.length ? Math.max(...times) : null,
       };
     }) };
@@ -239,77 +256,152 @@ export async function admissionQuietRead(sql: QuietSql, orgs: readonly string[],
   }
 }
 
-/** One org's pending admission inbox at one LIST, split by path (header, "Direct-path attempts"). */
-export interface QuietInboxCount { inbox: number; inbox_direct: number; inbox_unlinked: number }
+/** One org's pending admission inbox at one LIST (header, "Classifying"). */
+export interface QuietInboxCount { inbox: number; inbox_direct: number; inbox_unlinked: number; marker_present: number }
+export interface QuietInboxOptions {
+  /** Attested runs only: classify direct-path attempts and read the fence-authority markers. Otherwise every attempt counts. */
+  classify: boolean;
+  /** The run's deadline (tool clock, epoch ms): checked on every page and read (admission_quiet_budget). */
+  deadlineMs?: number;
+  now?: () => number;
+}
 
-/** How far before the oldest pending attempt's received time a status object may have been written (clock skew). */
+/** How far before a workspace's oldest pending attempt a status object may have been written (clock skew). */
 export const ADMISSION_QUIET_STATUS_MARGIN_MS = 60 * 60 * 1000;
+/** Status object reads in flight at once, per LIST. */
+export const ADMISSION_QUIET_STATUS_CONCURRENCY = 8;
 const ATTEMPT_MS = /\/a=([0-9]{15})-[0-9a-f]{16}\.ndjson\.zst$/u;
 const storeCode = (e: unknown) => String((e as { code: string }).code).replace(/[^a-z0-9_]/gu, "_").slice(0, 20);
+const storeFail = (prefix: string, e: unknown): never => {
+  if (isObjectStoreError(e)) fail(`admission_quiet_${prefix}_${storeCode(e)}`);
+  throw e;
+};
 
 /**
  * Pending admission inbox objects of one org (async-admission.ts pendingAdmissions): every untombstoned attempt object
  * under `<root>/.admission-inbox/<org>/`, at ANY age: olderThanMs is -Infinity, so no lastModified (however far ahead of
- * this clock) is ever skipped. Then, only when some are pending, the upload status objects that could name them (header):
- * `inbox_direct` counts the attempts a `handed_off` status names, `inbox` the rest, `inbox_unlinked` the status objects
- * that are not a valid status or name a key outside the org. A store error refuses with its closed code.
+ * this clock) is ever skipped. Unclassified (the default), every one counts in `inbox`. Classified (an attested run,
+ * header): the markers are read, and `inbox_direct` counts the attempts a consistent `handed_off` status in the same
+ * workspace names, `inbox` the rest, `inbox_unlinked` the inconsistent or invalid status objects. A store error refuses
+ * with its closed code.
  */
-export async function admissionQuietInbox(store: ObjectStore, org: string): Promise<QuietInboxCount> {
+export async function admissionQuietInbox(store: ObjectStore, org: string, opts: QuietInboxOptions = { classify: false }): Promise<QuietInboxCount> {
   if (!ORG_UUID.test(org)) fail("admission_quiet_args");
+  const now = opts.now ?? Date.now;
+  const budget = () => { if (opts.deadlineMs !== undefined && now() > opts.deadlineMs) fail("admission_quiet_budget"); };
   const pending: string[] = [];
   try {
-    for await (const m of pendingAdmissions(store, ADMISSION_QUIET_KEY_ROOT, { nowMs: 0, olderThanMs: Number.NEGATIVE_INFINITY, orgId: org })) pending.push(m.key);
+    for await (const m of pendingAdmissions(store, ADMISSION_QUIET_KEY_ROOT, { nowMs: 0, olderThanMs: Number.NEGATIVE_INFINITY, orgId: org, onPage: budget })) pending.push(m.key);
   } catch (e) {
-    if (isObjectStoreError(e)) fail(`admission_quiet_inbox_${storeCode(e)}`);
-    throw e;
+    storeFail("inbox", e);
   }
-  if (pending.length === 0) return { inbox: 0, inbox_direct: 0, inbox_unlinked: 0 };
+  if (!opts.classify) return { inbox: pending.length, inbox_direct: 0, inbox_unlinked: 0, marker_present: 0 };
+  // The marker, the org's own or the deployment-wide one: either lets claims through, so the deferral no longer holds.
+  let marker = 0;
+  for (const key of [orgFenceAuthorityKey(ADMISSION_QUIET_KEY_ROOT, org), fenceAuthorityKey(ADMISSION_QUIET_KEY_ROOT)]) {
+    budget();
+    try { if ((await store.head(objectKey(key))) !== undefined) marker = 1; } catch (e) { storeFail("marker", e); }
+  }
+  if (pending.length === 0) return { inbox: 0, inbox_direct: 0, inbox_unlinked: 0, marker_present: marker };
   const orgPrefix = `${ADMISSION_QUIET_KEY_ROOT}/.admission-inbox/${org}/`;
-  // The workspaces with a pending attempt, and the oldest received time among them (the attempt key's a=<ms>).
-  const workspaces = new Set<string>();
-  let oldest = Number.POSITIVE_INFINITY;
+  // Per workspace with a pending attempt: its own oldest received time (the attempt key's a=<ms>), never the org's.
+  const oldest = new Map<string, number>();
   for (const key of pending) {
     const ws = /^v1\/(ws=[^/]+)\//u.exec(key.slice(orgPrefix.length));
-    if (ws) workspaces.add(ws[1]!);
-    const ms = ATTEMPT_MS.exec(key);
-    oldest = Math.min(oldest, ms ? Number(ms[1]) : Number.NEGATIVE_INFINITY);
+    if (!ws) continue;
+    const ms = ATTEMPT_MS.exec(key), t = ms ? Number(ms[1]) : Number.NEGATIVE_INFINITY;
+    oldest.set(ws[1]!, Math.min(oldest.get(ws[1]!) ?? Number.POSITIVE_INFINITY, t));
   }
-  const since = oldest - ADMISSION_QUIET_STATUS_MARGIN_MS;
   const linked = new Set<string>();
   let unlinked = 0;
-  for (const ws of [...workspaces].sort()) {
-    const prefix = `${orgPrefix}v1/${ws}/`;
+  for (const [ws, first] of [...oldest].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const prefix = `${orgPrefix}v1/${ws}/`, since = first - ADMISSION_QUIET_STATUS_MARGIN_MS;
+    const candidates: string[] = [];
     let cursor: string | undefined;
     do {
+      budget();
       let page;
-      try { page = await store.list(objectKey(prefix.slice(0, -1)), cursor); } catch (e) {
-        if (isObjectStoreError(e)) fail(`admission_quiet_inbox_${storeCode(e)}`);
-        throw e;
-      }
+      try { page = await store.list(objectKey(prefix.slice(0, -1)), cursor); } catch (e) { return storeFail("inbox", e); }
       for (const item of page.items) {
         const key = String(item.key);
         if (!key.startsWith(prefix) || !UPLOAD_STATUS_KEY.test(key) || item.lastModified.getTime() < since) continue;
-        let raw: Uint8Array;
-        try { raw = await readAll((await store.getObject(objectKey(key))).body); } catch (e) {
-          // Gone since the listing: it names nothing now (an attempt it named stays HTTP-path, the safe side).
-          if (isObjectStoreError(e, "not_found")) continue;
-          if (isObjectStoreError(e)) fail(`admission_quiet_status_${storeCode(e)}`);
-          throw e;
-        }
-        const link = uploadStatusLink(raw);
-        if (link === null || (link.state === "handed_off" && !link.inboxKey.startsWith(orgPrefix))) unlinked++;
-        else if (link.state === "handed_off") linked.add(link.inboxKey);
+        if (item.size > UPLOAD_STATUS_MAX_BYTES) fail("admission_quiet_status_too_large");
+        candidates.push(key);
       }
       cursor = page.nextCursor;
     } while (cursor);
+    // The attempt key handOff wrote for a status in THIS workspace: its machine dir, its receipt, its received time.
+    const own = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}m=srv_[0-9a-f]{32}/r=([0-9a-f]{64})/a=([0-9]{15})-[0-9a-f]{16}\\.ndjson\\.zst$`, "u");
+    let next = 0;
+    const worker = async () => {
+      while (next < candidates.length) {
+        const key = candidates[next++]!;
+        budget();
+        let raw: Uint8Array;
+        try { raw = await readAll((await store.getObject(objectKey(key))).body); } catch (e) {
+          // Gone since the listing: it names nothing now (an attempt it named stays counted, the safe side).
+          if (isObjectStoreError(e, "not_found")) continue;
+          return storeFail("status", e);
+        }
+        if (raw.length > UPLOAD_STATUS_MAX_BYTES) fail("admission_quiet_status_too_large");
+        const link = uploadStatusLink(raw);
+        if (link === null) { unlinked++; continue; }
+        if (link.state !== "handed_off") continue;
+        const m = own.exec(link.inboxKey);
+        if (!m || m[1] !== link.receiptId.slice(4) || Number(m[2]) !== link.receivedAtMs) { unlinked++; continue; }
+        linked.add(link.inboxKey);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(ADMISSION_QUIET_STATUS_CONCURRENCY, candidates.length) }, worker));
   }
   const direct = pending.filter((k) => linked.has(k)).length;
-  return { inbox: pending.length - direct, inbox_direct: direct, inbox_unlinked: unlinked };
+  return { inbox: pending.length - direct, inbox_direct: direct, inbox_unlinked: unlinked, marker_present: marker };
+}
+
+/** The claimer roles a direct-fence attestation must bind, every one (header). */
+export const DIRECT_FENCE_CLAIMER_ROLES = ["admission", "replay", "shepherd"] as const;
+/** How old a direct-fence attestation may be when the run starts (and how far ahead: ADMISSION_QUIET_FUTURE_SKEW_MS). */
+export const ADMISSION_QUIET_ATTEST_MAX_AGE_MS = 15 * 60 * 1000;
+export interface DirectFenceAttestation {
+  v: 1; kind: "direct_fence_attestation"; source: "deployment_readback"; read_at_ms: number;
+  deployment: { id: string; digest: string };
+  orgs: string[];
+  claimers: Array<{ role: (typeof DIRECT_FENCE_CLAIMER_ROLES)[number]; ledger: "s3" | "sql"; fence_authority: "required" | "off"; await_authority: boolean }>;
+}
+const keysAre = (o: unknown, keys: string): o is Record<string, unknown> =>
+  !!o && typeof o === "object" && !Array.isArray(o) && Object.keys(o).sort().join(",") === keys;
+
+/**
+ * A direct-fence attestation (header), checked against the run's sorted orgs at `nowMs`. Most basic first:
+ * admission_quiet_attest_shape (not exactly the shape), _claimers (not exactly one of each role), _sql (every claimer on
+ * the SQL ledger), _mixed (some on SQL, some on S3), _unfenced (on S3 without fenceAuthority required and the deferral
+ * on), _scope (not exactly the run's orgs), _stale (older than ADMISSION_QUIET_ATTEST_MAX_AGE_MS, or ahead of the clock).
+ */
+export function checkDirectFenceAttestation(v: unknown, orgs: readonly string[], nowMs: number): DirectFenceAttestation {
+  if (!keysAre(v, "claimers,deployment,kind,orgs,read_at_ms,source,v") || v.v !== 1 || v.kind !== "direct_fence_attestation" ||
+      v.source !== "deployment_readback" || typeof v.read_at_ms !== "number" || !Number.isSafeInteger(v.read_at_ms) || v.read_at_ms <= 0 ||
+      !keysAre(v.deployment, "digest,id") || typeof v.deployment.id !== "string" || !/^[a-z][a-z0-9_]{0,39}$/u.test(v.deployment.id) ||
+      typeof v.deployment.digest !== "string" || !/^[0-9a-f]{64}$/u.test(v.deployment.digest) ||
+      !Array.isArray(v.orgs) || v.orgs.length > ADMISSION_QUIET_MAX_ORGS || !v.orgs.every((o) => typeof o === "string" && ORG_UUID.test(o)) ||
+      !Array.isArray(v.claimers) || !v.claimers.every((c) => keysAre(c, "await_authority,fence_authority,ledger,role") &&
+        typeof c.role === "string" && (c.ledger === "s3" || c.ledger === "sql") && (c.fence_authority === "required" || c.fence_authority === "off") &&
+        typeof c.await_authority === "boolean"))
+    fail("admission_quiet_attest_shape");
+  const a = v as unknown as DirectFenceAttestation;
+  const roles = a.claimers.map((c) => c.role).sort();
+  if (roles.join(",") !== [...DIRECT_FENCE_CLAIMER_ROLES].sort().join(",")) fail("admission_quiet_attest_claimers");
+  const sql = a.claimers.filter((c) => c.ledger === "sql").length;
+  if (sql === a.claimers.length) fail("admission_quiet_attest_sql");
+  if (sql !== 0) fail("admission_quiet_attest_mixed");
+  if (a.claimers.some((c) => c.fence_authority !== "required" || c.await_authority !== true)) fail("admission_quiet_attest_unfenced");
+  if ([...a.orgs].sort().join(",") !== [...orgs].join(",") || new Set(a.orgs).size !== a.orgs.length) fail("admission_quiet_attest_scope");
+  if (nowMs - a.read_at_ms > ADMISSION_QUIET_ATTEST_MAX_AGE_MS || a.read_at_ms - nowMs > ADMISSION_QUIET_FUTURE_SKEW_MS) fail("admission_quiet_attest_stale");
+  return a;
 }
 
 /** The first failing rule of an org, most serious first; `none` when it passes. */
 export const ADMISSION_QUIET_REASONS = ["none", "claim_after_stop", "commit_after_stop", "finisher_late", "stale_batch_active", "commit_after_read1",
-  "inbox_direct_unlinked", "inbox_pending", "batches_moved", "outbox_moved", "stage_moved", "attempts_moved", "activity_after_stop", "uncommitted_recent"] as const;
+  "fence_marker_present", "inbox_direct_unlinked", "inbox_pending", "batches_moved", "outbox_moved", "stage_moved", "attempts_moved", "activity_after_stop", "uncommitted_recent"] as const;
 export type AdmissionQuietReason = (typeof ADMISSION_QUIET_REASONS)[number];
 /** What the summary is: an observation, never a fence (header). */
 export const ADMISSION_QUIET_GATE = "quiet_observation";
@@ -322,7 +414,7 @@ export interface AdmissionQuietOrgResult {
   claims_after_stop: number; commits_after_stop: number; inflight_finishers: number; late_finishers: number; finishers_multi_attempt: number;
   committed_r1: number; committed_r2: number; committed_r3: number; committed_same: boolean; commits_after_read1: number; batches_same: boolean;
   inbox_r1: number; inbox_r2: number; inbox_r3: number;
-  inbox_direct_r1: number; inbox_direct_r2: number; inbox_direct_r3: number; inbox_unlinked: number;
+  inbox_direct_r1: number; inbox_direct_r2: number; inbox_direct_r3: number; inbox_unlinked: number; marker_present: number;
   outbox_r1: number; outbox_r2: number; outbox_r3: number; outbox_same: boolean;
   stage_r1: number; stage_r2: number; stage_r3: number; stage_same: boolean;
   attempts_r1: number; attempts_r2: number; attempts_r3: number; attempts_same: boolean;
@@ -348,6 +440,7 @@ export function admissionQuietOrgVerdict(r1: QuietOrgRead, r2: QuietOrgRead, r3:
     : late !== 0 ? "finisher_late"
     : staleActive !== 0 || !staleAttemptsSame ? "stale_batch_active"
     : !committedSame ? "commit_after_read1"
+    : all.some((r) => r.marker_present !== 0) ? "fence_marker_present"
     : all.some((r) => r.inbox_unlinked !== 0) ? "inbox_direct_unlinked"
     : all.some((r) => r.inbox !== 0) ? "inbox_pending"
     : !batchesSame ? "batches_moved"
@@ -367,7 +460,7 @@ export function admissionQuietOrgVerdict(r1: QuietOrgRead, r2: QuietOrgRead, r3:
     committed_r1: r1.committed, committed_r2: r2.committed, committed_r3: r3.committed, committed_same: committedSame,
     commits_after_read1: Math.max(0, r2.committed - r1.committed, r3.committed - r1.committed), batches_same: batchesSame,
     inbox_r1: r1.inbox, inbox_r2: r2.inbox, inbox_r3: r3.inbox,
-    inbox_direct_r1: r1.inbox_direct, inbox_direct_r2: r2.inbox_direct, inbox_direct_r3: r3.inbox_direct, inbox_unlinked: max("inbox_unlinked"),
+    inbox_direct_r1: r1.inbox_direct, inbox_direct_r2: r2.inbox_direct, inbox_direct_r3: r3.inbox_direct, inbox_unlinked: max("inbox_unlinked"), marker_present: max("marker_present"),
     outbox_r1: r1.outbox, outbox_r2: r2.outbox, outbox_r3: r3.outbox, outbox_same: outboxSame,
     stage_r1: r1.stage, stage_r2: r2.stage, stage_r3: r3.stage, stage_same: stageSame,
     attempts_r1: r1.attempts, attempts_r2: r2.attempts, attempts_r3: r3.attempts, attempts_same: attemptsSame,
@@ -378,23 +471,33 @@ export function admissionQuietOrgVerdict(r1: QuietOrgRead, r2: QuietOrgRead, r3:
 }
 
 const TOTAL_FIELDS = ["claims_after_stop", "commits_after_stop", "inflight_finishers", "late_finishers", "finishers_multi_attempt", "commits_after_read1",
-  "inbox_r1", "inbox_r2", "inbox_r3", "inbox_direct_r1", "inbox_direct_r2", "inbox_direct_r3", "inbox_unlinked", "outbox_r1", "outbox_r2", "outbox_r3", "stage_r1", "stage_r2", "stage_r3", "attempts_r1", "attempts_r2", "attempts_r3",
+  "inbox_r1", "inbox_r2", "inbox_r3", "inbox_direct_r1", "inbox_direct_r2", "inbox_direct_r3", "inbox_unlinked", "marker_present", "outbox_r1", "outbox_r2", "outbox_r3", "stage_r1", "stage_r2", "stage_r3", "attempts_r1", "attempts_r2", "attempts_r3",
   "activity_after_stop", "stale_active", "uncommitted_recent", "stale_uncommitted"] as const;
 
 /** The measured times (tool clock, epoch ms): each SQL read's start (after its connect) and end. */
 export interface QuietTimes { read1Start: number; read1End: number; read2Start: number; read2End: number; read3Start: number; read3End: number }
+
+export interface DirectFenceSummary {
+  attested: true; deployment_id: string; deployment_digest_a: string; deployment_digest_b: string; read_at_ms: number; claimers: number;
+}
+/** The summary's record of an attestation (counts and codes only). */
+export const directFenceSummary = (a: DirectFenceAttestation): DirectFenceSummary => ({ attested: true, deployment_id: a.deployment.id,
+  deployment_digest_a: "d" + a.deployment.digest.slice(0, 32), deployment_digest_b: "d" + a.deployment.digest.slice(32), read_at_ms: a.read_at_ms,
+  claimers: a.claimers.length });
 
 export interface AdmissionQuietSummary {
   mode: "dry_run"; gate: typeof ADMISSION_QUIET_GATE; verdict: "pass" | "fail"; guarantee: AdmissionQuietGuarantee;
   stop_at: number; settle_ms: number; quiet_seconds: number;
   read1_start: number; read1_end: number; read2_start: number; read2_end: number; read3_start: number; read3_end: number; gap_ms: number;
   orgs: number; org_results: Record<string, AdmissionQuietOrgResult>;
+  /** Attested runs only: the deployment the attestation named (digest in two halves: receipt codes are <= 40 chars). */
+  direct_fence?: DirectFenceSummary;
   totals: Record<(typeof TOTAL_FIELDS)[number] | "orgs_pass" | "orgs_fail", number> & { last_activity_ms: number | null };
 }
 
 /** The summary from the three reads (pure). Orgs keyed org_1..org_n by position, never by id. */
 export function admissionQuietSummary(r1: readonly QuietOrgRead[], r2: readonly QuietOrgRead[], r3: readonly QuietOrgRead[],
-  o: { stopAtMs: number; quietSeconds: number } & QuietTimes): AdmissionQuietSummary {
+  o: { stopAtMs: number; quietSeconds: number; attestation?: DirectFenceAttestation } & QuietTimes): AdmissionQuietSummary {
   if (r1.length !== r2.length || r2.length !== r3.length || r1.length === 0) fail("admission_quiet_row_shape");
   const results = r1.map((a, i) => admissionQuietOrgVerdict(a, r2[i]!, r3[i]!));
   const totals = Object.fromEntries(TOTAL_FIELDS.map((k) => [k, results.reduce((n, r) => n + r[k], 0)])) as AdmissionQuietSummary["totals"];
@@ -408,7 +511,8 @@ export function admissionQuietSummary(r1: readonly QuietOrgRead[], r2: readonly 
     stop_at: o.stopAtMs, settle_ms: ADMISSION_QUIET_SETTLE_MS, quiet_seconds: o.quietSeconds,
     read1_start: o.read1Start, read1_end: o.read1End, read2_start: o.read2Start, read2_end: o.read2End, read3_start: o.read3Start, read3_end: o.read3End,
     gap_ms: o.read2Start - o.read1End,
-    orgs: results.length, org_results: Object.fromEntries(results.map((r, i) => [`org_${i + 1}`, r])), totals,
+    orgs: results.length, org_results: Object.fromEntries(results.map((r, i) => [`org_${i + 1}`, r])),
+    ...(o.attestation ? { direct_fence: directFenceSummary(o.attestation) } : {}), totals,
   };
 }
 
@@ -440,16 +544,17 @@ export function parseAdmissionQuietArgs(argv: readonly string[]): AdmissionQuiet
   return { orgs: orgs.sort(), bucket: bucket!, region: region!, stopAtMs: stopAt!, quietSeconds: quiet!, statementTimeoutMs: timeout! };
 }
 
-/** stdin: exactly {"dbUrl": "..."} on one line (at most 64 KiB). */
-export function parseAdmissionQuietInput(text: string): { dbUrl: string } {
+/** stdin: exactly {"dbUrl": "..."}, or with "directFenceAttestation" beside it (header), on one line (at most 64 KiB). */
+export function parseAdmissionQuietInput(text: string): { dbUrl: string; directFenceAttestation?: unknown } {
   const line = text.split("\n")[0] ?? "";
   if (line.length > 64 * 1024) fail("admission_quiet_stdin_too_large");
   let parsed: unknown;
   try { parsed = JSON.parse(line); } catch { fail("admission_quiet_stdin_invalid"); }
   const p = parsed as { dbUrl?: unknown } | null;
-  if (!p || typeof p !== "object" || Array.isArray(p) || Object.keys(p).join(",") !== "dbUrl") fail("admission_quiet_stdin_invalid");
+  const keys = p && typeof p === "object" && !Array.isArray(p) ? Object.keys(p).sort().join(",") : "";
+  if (keys !== "dbUrl" && keys !== "dbUrl,directFenceAttestation") fail("admission_quiet_stdin_invalid");
   if (typeof p!.dbUrl !== "string" || !p!.dbUrl) fail("admission_quiet_db_url_required");
-  return { dbUrl: p!.dbUrl as string };
+  return { dbUrl: p!.dbUrl as string, ...(keys === "dbUrl" ? {} : { directFenceAttestation: (p as { directFenceAttestation?: unknown }).directFenceAttestation }) };
 }
 
 /**
@@ -470,8 +575,8 @@ export const admissionQuietClientOptions = presenceClientOptions;
 
 export interface AdmissionQuietDeps {
   connect: (dbUrl: string) => Promise<QuietClient>;
-  /** Pending inbox objects of one org, split by path (admissionQuietInbox on the Locker bucket); the CLI builds it from argv and AWS_*. */
-  inbox: (args: AdmissionQuietArgs, org: string) => Promise<QuietInboxCount>;
+  /** Pending inbox objects of one org (admissionQuietInbox on the Locker bucket, with these options); the CLI builds it from argv and AWS_*. */
+  inbox: (args: AdmissionQuietArgs, org: string, opts: QuietInboxOptions) => Promise<QuietInboxCount>;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   /** Tests only: the connect bound (default ADMISSION_QUIET_CONNECT_TIMEOUT_MS). */
@@ -479,8 +584,13 @@ export interface AdmissionQuietDeps {
 }
 
 /** The three counts of a LIST, each checked (a bad count refuses: admission_quiet_count_shape). */
-const quietInboxCount = (c: QuietInboxCount): QuietInboxCount =>
-  ({ inbox: count(c?.inbox), inbox_direct: count(c?.inbox_direct), inbox_unlinked: count(c?.inbox_unlinked) });
+const quietInboxCount = (c: QuietInboxCount, classify: boolean): QuietInboxCount => {
+  const r = { inbox: count(c?.inbox), inbox_direct: count(c?.inbox_direct), inbox_unlinked: count(c?.inbox_unlinked), marker_present: count(c?.marker_present) };
+  // Unattested: nothing may be credited (header). An answer that credits anyway refuses rather than being trusted.
+  if (!classify && (r.inbox_direct !== 0 || r.inbox_unlinked !== 0 || r.marker_present !== 0)) fail("admission_quiet_count_shape");
+  if (r.marker_present > 1) fail("admission_quiet_count_shape");
+  return r;
+};
 
 /** A connect bounded by `limit` ms (real timer): admission_quiet_connect_timeout. A late client is closed. */
 async function boundedConnect(connect: () => Promise<QuietClient>, limit: number): Promise<QuietClient> {
@@ -509,6 +619,8 @@ export async function admissionQuietMain(argv: readonly string[], stdin: string,
     const args = parseAdmissionQuietArgs(argv);
     const input = parseAdmissionQuietInput(stdin);
     const start = now();
+    const attestation = input.directFenceAttestation === undefined ? undefined : checkDirectFenceAttestation(input.directFenceAttestation, args.orgs, start);
+    const classify = attestation !== undefined;
     if (args.stopAtMs > start + ADMISSION_QUIET_FUTURE_SKEW_MS) fail("admission_quiet_stop_at_future");
     const t0 = Math.max(start, args.stopAtMs + ADMISSION_QUIET_SETTLE_MS);
     const deadline = t0 + args.quietSeconds * 1000 + ADMISSION_QUIET_BUDGET_SLACK_MS;
@@ -523,7 +635,8 @@ export async function admissionQuietMain(argv: readonly string[], stdin: string,
       } finally { await client.end?.().catch(() => undefined); }
     };
     const list = async (r: QuietRead) => {
-      for (let i = 0; i < args.orgs.length; i++) Object.assign(r.orgs[i]!, quietInboxCount(await deps.inbox(args, args.orgs[i]!)));
+      for (let i = 0; i < args.orgs.length; i++)
+        Object.assign(r.orgs[i]!, quietInboxCount(await deps.inbox(args, args.orgs[i]!, { classify, deadlineMs: deadline, now }), classify));
     };
     const full = (c: QuietClient) => admissionQuietRead(c, args.orgs, args.stopAtMs, args.statementTimeoutMs);
     await until(t0);
@@ -539,7 +652,7 @@ export async function admissionQuietMain(argv: readonly string[], stdin: string,
     const three = await read(full);
     await list(three.r);
     budget();
-    const summary = admissionQuietSummary(one.r.orgs, two.r.orgs, three.r.orgs, { stopAtMs: args.stopAtMs, quietSeconds: args.quietSeconds,
+    const summary = admissionQuietSummary(one.r.orgs, two.r.orgs, three.r.orgs, { stopAtMs: args.stopAtMs, quietSeconds: args.quietSeconds, ...(attestation ? { attestation } : {}),
       read1Start: one.begin, read1End: one.end, read2Start: two.begin, read2End: two.end, read3Start: three.begin, read3End: three.end });
     return { line: JSON.stringify(summary), code: summary.verdict === "pass" ? 0 : 1 };
   } catch (e) {

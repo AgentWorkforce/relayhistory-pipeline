@@ -911,10 +911,14 @@ export function backlogOpsWithStopInForce(r: BacklogOpsReceipt, refusal: string 
  * backlog_ops_bound_quiet_scope); verdict "pass" over exactly the scope's orgs (backlog_ops_bound_quiet_verdict); its
  * stop_at the stop readback's createdOn (backlog_ops_bound_quiet_stop_at); and its read3_end no older than
  * BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS and no more than BACKLOG_OPS_MARKER_QUIET_SKEW_MS ahead
- * (backlog_ops_bound_quiet_stale). Returns read3_end.
+ * (backlog_ops_bound_quiet_stale). A quiet that passed only as observed_quiet_direct_waiting (direct-path attempts credited
+ * on a direct-fence attestation, admission-quiet.ts) must carry that attestation's deployment (summary.direct_fence:
+ * backlog_ops_bound_quiet_direct_unattested), and `deployment` (the live deployment's id and digest, read back by the
+ * caller right before the write) must be given (backlog_ops_bound_quiet_direct_no_readback) and equal to it
+ * (backlog_ops_bound_quiet_direct_drift). No caller passes a deployment yet, so such a quiet is refused. Returns read3_end.
  */
 export function checkMarkerQuietReceipt(raw: string, expect: { sha: string; run: string; scope: string; scopeSize: number; stopDeployRun: string; stopAtMs: number },
-  now: number): number {
+  now: number, deployment: { id: string; digest: string } | null = null): number {
   let r: Record<string, any> | null;
   try { r = obj(JSON.parse(raw)); } catch { r = null; }
   if (!r || r.contract !== BACKLOG_OPS_RECEIPT_CONTRACT || r.mode !== "admission-quiet-dry" || r.sha !== expect.sha || r.run !== expect.run ||
@@ -927,6 +931,15 @@ export function checkMarkerQuietReceipt(raw: string, expect: { sha: string; run:
       s.orgs !== expect.scopeSize)
     refuse("backlog_ops_bound_quiet_verdict");
   if (!Number.isSafeInteger(s.stop_at) || !Number.isSafeInteger(expect.stopAtMs) || s.stop_at !== expect.stopAtMs) refuse("backlog_ops_bound_quiet_stop_at");
+  if (s.guarantee === "observed_quiet_direct_waiting") {
+    const f = obj(s.direct_fence);
+    if (!f || f.attested !== true || typeof f.deployment_id !== "string" || typeof f.deployment_digest_a !== "string" ||
+        !/^d[0-9a-f]{32}$/u.test(f.deployment_digest_a) || typeof f.deployment_digest_b !== "string" || !/^d[0-9a-f]{32}$/u.test(f.deployment_digest_b))
+      refuse("backlog_ops_bound_quiet_direct_unattested");
+    if (deployment === null) refuse("backlog_ops_bound_quiet_direct_no_readback");
+    if (f!.deployment_id !== deployment!.id || f!.deployment_digest_a.slice(1) + f!.deployment_digest_b.slice(1) !== deployment!.digest)
+      refuse("backlog_ops_bound_quiet_direct_drift");
+  }
   const end = s.read3_end;
   if (!Number.isSafeInteger(end) || end <= s.stop_at || !Number.isFinite(now) || now - end > BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS ||
       end - now > BACKLOG_OPS_MARKER_QUIET_SKEW_MS)

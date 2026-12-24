@@ -12,7 +12,7 @@
  * SQL 2, LIST 2, SQL 3, LIST 3 (admission-quiet.ts header):
  * each SQL read on its own connection (30 s connect bound) in one REPEATABLE READ READ ONLY transaction (SHOW
  * transaction_read_only checked, always rolled back) with default_transaction_read_only=on; each LIST of every scoped
- * org's admission inbox in the Locker bucket with the dry role's AWS_* session (s3:ListBucket, plus s3:GetObject of the upload status objects that can name a pending attempt, only when one is pending). Output: one JSON line of counts, booleans and epoch-ms times only (orgs
+ * org's admission inbox in the Locker bucket with the dry role's AWS_* session (s3:ListBucket; with a direct-fence attestation on stdin also s3:GetObject of the fence-authority markers and of the upload status objects that can name a pending attempt). Output: one JSON line of counts, booleans and epoch-ms times only (orgs
  * keyed org_1..org_n, never an org id, a key or a URL), exit 0 on pass and 1 on fail, or {"refused": <code>} with exit
  * code 1.
  */
@@ -38,14 +38,14 @@ if (import.meta.main) {
         end: () => client.end(),
       };
     },
-    inbox: async (args, org) => {
+    inbox: async (args, org, opts) => {
       if (!store) {
         const accessKeyId = process.env.AWS_ACCESS_KEY_ID, secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY;
         if (!accessKeyId || !secretAccessKey) throw new Error("admission_quiet_aws_credentials");
         store = createS3Store({ bucket: args.bucket, region: args.region,
           credentials: { accessKeyId, secretAccessKey, ...(process.env.AWS_SESSION_TOKEN ? { sessionToken: process.env.AWS_SESSION_TOKEN } : {}) } }) as ObjectStore;
       }
-      return admissionQuietInbox(store, org);
+      return admissionQuietInbox(store, org, opts);
     },
   });
   process.stdout.write(line + "\n");

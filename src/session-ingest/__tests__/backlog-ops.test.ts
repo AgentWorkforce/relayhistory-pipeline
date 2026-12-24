@@ -2432,6 +2432,27 @@ const quietReceipt = (o: { end: number; stopAt?: number; scope?: string; over?: 
   return JSON.stringify({ ...r, ...o.over });
 };
 
+test("the credential step, a quiet that credited direct-path attempts: needs its attested deployment, a live read-back, and no drift; no caller passes one yet", () => {
+  const now = STOP_AT + 3600_000, end = now - 120_000;
+  const expect_ = { sha, run: QUIET, scope: MARKER_SCOPE(), scopeSize: 1, stopDeployRun: STOP, stopAtMs: STOP_AT };
+  const digest = "e".repeat(32) + "f".repeat(32);
+  const fence = { attested: true, deployment_id: "hosted_upload_admission", deployment_digest_a: "d" + "e".repeat(32), deployment_digest_b: "d" + "f".repeat(32), read_at_ms: now - 1, claimers: 3 };
+  const direct = (f: unknown = fence) => quietReceipt({ end, summary: { guarantee: "observed_quiet_direct_waiting", ...(f === null ? {} : { direct_fence: f }) } });
+  const live = { id: "hosted_upload_admission", digest };
+  expect(checkMarkerQuietReceipt(direct(), expect_, now, live)).toBe(end);
+  const code = (raw: string, dep: { id: string; digest: string } | null) => codeSync(() => checkMarkerQuietReceipt(raw, expect_, now, dep));
+  // The default (every caller today): no read-back, so refused.
+  expect(codeSync(() => checkMarkerQuietReceipt(direct(), expect_, now))).toBe("backlog_ops_bound_quiet_direct_no_readback");
+  expect(code(direct(null), live)).toBe("backlog_ops_bound_quiet_direct_unattested");
+  expect(code(direct({ ...fence, attested: false }), live)).toBe("backlog_ops_bound_quiet_direct_unattested");
+  expect(code(direct({ ...fence, deployment_digest_b: "x" }), live)).toBe("backlog_ops_bound_quiet_direct_unattested");
+  // Deployment drift between quiet and the marker handoff: another digest or another deployment.
+  expect(code(direct(), { ...live, digest: "e".repeat(64) })).toBe("backlog_ops_bound_quiet_direct_drift");
+  expect(code(direct(), { ...live, id: "other_deployment" })).toBe("backlog_ops_bound_quiet_direct_drift");
+  // Every other guarantee is untouched by the read-back.
+  expect(checkMarkerQuietReceipt(quietReceipt({ end }), expect_, now)).toBe(end);
+});
+
 test("the credential step, the bound quiet receipt: this sha and run, the run's scope, the same stop deploy still in force, verdict pass over the scope, stop_at the readback's, read3_end fresh", () => {
   const now = STOP_AT + 3600_000, end = now - 120_000;
   const expect_ = { sha, run: QUIET, scope: MARKER_SCOPE(), scopeSize: 1, stopDeployRun: STOP, stopAtMs: STOP_AT };

@@ -123,6 +123,11 @@ requires:
   `gate` `quiet_observation`, `stop_deploy_run` equal to this chain's stop deploy, `stop_in_force` true (its
   credential step re-read the live Worker's deployment, version and stop list after its last read), and
   `summary.stop_at` equal to the live readback `createdOn` from that deploy's log;
+- that quiet's `summary.guarantee` to be one of `observed_quiet`, `observed_quiet_settle` or
+  `observed_quiet_with_stale`. A quiet that passed as `observed_quiet_direct_waiting` (direct-path attempts credited on
+  a direct-fence attestation) must carry the attestation in its summary, and marker-execute after it refuses: no
+  trusted read-back of the attested deployment is wired yet (docs/backlog-ops-workflow.md, "Gap: no trusted
+  attestation source is wired"). Re-run `quiet` without an attestation;
 - that quiet's last observation (`summary.read3_end`) to be at most 600 s old (fixed), so after any wait run
   `quiet <stop deploy run>` again;
 - no ingest deploy run of any status after the stop deploy (the workflow can change the Worker before it fails);

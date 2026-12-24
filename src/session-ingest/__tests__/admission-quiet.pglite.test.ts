@@ -131,13 +131,15 @@ const fakeClock = () => { let t = Date.now(); return { now: () => t, sleep: asyn
  * answers each LIST (list 0 or 1); by default the real admissionQuietInbox over the fixture's scratch store.
  */
 async function quiet(f: Fixture, orgs: string[], between: () => Promise<unknown> = async () => {},
-  inbox?: (org: string, list: number) => Promise<number | QuietInboxCount>, beforeRead3: () => Promise<unknown> = async () => {}) {
+  inbox?: (org: string, list: number) => Promise<number | QuietInboxCount>, beforeRead3: () => Promise<unknown> = async () => {},
+  directFenceAttestation?: unknown) {
   let reads = 0, lists = 0;
   const out = await admissionQuietMain(["--dry-run", "--bucket", "test-locker-bucket", "--region", "us-east-1", "--stop-at-ms", String(stopAt()),
-    "--quiet-seconds", "300", "--statement-timeout-ms", "60000", ...orgs.flatMap((o) => ["--org", o])], JSON.stringify({ dbUrl: "postgresql://unused" }),
+    "--quiet-seconds", "300", "--statement-timeout-ms", "60000", ...orgs.flatMap((o) => ["--org", o])],
+    JSON.stringify({ dbUrl: "postgresql://unused", ...(directFenceAttestation !== undefined ? { directFenceAttestation } : {}) }),
   { ...fakeClock(), connect: async () => { ++reads; if (reads === 2) await between(); if (reads === 3) await beforeRead3(); return f.sql; },
-    inbox: async (_args, org) => { const list = Math.floor(lists++ / orgs.length); const n = inbox ? await inbox(org, list) : await admissionQuietInbox(f.store, org);
-      return typeof n === "number" ? { inbox: n, inbox_direct: 0, inbox_unlinked: 0 } : n; } });
+    inbox: async (_args, org, opts) => { const list = Math.floor(lists++ / orgs.length); const n = inbox ? await inbox(org, list) : await admissionQuietInbox(f.store, org, opts);
+      return typeof n === "number" ? { inbox: n, inbox_direct: 0, inbox_unlinked: 0, marker_present: 0 } : n; } });
   return { code: out.code, s: JSON.parse(out.line) };
 }
 /** An org's admission inbox attempt object (a pending admission: over 256 bytes at an attempt key). */
@@ -343,27 +345,70 @@ test("the lander's control: an inbox object placed after LIST 2 and before SQL 3
   expect([r.code, o.reason, o.inbox_r1, o.inbox_r2, o.inbox_r3]).toEqual([1, "inbox_pending", 0, 0, 1]);
 });
 
-/** A direct upload's handed_off status object (upload-admission.ts) naming `inbox`, in the same org. */
-const directStatus = async (f: Fixture, org: string, n: number, inbox: string) =>
-  f.store.put(objectKey(`96bulls/.admission-inbox/${org}/v1/ws=ws-a/m=srv_u1/u=${String(n).padStart(64, "0")}.json`), new TextEncoder().encode(JSON.stringify({
-    v: 1, kind: "upload-admission-status", state: "handed_off", originId: "o1", receiptId: "rhr_" + "b".repeat(64), inboxKey: inbox, receivedAtMs: Date.now() })));
+/** A direct upload's attempt key as handOff writes it (machine dir, receipt, received time) and its handed_off status object. */
+const directKey = (org: string, ms: number) =>
+  `96bulls/.admission-inbox/${org}/v1/ws=ws-a/m=srv_${"1".repeat(32)}/r=${"c".repeat(64)}/a=${String(ms).padStart(15, "0")}-0123456789abcdef.ndjson.zst`;
+const directUpload = async (f: Fixture, org: string, n: number, ms: number) => {
+  await f.store.put(objectKey(`96bulls/.admission-inbox/${org}/v1/ws=ws-a/m=srv_u1/u=${String(n).padStart(64, "0")}.json`), new TextEncoder().encode(JSON.stringify({
+    v: 1, kind: "upload-admission-status", state: "handed_off", originId: "o1", receiptId: "rhr_" + "c".repeat(64), inboxKey: directKey(org, ms), receivedAtMs: ms })));
+  await f.store.put(objectKey(directKey(org, ms)), new Uint8Array(4096));
+};
+/** A fenced direct-fence attestation (tests only: the real one is built from a deployment read-back). */
+const fenced = (orgs: string[], over: Record<string, unknown> = {}) => ({ v: 1, kind: "direct_fence_attestation", source: "deployment_readback", read_at_ms: Date.now(),
+  deployment: { id: "hosted_upload_admission", digest: "e".repeat(64) }, orgs: [...orgs].sort(),
+  claimers: ["admission", "replay", "shepherd"].map((role) => ({ role, ledger: "s3", fence_authority: "required", await_authority: true })), ...over });
 
-test("the quiet deadlock: an org whose only pending attempts are direct uploads waiting for the marker passes as observed_quiet_direct_waiting (real inbox store)", async () => {
+test("the quiet deadlock, default: without an attestation a direct upload waiting in the inbox still counts (inbox_pending), exactly as before", async () => {
   const f = await fixture();
   await quietOrg(f);
-  // promoteUpload's order: the status first, then the attempt it names. Received now, i.e. after the stop.
-  const attempt = inboxKey(ORG, Date.now());
-  await directStatus(f, ORG, 1, attempt);
-  await f.store.put(objectKey(attempt), new Uint8Array(4096));
-  const r = await quiet(f, [ORG, OTHER_ORG]);
+  await directUpload(f, ORG, 1, Date.now());
+  const r = await quiet(f, [ORG]);
+  expect([r.code, r.s.org_results.org_1.reason, r.s.org_results.org_1.inbox_r1, r.s.org_results.org_1.inbox_direct_r1, r.s.direct_fence]).toEqual([1, "inbox_pending", 1, 0, undefined]);
+});
+
+test("the quiet deadlock, fenced: with a fenced attestation an org whose only pending attempts are direct uploads passes as observed_quiet_direct_waiting (real inbox store)", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  await directUpload(f, ORG, 1, Date.now());
+  const r = await quiet(f, [ORG, OTHER_ORG], undefined, undefined, undefined, fenced([ORG, OTHER_ORG]));
   const o = r.s.org_results.org_1;
-  expect([r.code, r.s.verdict, r.s.guarantee, o.reason, o.inbox_r1, o.inbox_r3, o.inbox_direct_r1, o.inbox_direct_r3, o.inbox_unlinked])
-    .toEqual([0, "pass", "observed_quiet_direct_waiting", "none", 0, 0, 1, 1, 0]);
+  expect([r.code, r.s.verdict, r.s.guarantee, o.reason, o.inbox_r1, o.inbox_r3, o.inbox_direct_r1, o.inbox_direct_r3, o.inbox_unlinked, o.marker_present])
+    .toEqual([0, "pass", "observed_quiet_direct_waiting", "none", 0, 0, 1, 1, 0, 0]);
   expect(r.s.org_results.org_2.guarantee).toBe("observed_quiet");
+  expect(r.s.direct_fence).toMatchObject({ attested: true, deployment_id: "hosted_upload_admission" });
   // An HTTP-path attempt beside it (no status names it) still fails the org.
   await f.store.put(objectKey(inboxKey(ORG, Date.now() + 1)), new Uint8Array(4096));
-  const mixed = await quiet(f, [ORG]);
+  const mixed = await quiet(f, [ORG], undefined, undefined, undefined, fenced([ORG]));
   expect([mixed.code, mixed.s.org_results.org_1.reason, mixed.s.org_results.org_1.inbox_r1, mixed.s.org_results.org_1.inbox_direct_r1]).toEqual([1, "inbox_pending", 1, 1]);
+});
+
+test("the lander's control: a direct upload claimed through SQL after SQL 3 never passes: unattested it is pending at LIST 3; a SQL or mixed route attestation refuses", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  const ms = Date.now();
+  await directUpload(f, ORG, 1, ms);
+  // After SQL 3, right as LIST 3 reads: an unfenced consumer claims it through SQL and tombstones it. Unattested, LIST 3
+  // ran first on this org (the callback lists, then claims), so the attempt was still pending there.
+  const r = await quiet(f, [ORG], undefined, async (org, list) => {
+    const n = await admissionQuietInbox(f.store, org);
+    if (list === 2) { await f.upload(1); await tombstoneInbox(f.store, directKey(ORG, ms)); }
+    return n;
+  });
+  expect([r.code, r.s.org_results.org_1.reason, r.s.org_results.org_1.inbox_r3]).toEqual([1, "inbox_pending", 1]);
+  const all = (ledger: string) => fenced([ORG], { claimers: ["admission", "replay", "shepherd"].map((role) => ({ role, ledger, fence_authority: "required", await_authority: true })) });
+  expect((await quiet(f, [ORG], undefined, undefined, undefined, all("sql"))).s).toEqual({ refused: "admission_quiet_attest_sql" });
+  const mixed = fenced([ORG], { claimers: ["admission", "replay", "shepherd"].map((role) => ({ role, ledger: role === "shepherd" ? "sql" : "s3", fence_authority: "required", await_authority: true })) });
+  expect((await quiet(f, [ORG], undefined, undefined, undefined, mixed)).s).toEqual({ refused: "admission_quiet_attest_mixed" });
+  expect((await quiet(f, [ORG], undefined, undefined, undefined, fenced([ORG], { read_at_ms: Date.now() - 16 * 60_000 }))).s).toEqual({ refused: "admission_quiet_attest_stale" });
+});
+
+test("the quiet deadlock, fenced: a fence-authority marker that appears during the run fails the org (fence_marker_present)", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  await directUpload(f, ORG, 1, Date.now());
+  const r = await quiet(f, [ORG], async () => { await f.store.put(objectKey(`96bulls/.ledger/fence-authority/${ORG}.json`), new TextEncoder().encode("{}")); },
+    undefined, undefined, fenced([ORG]));
+  expect([r.code, r.s.org_results.org_1.reason, r.s.org_results.org_1.marker_present]).toEqual([1, "fence_marker_present", 1]);
 });
 
 test("backlogOpsRun end to end: an idle org under a generic readback is refused; a stopped scope passes; no org id in the receipt or a log line", async () => {
@@ -410,7 +455,7 @@ test("backlogOpsRun end to end: an idle org under a generic readback is refused;
     const inProcess = async (c: ChildSpec) => {
       spawned = c;
       // The real tool body on the child's own argv and stdin, against pglite (the URL is never dialled; no real wait; an empty inbox).
-      const out = await admissionQuietMain(c.args.slice(1), c.input ?? "", { connect: async () => f.sql, inbox: async () => ({ inbox: 0, inbox_direct: 0, inbox_unlinked: 0 }), ...fakeClock() });
+      const out = await admissionQuietMain(c.args.slice(1), c.input ?? "", { connect: async () => f.sql, inbox: async () => ({ inbox: 0, inbox_direct: 0, inbox_unlinked: 0, marker_present: 0 }), ...fakeClock() });
       process.stdout.write(out.line + "\n");
       return { code: out.code, stdout: out.line + "\n" };
     };

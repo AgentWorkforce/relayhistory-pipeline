@@ -318,6 +318,18 @@ verify_quiet() { # $1 run id
   [ "$(rf "$j" stop_deploy_run)" = "$(get stop_deploy)" ] || die "quiet observed stop deploy '$(rf "$j" stop_deploy_run)', not this chain's $(get stop_deploy)"
   [ "$(rf "$j" stop_in_force)" = True ] || die "quiet did not find the stop in force (stop_in_force=$(rf "$j" stop_in_force))"
   [ "$(rf "$j" summary.verdict)" = pass ] || die "quiet verdict '$(rf "$j" summary.verdict)'"
+  # The guarantee is a closed set; the weakest (direct-path attempts credited on a direct-fence attestation) must carry
+  # the attested deployment, which marker-execute re-verifies before the write.
+  case "$(rf "$j" summary.guarantee)" in
+    observed_quiet|observed_quiet_settle|observed_quiet_with_stale) ;;
+    observed_quiet_direct_waiting)
+      [ "$(rf "$j" summary.direct_fence.attested)" = True ] &&
+        [[ "$(rf "$j" summary.direct_fence.deployment_digest_a)" =~ ^d[0-9a-f]{32}$ ]] &&
+        [[ "$(rf "$j" summary.direct_fence.deployment_digest_b)" =~ ^d[0-9a-f]{32}$ ]] &&
+        [[ "$(rf "$j" summary.direct_fence.deployment_id)" =~ ^[a-z][a-z0-9_]{0,39}$ ]] ||
+        die "quiet passed as observed_quiet_direct_waiting without a direct-fence attestation in its summary" ;;
+    *) die "quiet guarantee '$(rf "$j" summary.guarantee)' is not one this runner knows" ;;
+  esac
   [ "$(num "$j" summary.orgs)" = "$N" ] || die "quiet covered $(rf "$j" summary.orgs) orgs, the cohort has $N"
   want=$(cat "$STATE/stop-readback-created-ms" 2>/dev/null || true)
   [[ "$want" =~ ^[0-9]+$ ]] || die "no live readback recorded for this chain's stop deploy"
@@ -452,6 +464,11 @@ marker-execute)
   [ "$(env_var $MIRROR_VAR)" = on ] || die "$MIRROR_VAR is not on: control_mirror_on cannot be attested"
   need_all_stopped "worker_http_admission_off cannot be attested"
   need_effective_stop
+  # A quiet that credited direct-path attempts holds only while the attested deployment still serves. This runner has
+  # no trusted read-back of that deployment, so it cannot re-verify it here and refuses (the protected job refuses too:
+  # backlog_ops_bound_quiet_direct_no_readback). Re-run quiet without an attestation, or wire a read-back first.
+  [ "$(rf "$STATE/quiet-$(latest_quiet).json" summary.guarantee)" != observed_quiet_direct_waiting ] ||
+    die "the latest quiet credited direct-path attempts (observed_quiet_direct_waiting): the attested deployment cannot be re-verified before the write (no trusted deployment read-back is wired)"
   begin marker_execute
   # The protected job re-proves the stop, the mirror and this quiet observation itself, right before the write
   # (backlog-ops marker-execute: stop_deploy_run, quiet_run). Until that workflow change is on main this dispatch

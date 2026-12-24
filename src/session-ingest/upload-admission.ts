@@ -144,15 +144,21 @@ function validStatus(v: unknown): v is StoredStatus {
 /** A status object's key, relative to its org's admission prefix (`v1/ws=<ws>/m=srv_<uh>/u=<sha256>.json`). */
 export const UPLOAD_STATUS_KEY = /\/v1\/ws=[^/]+\/m=srv_[^/]+\/u=[0-9a-f]{64}\.json$/u;
 
+/** The largest status object a reader outside promotion reads (a real one is a few hundred bytes). */
+export const UPLOAD_STATUS_MAX_BYTES = 4096;
+
 /**
- * What a status object's bytes say, for a reader outside promotion (admission-quiet.ts): the attempt key a
- * `handed_off` status names, `other` for a valid `refused` status, or null when the bytes are not a valid status.
+ * What a status object's bytes say, for a reader outside promotion (admission-quiet.ts): for a `handed_off` status the
+ * attempt key it names with the receipt and received time handOff wrote beside it (the same `now` and receipt went
+ * into that key: `…/r=<receipt hex>/a=<receivedAtMs, 15 digits>-<nonce>.ndjson.zst`), `other` for a valid `refused`
+ * status, or null when the bytes are not a valid status. The caller checks the key against the status's own place.
  */
-export function uploadStatusLink(raw: Uint8Array): { state: "handed_off"; inboxKey: string } | { state: "other" } | null {
+export function uploadStatusLink(raw: Uint8Array): { state: "handed_off"; inboxKey: string; receiptId: string; receivedAtMs: number } | { state: "other" } | null {
+  if (raw.length > UPLOAD_STATUS_MAX_BYTES) return null;
   let v: unknown;
   try { v = JSON.parse(decoder.decode(raw)); } catch { return null; }
   if (!validStatus(v)) return null;
-  return v.state === "handed_off" ? { state: "handed_off", inboxKey: v.inboxKey } : { state: "other" };
+  return v.state === "handed_off" ? { state: "handed_off", inboxKey: v.inboxKey, receiptId: v.receiptId, receivedAtMs: v.receivedAtMs } : { state: "other" };
 }
 
 /** The stored status, or null when absent. A malformed status object is a store fault (throws, retry). */

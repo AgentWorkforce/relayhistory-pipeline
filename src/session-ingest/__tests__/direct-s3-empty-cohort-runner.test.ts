@@ -65,7 +65,7 @@ const markerSummary = (mode: "dry_run" | "execute", o: Record<string, unknown> =
   orgs_ready: mode === "dry_run" ? 3 : 0, orgs_present: 0, orgs_written: mode === "execute" ? 3 : 0, orgs_refused: 0,
   sql: "empty", stop: "absent", ...o });
 const quietSummary = (o: Record<string, unknown> = {}) =>
-  ({ mode: "dry_run", gate: "quiet_observation", verdict: "pass", stop_at: STOP_AT, orgs: 3, read3_end: "__NOWMS__", ...o });
+  ({ mode: "dry_run", gate: "quiet_observation", verdict: "pass", guarantee: "observed_quiet", stop_at: STOP_AT, orgs: 3, read3_end: "__NOWMS__", ...o });
 const quietEnvelope = (summary: Record<string, unknown> = {}, o: Record<string, unknown> = {}) =>
   envelope("admission-quiet-dry", quietSummary(summary), { stop_deploy_run: "__STOP__", stop_in_force: true,
     gate: "quiet_observation", ...o });
@@ -292,6 +292,30 @@ test("marker-execute: any later ingest deploy run, a changed mirror or a stale q
   expect(run("marker-execute", dry).err).toContain("run 'quiet");
   ok(run("quiet", deploy));                                              // a fresh live check
   put("env_gate", "");                                                  // environment protections are left alone
+  ok(run("marker-execute", dry));
+});
+
+test("quiet: the guarantee is a closed set; observed_quiet_direct_waiting needs a direct-fence attestation in the summary", () => {
+  ok(run("preflight")); ok(run("scope")); ok(run("stop-plan")); ok(run("stop-deploy", lastRun())); const deploy = lastRun();
+  const tryQuiet = (receipt: string) => { put("receipt_admission-quiet-dry", receipt); const r = run("quiet", deploy);
+    writeFileSync(join(state, SCOPE, SHA, "chain"), chain().split("\n").filter((l) => !l.startsWith("quiet.")).join("\n")); return r; };
+  const fence = { attested: true, deployment_id: "hosted_upload_admission", deployment_digest_a: "d" + "e".repeat(32), deployment_digest_b: "d" + "f".repeat(32) };
+  expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting" })).err).toContain("without a direct-fence attestation");
+  expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", direct_fence: { ...fence, attested: false } })).err).toContain("without a direct-fence attestation");
+  expect(tryQuiet(quietEnvelope({ guarantee: "observed_something_new" })).err).toContain("not one this runner knows");
+  for (const g of ["observed_quiet", "observed_quiet_settle", "observed_quiet_with_stale"]) expect(tryQuiet(quietEnvelope({ guarantee: g })).code).toBe(0);
+  expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", direct_fence: fence })).code).toBe(0);
+});
+
+test("marker-execute: a quiet that credited direct-path attempts refuses before any intent (the attested deployment cannot be re-verified); a plain quiet proceeds", () => {
+  const fence = { attested: true, deployment_id: "hosted_upload_admission", deployment_digest_a: "d" + "e".repeat(32), deployment_digest_b: "d" + "f".repeat(32) };
+  put("receipt_admission-quiet-dry", quietEnvelope({ guarantee: "observed_quiet_direct_waiting", direct_fence: fence }));
+  const { dry, deploy } = throughMarkerDry();
+  const r = run("marker-execute", dry);
+  expect(r.err).toContain("cannot be re-verified before the write");
+  expect(chain()).not.toContain("marker_execute_intent");
+  put("receipt_admission-quiet-dry", quietEnvelope({ guarantee: "observed_quiet" }));
+  ok(run("quiet", deploy));
   ok(run("marker-execute", dry));
 });
 
