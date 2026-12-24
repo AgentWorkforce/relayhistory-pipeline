@@ -66,8 +66,13 @@ const markerSummary = (mode: "dry_run" | "execute", o: Record<string, unknown> =
   sql: "empty", stop: "absent", ...o });
 const quietSummary = (o: Record<string, unknown> = {}) =>
   ({ mode: "dry_run", gate: "quiet_observation", verdict: "pass", guarantee: "observed_quiet", stop_at: STOP_AT, orgs: 3, read3_end: "__NOWMS__", ...o });
-// A summary that credited one direct-path attempt in round 1, per org and in total (the counts agree).
-const DIRECT_COUNTED = { org_results: { [ORGS[0]!]: { inbox_direct_r1: 1, inbox_direct_r2: 0, inbox_direct_r3: 0 } }, totals: { inbox_direct_r1: 1, inbox_direct_r2: 0, inbox_direct_r3: 0 } };
+// Org rows as admission-quiet writes them: org_1..org_N by position, each with its own guarantee (direct_waiting iff a
+// direct count is positive) and its three direct counts.
+const ZERO = { inbox_direct_r1: 0, inbox_direct_r2: 0, inbox_direct_r3: 0 };
+const directRows = (over: Record<string, Record<string, unknown>> = {}, n = ORGS.length) => Object.fromEntries(Array.from({ length: n }, (_, i) =>
+  [`org_${i + 1}`, { guarantee: "observed_quiet", ...ZERO, ...over[`org_${i + 1}`] }]));
+// A summary that credited one direct-path attempt in round 1 (org_1), per org and in total (the counts agree).
+const DIRECT_COUNTED = { org_results: directRows({ org_1: { guarantee: "observed_quiet_direct_waiting", inbox_direct_r1: 1 } }), totals: { ...ZERO, inbox_direct_r1: 1 } };
 const quietEnvelope = (summary: Record<string, unknown> = {}, o: Record<string, unknown> = {}) =>
   envelope("admission-quiet-dry", quietSummary(summary), { stop_deploy_run: "__STOP__", stop_in_force: true,
     gate: "quiet_observation", ...o });
@@ -308,7 +313,7 @@ test("quiet: the guarantee is a closed set; observed_quiet_direct_waiting needs 
   for (const g of ["observed_quiet", "observed_quiet_settle", "observed_quiet_with_stale"]) expect(tryQuiet(quietEnvelope({ guarantee: g })).code).toBe(0);
   expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", ...DIRECT_COUNTED, direct_fence: fence })).code).toBe(0);
   // The guarantee against the counts, mirrored from backlog-ops checkQuietGuarantee: each its own closed code.
-  const org = (o: Record<string, number>) => ({ [ORGS[0]!]: { inbox_direct_r1: 0, inbox_direct_r2: 0, inbox_direct_r3: 0, ...o } });
+  const org = (o: Record<string, number>) => directRows({ org_1: { ...o, ...(Object.values(o).some((v) => v > 0) ? { guarantee: "observed_quiet_direct_waiting" } : {}) } });
   const tot = (o: Record<string, number>) => ({ inbox_direct_r1: 0, inbox_direct_r2: 0, inbox_direct_r3: 0, ...o });
   for (const [summary, code] of [
     [{ guarantee: "observed_quiet", org_results: org({ inbox_direct_r1: 1 }), totals: tot({}) }, "direct_downgraded"],
@@ -327,11 +332,24 @@ test("quiet: the guarantee is a closed set; observed_quiet_direct_waiting needs 
     .toContain("backlog_ops_bound_quiet_direct_counts");
 });
 
-test("marker-execute: a pinned quiet whose counts contradict its plain guarantee (per org or in total) refuses before any intent or dispatch", () => {
-  for (const downgrade of [
-    { org_results: { [ORGS[0]!]: { inbox_direct_r1: 1, inbox_direct_r2: 0, inbox_direct_r3: 0 } }, totals: { inbox_direct_r1: 0, inbox_direct_r2: 0, inbox_direct_r3: 0 } },
-    { totals: { inbox_direct_r1: 0, inbox_direct_r2: 1, inbox_direct_r3: 0 } },
-  ]) {
+test("marker-execute: a pinned quiet whose counts, rows or row guarantees contradict its guarantee refuses before any intent or dispatch", () => {
+  const W = "observed_quiet_direct_waiting";
+  for (const [downgrade, code] of [
+    // Downgrades: a positive count per org, or in total, under a plain guarantee.
+    [{ org_results: directRows({ org_1: { inbox_direct_r1: 1 } }), totals: ZERO }, "direct_downgraded"],
+    [{ totals: { ...ZERO, inbox_direct_r2: 1 } }, "direct_downgraded"],
+    // The lander's counterexample: orgs=2, plain, zero totals, only org_1, a zero direct_waiting row.
+    [{ orgs: 2, totals: ZERO, org_results: { org_1: { guarantee: W, ...ZERO } } }, "direct_rows"],
+    // The same with the cohort's own count (3): rows org_1 only.
+    [{ totals: ZERO, org_results: { org_1: { guarantee: W, ...ZERO } } }, "direct_rows"],
+    // An extra row, and an out-of-range one (a gap) in place of org_3.
+    [{ totals: ZERO, org_results: { ...directRows(), org_4: { guarantee: "observed_quiet", ...ZERO } } }, "direct_rows"],
+    [{ totals: ZERO, org_results: { org_1: directRows().org_1, org_2: directRows().org_2, org_7: directRows().org_3 } }, "direct_rows"],
+    // Every row present, one direct_waiting with zero counts.
+    [{ totals: ZERO, org_results: directRows({ org_2: { guarantee: W } }) }, "row_guarantee"],
+    // Every row consistent, the run's guarantee not their weakest.
+    [{ totals: ZERO, org_results: directRows({ org_3: { guarantee: "observed_quiet_settle" } }) }, "row_combination"],
+  ] as Array<[Record<string, unknown>, string]>) {
     rmSync(state, { recursive: true, force: true }); rmSync(join(fake, "dispatches"), { force: true });
     put("receipt_admission-quiet-dry", quietEnvelope({ guarantee: "observed_quiet" }));
     const { dry, quiet } = throughMarkerDry();
@@ -341,10 +359,17 @@ test("marker-execute: a pinned quiet whose counts contradict its plain guarantee
     const before = dispatches();
     const r = run("marker-execute", dry);
     expect(r.code).not.toBe(0);
-    expect(r.err).toContain("backlog_ops_bound_quiet_direct_downgraded");
+    expect(r.err).toContain(`backlog_ops_bound_quiet_${code}`);
     expect(chain()).not.toContain("marker_execute_intent");
     expect(dispatches()).toBe(before);
   }
+  // Legacy: a plain pinned receipt with no direct field still reaches the write (intent and dispatch).
+  rmSync(state, { recursive: true, force: true }); rmSync(join(fake, "dispatches"), { force: true });
+  put("receipt_admission-quiet-dry", quietEnvelope({ guarantee: "observed_quiet" }));
+  const { dry } = throughMarkerDry(), before = dispatches();
+  ok(run("marker-execute", dry));
+  expect(chain()).toContain("marker_execute_intent");
+  expect(dispatches()).toBe(before + 1);
 });
 
 test("marker-execute: a quiet that credited direct-path attempts refuses before any intent (the attested deployment cannot be re-verified); a plain quiet proceeds", () => {

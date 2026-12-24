@@ -360,10 +360,16 @@ if not all(safe(n) and n>=0 for n in present): out("backlog_ops_bound_quiet_dire
 direct=any(n>0 for n in present)
 if direct and g!="observed_quiet_direct_waiting": out("backlog_ops_bound_quiet_direct_downgraded")
 if not direct and g=="observed_quiet_direct_waiting": out("backlog_ops_bound_quiet_direct_empty")
-if present:
-  for k in R:
-    if k not in t: out("backlog_ops_bound_quiet_direct_total_missing")
-    if any(k not in o for o in orgs) or sum(o[k] for o in orgs)!=t[k]: out("backlog_ops_bound_quiet_direct_sum")
+if not present: out("ok")
+rows=d(s.get("org_results")); n=s.get("orgs")
+if not (safe(n) and n>=1) or len(rows)!=n or any("org_%d"%(i+1) not in rows for i in range(int(n))): out("backlog_ops_bound_quiet_direct_rows")
+for k in R:
+  if k not in t: out("backlog_ops_bound_quiet_direct_total_missing")
+  if any(k not in o for o in orgs) or sum(o[k] for o in orgs)!=t[k]: out("backlog_ops_bound_quiet_direct_sum")
+for o in orgs:
+  rg=o.get("guarantee")
+  if not isinstance(rg,str) or rg not in G or (rg=="observed_quiet_direct_waiting")!=any(o[k]>0 for k in R): out("backlog_ops_bound_quiet_row_guarantee")
+if g!=G[max(G.index(o["guarantee"]) for o in orgs)]: out("backlog_ops_bound_quiet_row_combination")
 out("ok")' "$1"
 }
 

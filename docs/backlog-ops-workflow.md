@@ -961,8 +961,10 @@ digest in two halves `deployment_digest_a`/`_b`, `read_at_ms`, `claimers`).
 the closed set (`backlog_ops_bound_quiet_guarantee_missing`, `_guarantee_unknown`) and to its direct-path counts: every
 `inbox_direct_r*` (per org and total) a non-negative integer (`backlog_ops_bound_quiet_direct_counts`), a positive one
 only under `observed_quiet_direct_waiting` (`_direct_downgraded`), which needs one (`_direct_empty`); and when any
-direct field is present, for each round the per-org values sum exactly to the total (`_direct_total_missing`,
-`_direct_sum`). A legacy receipt with no direct field passes. The runner mirrors this check exactly before any intent. It then refuses a quiet that passed as
+direct field is present, rows for exactly `org_1`..`org_N` (N the declared org count: `_direct_rows`), for each round
+the per-org values sum exactly to the total (`_direct_total_missing`, `_direct_sum`), each row's own guarantee in the
+closed set and agreeing with its counts, direct_waiting iff one is positive (`_row_guarantee`), and the run's guarantee
+exactly the rows' weakest (`_row_combination`). A legacy receipt with no direct field passes. The runner mirrors this check exactly before any intent. It then refuses a quiet that passed as
 `observed_quiet_direct_waiting` unless its summary carries the attestation (`backlog_ops_bound_quiet_direct_unattested`)
 and the live deployment, read back right before the write, is given (`backlog_ops_bound_quiet_direct_no_readback`) and
 equal to it (`backlog_ops_bound_quiet_direct_drift`). The runner (`scripts/ops/direct-s3-empty-cohort.sh`) requires the

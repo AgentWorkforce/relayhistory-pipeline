@@ -909,8 +909,11 @@ export function backlogOpsWithStopInForce(r: BacklogOpsReceipt, refusal: string 
  * (backlog_ops_bound_quiet_guarantee_missing) and one of BACKLOG_OPS_QUIET_GUARANTEES (_guarantee_unknown); every
  * inbox_direct_r* count, per org and total, a non-negative integer (_direct_counts); a positive one only under
  * observed_quiet_direct_waiting (_direct_downgraded), which needs one (_direct_empty); and, when any direct field is
- * present, for each round every org result carries it and the per-org values sum exactly to the total
- * (_direct_total_missing when the total is absent, _direct_sum otherwise). A legacy receipt with no direct field passes.
+ * present (a counted receipt): rows for exactly org_1..org_N, N the declared orgs (_direct_rows); for each round every
+ * org result carries it and the per-org values sum exactly to the total (_direct_total_missing when the total is absent,
+ * _direct_sum otherwise); each row's own guarantee in the closed set and agreeing with its counts, direct_waiting iff one
+ * is positive (_row_guarantee); and the run's guarantee exactly the rows' weakest (_row_combination). A legacy receipt
+ * with no direct field passes.
  */
 export function checkQuietGuarantee(s: Record<string, any>): void {
   if (typeof s.guarantee !== "string") refuse("backlog_ops_bound_quiet_guarantee_missing");
@@ -927,10 +930,24 @@ export function checkQuietGuarantee(s: Record<string, any>): void {
   if (direct && s.guarantee !== "observed_quiet_direct_waiting") refuse("backlog_ops_bound_quiet_direct_downgraded");
   if (!direct && s.guarantee === "observed_quiet_direct_waiting") refuse("backlog_ops_bound_quiet_direct_empty");
   if (present.length === 0) return;
+  // A counted receipt: rows for exactly org_1..org_N (N the declared org count), no gap, none missing, none extra.
+  const rows = obj(s.org_results) ?? {}, n = s.orgs;
+  if (!Number.isSafeInteger(n) || n < 1 || Object.keys(rows).length !== n ||
+      !Array.from({ length: n }, (_, i) => `org_${i + 1}`).every((k) => Object.prototype.hasOwnProperty.call(rows, k)))
+    refuse("backlog_ops_bound_quiet_direct_rows");
   for (const k of rounds) {
     if (!(k in totals)) refuse("backlog_ops_bound_quiet_direct_total_missing");
     if (orgs.some((o) => !(k in o)) || orgs.reduce((n, o) => n + (o[k] as number), 0) !== totals[k]) refuse("backlog_ops_bound_quiet_direct_sum");
   }
+  // Each row's own guarantee: in the closed set and agreeing with that row's direct counts (direct_waiting iff any > 0).
+  for (const o of orgs) {
+    if (typeof o.guarantee !== "string" || !BACKLOG_OPS_QUIET_GUARANTEES.includes(o.guarantee) ||
+        (o.guarantee === "observed_quiet_direct_waiting") !== rounds.some((k) => (o[k] as number) > 0))
+      refuse("backlog_ops_bound_quiet_row_guarantee");
+  }
+  // The run's guarantee is the rows' weakest (admission-quiet.ts admissionQuietSummary), exactly.
+  if (s.guarantee !== BACKLOG_OPS_QUIET_GUARANTEES[Math.max(...orgs.map((o) => BACKLOG_OPS_QUIET_GUARANTEES.indexOf(o.guarantee)))])
+    refuse("backlog_ops_bound_quiet_row_combination");
 }
 
 /** The guarantees an admission-quiet summary may carry (admission-quiet.ts ADMISSION_QUIET_GUARANTEES); anything else refuses. */

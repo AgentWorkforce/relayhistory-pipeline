@@ -66,6 +66,7 @@ import {
   BACKLOG_OPS_STOP_READBACK_STATUS,
   checkBoundReceipt,
   checkMarkerQuietReceipt,
+  checkQuietGuarantee,
   checkRefreshFingerprint,
   checkStsExpiration,
   BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS,
@@ -2439,7 +2440,9 @@ test("the credential step, a quiet that credited direct-path attempts: needs its
   const fence = { attested: true, deployment_id: "hosted_upload_admission", deployment_digest_a: "d" + "e".repeat(32), deployment_digest_b: "d" + "f".repeat(32), read_at_ms: now - 1, claimers: 3 };
   const base = quietSummary("pass");
   const zero = { inbox_direct_r1: 0, inbox_direct_r2: 0, inbox_direct_r3: 0 };
-  const counted = (n: number) => ({ org_results: { org_1: { ...base.org_results.org_1, ...zero, inbox_direct_r1: n } }, totals: { ...base.totals, ...zero, inbox_direct_r1: n } });
+  const W = "observed_quiet_direct_waiting";
+  const counted = (n: number) => ({ org_results: { org_1: { ...base.org_results.org_1, guarantee: n > 0 ? W : "observed_quiet", ...zero, inbox_direct_r1: n } },
+    totals: { ...base.totals, ...zero, inbox_direct_r1: n } });
   const direct = (f: unknown = fence) => quietReceipt({ end, summary: { guarantee: "observed_quiet_direct_waiting", ...counted(1), ...(f === null ? {} : { direct_fence: f }) } });
   const live = { id: "hosted_upload_admission", digest };
   expect(checkMarkerQuietReceipt(direct(), expect_, now, live)).toBe(end);
@@ -2472,16 +2475,42 @@ test("the credential step, a quiet that credited direct-path attempts: needs its
   expect(noRb({ guarantee: "observed_quiet", ...counted(0) })).toBeNull();
   // The per-round sums: with a matching live read-back, so the refusal is the sum check's own. org_1 credits r1=1 and
   // the total is missing, or says 0, or another round's per-org field is missing.
-  const sums = (totals: Record<string, unknown>, org_1: Record<string, unknown> = { ...base.org_results.org_1, ...zero, inbox_direct_r1: 1 }) =>
+  const sums = (totals: Record<string, unknown>, org_1: Record<string, unknown> = { ...base.org_results.org_1, guarantee: W, ...zero, inbox_direct_r1: 1 }) =>
     code(quietReceipt({ end, summary: { guarantee: "observed_quiet_direct_waiting", direct_fence: fence, org_results: { org_1 }, totals } }), live);
   const { inbox_direct_r1: _r1, ...noR1 } = { ...base.totals, ...zero };
   expect(sums(noR1)).toBe("backlog_ops_bound_quiet_direct_total_missing");
   expect(sums({ ...base.totals, ...zero })).toBe("backlog_ops_bound_quiet_direct_sum");
   expect(sums({ ...base.totals, ...zero, inbox_direct_r1: 2 })).toBe("backlog_ops_bound_quiet_direct_sum");
-  expect(sums({ ...base.totals, ...zero, inbox_direct_r1: 1 }, { ...base.org_results.org_1, inbox_direct_r1: 1 })).toBe("backlog_ops_bound_quiet_direct_sum");
+  expect(sums({ ...base.totals, ...zero, inbox_direct_r1: 1 }, { ...base.org_results.org_1, guarantee: W, inbox_direct_r1: 1 })).toBe("backlog_ops_bound_quiet_direct_sum");
   expect(sums({ ...base.totals, ...zero, inbox_direct_r1: 1 })).toBeNull();
   // A legacy plain receipt with no direct field at all still passes.
   expect(noRb({ guarantee: "observed_quiet" })).toBeNull();
+  // The rows of a counted receipt, each with a matching live read-back so the row checks are what refuse. row(g, n):
+  // a row with its own guarantee and r1 = n.
+  const row = (g: string, n = 0) => ({ ...base.org_results.org_1, guarantee: g, ...zero, inbox_direct_r1: n });
+  const rowsCase = (summary: Record<string, unknown>, size = 1) =>
+    codeSync(() => checkMarkerQuietReceipt(quietReceipt({ end, summary: { direct_fence: fence, ...summary } }), { ...expect_, scopeSize: size }, now, live));
+  // The lander's counterexample, exactly: orgs=2, plain, three zero totals, only org_1 (zero, direct_waiting).
+  const counter = { guarantee: "observed_quiet", orgs: 2, totals: { ...base.totals, ...zero }, org_results: { org_1: row(W) } };
+  expect(rowsCase(counter, 2)).toBe("backlog_ops_bound_quiet_direct_rows");
+  expect(codeSync(() => checkQuietGuarantee(counter))).toBe("backlog_ops_bound_quiet_direct_rows");
+  // An extra row; an out-of-range row in place of org_1.
+  expect(rowsCase({ guarantee: W, totals: { ...base.totals, ...zero, inbox_direct_r1: 1 }, org_results: { org_1: row(W, 1), org_2: row("observed_quiet") } }))
+    .toBe("backlog_ops_bound_quiet_direct_rows");
+  expect(rowsCase({ guarantee: W, totals: { ...base.totals, ...zero, inbox_direct_r1: 1 }, org_results: { org_2: row(W, 1) } })).toBe("backlog_ops_bound_quiet_direct_rows");
+  // Every row present: a zero row that says direct_waiting under a plain run; a missing or unknown row guarantee; a
+  // positive row that says plain under a direct_waiting run.
+  const two = (a: unknown, b: unknown, g: string, r1: number) => rowsCase({ guarantee: g, orgs: 2, totals: { ...base.totals, ...zero, inbox_direct_r1: r1 }, org_results: { org_1: a, org_2: b } }, 2);
+  expect(two(row("observed_quiet"), row(W), "observed_quiet", 0)).toBe("backlog_ops_bound_quiet_row_guarantee");
+  expect(two(row(W, 1), { ...row("x"), guarantee: undefined }, W, 1)).toBe("backlog_ops_bound_quiet_row_guarantee");
+  expect(two(row(W, 1), row("observed_quiet_everything"), W, 1)).toBe("backlog_ops_bound_quiet_row_guarantee");
+  expect(two(row(W, 1), row("observed_quiet", 1), W, 2)).toBe("backlog_ops_bound_quiet_row_guarantee");
+  // Rows consistent, the run's guarantee not their weakest (either way).
+  expect(two(row("observed_quiet_settle"), row("observed_quiet"), "observed_quiet", 0)).toBe("backlog_ops_bound_quiet_row_combination");
+  expect(two(row("observed_quiet"), row("observed_quiet"), "observed_quiet_with_stale", 0)).toBe("backlog_ops_bound_quiet_row_combination");
+  // The consistent shapes pass: two rows, weakest wins.
+  expect(two(row(W, 1), row("observed_quiet_with_stale"), W, 1)).toBeNull();
+  expect(two(row("observed_quiet_settle"), row("observed_quiet"), "observed_quiet_settle", 0)).toBeNull();
 });
 
 test("the credential step, the bound quiet receipt: this sha and run, the run's scope, the same stop deploy still in force, verdict pass over the scope, stop_at the readback's, read3_end fresh", () => {
