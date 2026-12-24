@@ -21,6 +21,15 @@
 //    exit 1 unless every run passed. A SIGTERM or SIGINT (the fleet stopping
 //    this step) deletes the branch too, and each watch first sweeps snapshot
 //    branches an earlier, harder kill left behind.
+//
+//   node flows/lib/remote-ci.mjs idle
+//
+// The idle check AGENTS.md ("Overlapping runs") asks for before a dispatch:
+// it reads every run of both gate workflows, then re-checks the newest runs,
+// every unfinished state and the wedged runs themselves, and exits 0 with
+// IDLE only when none is unfinished other than the original queued attempts
+// of the WEDGED_RUNS GitHub will not end. Changed or unverifiable evidence
+// prints NOT IDLE (freeze). It grants no authority to dispatch.
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -157,6 +166,181 @@ export function latestRuns(runs, since, workflows) {
   return [...byWorkflow.values()];
 }
 
+/**
+ * Gate runs GitHub lists as queued but will not end: queued since 2026-12-07 on a commit long gone, they refuse
+ * `gh run cancel` ("completed"), force-cancel (409, "not been queued yet") and delete (403). The idle check (AGENTS.md,
+ * "Overlapping runs") ignores a run only while it is exactly this original attempt: the same id, in its own workflow,
+ * with the same creation time, run_attempt 1 and status `queued`. A rerun, or either run leaving `queued`, counts as
+ * busy again. Remove an entry once GitHub lists that run as completed or gone.
+ */
+export const WEDGED_RUNS = Object.freeze([
+  Object.freeze({ file: "ci.yml", id: 47900218750, createdAt: "2026-12-07T19:22:00Z" }),
+  Object.freeze({ file: "pg-proof.yml", id: 47900221129, createdAt: "2026-12-07T19:22:01Z" }),
+]);
+const RUNS_PAGE = 100;
+
+/** Whether `run` (a REST workflow run listed for `file`) is one of the WEDGED_RUNS, still in its original queued attempt. */
+export function wedged(file, run) {
+  return !runGap(file, run) && WEDGED_RUNS.some((w) => w.file === file && w.id === run.id && w.createdAt === run.created_at &&
+    run.run_attempt === 1 && run.status === "queued");
+}
+
+/** Why `run` is not a well-formed REST run of `file`'s own workflow (its actual path), or "" when it is. */
+function runGap(file, run) {
+  if (!Number.isSafeInteger(run?.id) || typeof run.status !== "string" || !run.status ||
+    !Number.isSafeInteger(run.run_attempt) || typeof run.created_at !== "string") return "malformed run";
+  if (run.path !== `.github/workflows/${file}`) return "a run of another workflow";
+  return "";
+}
+
+/**
+ * Why `page` is not one well-formed page of `file`'s runs, or "": total_count a nonnegative safe integer, at most a
+ * page of runs, each well-formed (runGap) and not already in `seen` (ids across the pages of one listing).
+ */
+function pageGap(file, page, seen = new Set()) {
+  if (!Number.isSafeInteger(page?.total_count) || page.total_count < 0) return "total_count is not a nonnegative integer";
+  if (!Array.isArray(page.workflow_runs) || page.workflow_runs.length > RUNS_PAGE) return "malformed page";
+  for (const run of page.workflow_runs) {
+    const gap = runGap(file, run);
+    if (gap) return gap;
+    if (seen.has(run.id)) return "a run was listed twice (the listing shifted)";
+    seen.add(run.id);
+  }
+  return "";
+}
+
+/**
+ * The idle check over complete, unfiltered run listings: one entry per gate workflow, `{ file, pages }`, where pages
+ * are GitHub's /actions/workflows/<file>/runs responses in order. Every run is listed whatever its status, so a run
+ * moving between unfinished states while the pages are read cannot slip between two filtered reads.
+ *
+ * A listing counts only when it is provably complete: every page carries the same total_count, a nonnegative safe
+ * integer; the runs are unique, each with a safe integer id, a string status, run_attempt and created_at, and this
+ * workflow's path; and their number is exactly total_count. Anything else (a run created or deleted while paging,
+ * a malformed run, a short or padded listing) goes into `incomplete`.
+ *
+ * `busy` holds every unfinished run that is not wedged (above), `ignored` the wedged ids seen. Idle means `busy` and
+ * `incomplete` are both empty; it is one input to the protected-window accounting, never an authority to dispatch.
+ */
+export function idleVerdict(listings) {
+  const busy = [], ignored = [], incomplete = [];
+  for (const { file, pages } of listings) {
+    const why = listingGap(file, pages);
+    if (why) {
+      incomplete.push(`${file}: ${why}`);
+      continue;
+    }
+    for (const run of pages.flatMap((p) => p.workflow_runs)) {
+      if (run.status === "completed") continue;
+      if (wedged(file, run)) ignored.push(run.id);
+      else busy.push({ file, id: run.id, status: run.status, attempt: run.run_attempt, url: run.html_url });
+    }
+  }
+  return { busy, ignored, incomplete };
+}
+
+/** Why a listing is not provably complete, or "" when it is (see idleVerdict). */
+function listingGap(file, pages) {
+  if (!Array.isArray(pages) || !pages.length) return "no pages";
+  const total = pages[0]?.total_count;
+  const seen = new Set();
+  for (const page of pages) {
+    const gap = pageGap(file, page, seen);
+    if (gap) return gap;
+    if (page.total_count !== total) return "total_count changed while paging";
+  }
+  if (seen.size !== total) return `listed ${seen.size} runs of total_count ${total}`;
+  return "";
+}
+
+const runsPath = (file, page) => `repos/{owner}/{repo}/actions/workflows/${file}/runs?per_page=${RUNS_PAGE}&page=${page}`;
+const statePath = (file, state) => `repos/{owner}/{repo}/actions/workflows/${file}/runs?status=${state}&per_page=${RUNS_PAGE}`;
+const runPath = (id) => `repos/{owner}/{repo}/actions/runs/${id}`;
+// A failed read throws: an unreadable workflow is never taken for an idle one.
+const ghJson = (path) => JSON.parse(gh("api", path));
+
+/**
+ * Reads one gate workflow's complete run listing, page by page, with `getJson(path)` (gh by default). It stops at
+ * total_count, at an empty page, or one page past what total_count allows; idleVerdict judges the result.
+ */
+export function listRuns(file, getJson = ghJson) {
+  const pages = [];
+  for (let page = 1; ; page++) {
+    const body = getJson(runsPath(file, page));
+    pages.push(body);
+    const total = pages[0]?.total_count;
+    const seen = pages.reduce((n, p) => n + (Array.isArray(p?.workflow_runs) ? p.workflow_runs.length : 0), 0);
+    if (!Number.isSafeInteger(total) || total < 0 || seen >= total || !body?.workflow_runs?.length) return pages;
+    if (page > Math.ceil(total / RUNS_PAGE)) return pages;
+  }
+}
+
+/** Every run status GitHub counts as unfinished, for the final check's filtered reads. */
+export const ACTIVE_STATES = Object.freeze(["queued", "waiting", "pending", "requested", "in_progress"]);
+/** The final check must finish within this, or its evidence is stale. */
+export const FRESHNESS_BUDGET_MS = 30_000;
+
+/**
+ * The final freshness check, run after a complete scan read idle and immediately before IDLE is reported: the scan
+ * takes minutes and its pages are read at different times, so a run that started, was rerun or was picked up after
+ * its page was read is invisible to it. For each workflow it re-reads (a few seconds, bounded by
+ * FRESHNESS_BUDGET_MS):
+ *   - the newest page: the same total_count and the same newest run ids, in order, as the scan's first page, so no
+ *     run was created or deleted since the scan;
+ * Every page and record it reads is validated as the scan's are (well-formed unique runs of that workflow's own path,
+ * a nonnegative safe total), and ids are compared as numbers, strictly and in order.
+ *   - every unfinished state (status-filtered, complete pages only): any run there other than a wedged original
+ *     attempt in `queued` is busy, which also covers an older run rerun during the scan;
+ * and each wedged run the scan ignored, directly by id, which must still be its original queued attempt.
+ * `busy` holds what is running now; `changed` holds evidence that changed or could not be verified (freeze).
+ */
+export function freshness(scan, ignored, getJson = ghJson, now = Date.now) {
+  const busy = [], changed = [];
+  const started = now();
+  // Both sides are validated pages, so ids are safe integers: compared strictly, in order.
+  const sameIds = (a, b) => a.length === b.length && a.every((run, i) => run.id === b[i].id);
+  for (const { file, pages } of scan) {
+    const before = pages[0];
+    const first = getJson(runsPath(file, 1));
+    const firstGap = pageGap(file, first);
+    if (firstGap) changed.push(`${file} newest page: ${firstGap}`);
+    else if (first.total_count !== before.total_count) changed.push(`${file}: total_count ${before.total_count} -> ${first.total_count}`);
+    else if (!sameIds(first.workflow_runs, before.workflow_runs)) changed.push(`${file}: the newest runs changed`);
+    for (const state of ACTIVE_STATES) {
+      const page = getJson(statePath(file, state));
+      const gap = pageGap(file, page);
+      if (gap || page.total_count !== page.workflow_runs.length) {
+        changed.push(`${file} ${state}: listing unverifiable${gap ? ` (${gap})` : ""}`);
+        continue;
+      }
+      for (const run of page.workflow_runs) {
+        if (state === "queued" && wedged(file, run)) continue;
+        busy.push({ file, id: run.id, status: run.status, attempt: run.run_attempt, url: run.html_url });
+      }
+    }
+  }
+  for (const w of WEDGED_RUNS.filter((w) => ignored.includes(w.id))) {
+    const run = getJson(runPath(w.id));
+    // wedged() checks the run's own path, so a record of another workflow (or none) never passes.
+    if (run?.id !== w.id || !wedged(w.file, run)) changed.push(`${w.file} run ${w.id} is no longer its original queued attempt`);
+  }
+  const spent = now() - started;
+  if (!(spent <= FRESHNESS_BUDGET_MS)) changed.push(`the final check took ${spent} ms (budget ${FRESHNESS_BUDGET_MS} ms)`);
+  return { busy, changed };
+}
+
+/**
+ * The idle check against GitHub, for this checkout's repository: a complete scan (idleVerdict), then, only if it
+ * read idle, the final freshness check. `changed` is non-empty when the evidence moved or could not be verified.
+ */
+export function idle(files = Object.keys(WORKFLOWS), getJson = ghJson, now = Date.now) {
+  const scan = files.map((file) => ({ file, pages: listRuns(file, getJson) }));
+  const verdict = idleVerdict(scan);
+  if (verdict.busy.length || verdict.incomplete.length) return { ...verdict, changed: [] };
+  const fresh = freshness(scan, verdict.ignored, getJson, now);
+  return { ...verdict, busy: fresh.busy, changed: fresh.changed };
+}
+
 /** The workflow files to dispatch, validated against WORKFLOWS. */
 export function parseWorkflows(csv) {
   const files = String(csv ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -262,7 +446,17 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     if (command === "watch") process.exitCode = (await watch(base, csv)) ? 0 : 1;
     else if (command === "dispatchable") console.log(dispatchable(base || undefined) ? 1 : 0);
-    else throw new Error("usage: remote-ci.mjs watch <base-sha> <workflow>[,<workflow>] | dispatchable [ref]");
+    else if (command === "idle") {
+      const { busy, ignored, incomplete, changed } = idle();
+      for (const run of busy) console.log(`busy ${run.file} run ${run.id} attempt ${run.attempt} ${run.status} ${run.url ?? ""}`.trim());
+      for (const listing of incomplete) console.log(`unreadable listing: ${listing}`);
+      for (const what of changed) console.log(`changed or unverifiable: ${what}`);
+      if (ignored.length) console.log(`ignored wedged run(s): ${ignored.join(", ")}`);
+      const freeze = incomplete.length || changed.length;
+      console.log(freeze ? "NOT IDLE (freeze: evidence changed or unverifiable)" : busy.length ? "NOT IDLE" : "IDLE");
+      process.exitCode = busy.length || freeze ? 1 : 0;
+    }
+    else throw new Error("usage: remote-ci.mjs watch <base-sha> <workflow>[,<workflow>] | dispatchable [ref] | idle");
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
