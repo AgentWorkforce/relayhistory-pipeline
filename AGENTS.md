@@ -124,6 +124,20 @@ Overlapping runs:
     make.
 - Before each dispatch, it confirms the workflows are idle. After the window,
   it confirms nothing it didn't expect happened.
+  - For the CI gate's `ci.yml` and `pg-proof.yml`, run
+    `node flows/lib/remote-ci.mjs idle`. It reads every run of both
+    workflows and ignores only the original queued attempts of the two runs
+    GitHub will not end (`WEDGED_RUNS`: 47900218750 and 47900221129, queued
+    since 2026-12-07). If either leaves `queued` or is rerun, it counts again,
+    as does every other unfinished run and any incomplete listing. After the
+    full scan it re-checks, within 30 seconds, each workflow's newest runs,
+    every unfinished state and the wedged runs themselves. Changed or
+    unverifiable evidence prints NOT IDLE (freeze): freeze and report.
+  - The check is not atomic. A run can start between its last read and the
+    dispatch, and during the final check's own few seconds. That interval is
+    inside the protected window: the run records above must account for it.
+    IDLE is one input to that accounting; it grants no authority and replaces
+    none of the records, the freeze or the reconciliation.
 - Any unexpected run or write, or any gap in that evidence, means freeze and
   report.
 - These checks add to the single-dispatcher, concurrency and reconciliation
