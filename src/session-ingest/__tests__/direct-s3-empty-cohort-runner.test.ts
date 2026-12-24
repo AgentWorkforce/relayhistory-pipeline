@@ -66,6 +66,8 @@ const markerSummary = (mode: "dry_run" | "execute", o: Record<string, unknown> =
   sql: "empty", stop: "absent", ...o });
 const quietSummary = (o: Record<string, unknown> = {}) =>
   ({ mode: "dry_run", gate: "quiet_observation", verdict: "pass", guarantee: "observed_quiet", stop_at: STOP_AT, orgs: 3, read3_end: "__NOWMS__", ...o });
+// A summary that credited one direct-path attempt in round 1, per org and in total (the counts agree).
+const DIRECT_COUNTED = { org_results: { [ORGS[0]!]: { inbox_direct_r1: 1, inbox_direct_r2: 0, inbox_direct_r3: 0 } }, totals: { inbox_direct_r1: 1, inbox_direct_r2: 0, inbox_direct_r3: 0 } };
 const quietEnvelope = (summary: Record<string, unknown> = {}, o: Record<string, unknown> = {}) =>
   envelope("admission-quiet-dry", quietSummary(summary), { stop_deploy_run: "__STOP__", stop_in_force: true,
     gate: "quiet_observation", ...o });
@@ -300,16 +302,54 @@ test("quiet: the guarantee is a closed set; observed_quiet_direct_waiting needs 
   const tryQuiet = (receipt: string) => { put("receipt_admission-quiet-dry", receipt); const r = run("quiet", deploy);
     writeFileSync(join(state, SCOPE, SHA, "chain"), chain().split("\n").filter((l) => !l.startsWith("quiet.")).join("\n")); return r; };
   const fence = { attested: true, deployment_id: "hosted_upload_admission", deployment_digest_a: "d" + "e".repeat(32), deployment_digest_b: "d" + "f".repeat(32) };
-  expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting" })).err).toContain("without a direct-fence attestation");
-  expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", direct_fence: { ...fence, attested: false } })).err).toContain("without a direct-fence attestation");
-  expect(tryQuiet(quietEnvelope({ guarantee: "observed_something_new" })).err).toContain("not one this runner knows");
+  expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", ...DIRECT_COUNTED })).err).toContain("without a direct-fence attestation");
+  expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", ...DIRECT_COUNTED, direct_fence: { ...fence, attested: false } })).err).toContain("without a direct-fence attestation");
+  expect(tryQuiet(quietEnvelope({ guarantee: "observed_something_new" })).err).toContain("backlog_ops_bound_quiet_guarantee_unknown");
   for (const g of ["observed_quiet", "observed_quiet_settle", "observed_quiet_with_stale"]) expect(tryQuiet(quietEnvelope({ guarantee: g })).code).toBe(0);
-  expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", direct_fence: fence })).code).toBe(0);
+  expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet_direct_waiting", ...DIRECT_COUNTED, direct_fence: fence })).code).toBe(0);
+  // The guarantee against the counts, mirrored from backlog-ops checkQuietGuarantee: each its own closed code.
+  const org = (o: Record<string, number>) => ({ [ORGS[0]!]: { inbox_direct_r1: 0, inbox_direct_r2: 0, inbox_direct_r3: 0, ...o } });
+  const tot = (o: Record<string, number>) => ({ inbox_direct_r1: 0, inbox_direct_r2: 0, inbox_direct_r3: 0, ...o });
+  for (const [summary, code] of [
+    [{ guarantee: "observed_quiet", org_results: org({ inbox_direct_r1: 1 }), totals: tot({}) }, "direct_downgraded"],
+    [{ guarantee: "observed_quiet", org_results: org({}), totals: tot({ inbox_direct_r2: 1 }) }, "direct_downgraded"],
+    [{ guarantee: "observed_quiet_direct_waiting", direct_fence: fence, org_results: org({}), totals: tot({}) }, "direct_empty"],
+    [{ guarantee: "observed_quiet", totals: tot({ inbox_direct_r1: -1 }) }, "direct_counts"],
+    [{ guarantee: "observed_quiet_direct_waiting", direct_fence: fence, org_results: org({ inbox_direct_r1: 1 }) }, "direct_total_missing"],
+    [{ guarantee: "observed_quiet_direct_waiting", direct_fence: fence, org_results: org({ inbox_direct_r1: 1 }), totals: tot({}) }, "direct_sum"],
+    [{ guarantee: undefined }, "guarantee_missing"],
+  ] as Array<[Record<string, unknown>, string]>) expect(tryQuiet(quietEnvelope(summary)).err).toContain(`backlog_ops_bound_quiet_${code}`);
+  expect(tryQuiet(quietEnvelope({ guarantee: "observed_quiet", org_results: org({}), totals: tot({}) })).code).toBe(0);
+  // As JSON.parse reads them: 1.0 is the integer 1 (passes), true is not a count (refused).
+  const asText = (summary: Record<string, unknown>, from: string, to: string) => quietEnvelope(summary).split(from).join(to);
+  expect(tryQuiet(asText({ guarantee: "observed_quiet_direct_waiting", direct_fence: fence, ...DIRECT_COUNTED }, '"inbox_direct_r1":1', '"inbox_direct_r1":1.0')).code).toBe(0);
+  expect(tryQuiet(asText({ guarantee: "observed_quiet_direct_waiting", direct_fence: fence, ...DIRECT_COUNTED }, '"inbox_direct_r2":0', '"inbox_direct_r2":true')).err)
+    .toContain("backlog_ops_bound_quiet_direct_counts");
+});
+
+test("marker-execute: a pinned quiet whose counts contradict its plain guarantee (per org or in total) refuses before any intent or dispatch", () => {
+  for (const downgrade of [
+    { org_results: { [ORGS[0]!]: { inbox_direct_r1: 1, inbox_direct_r2: 0, inbox_direct_r3: 0 } }, totals: { inbox_direct_r1: 0, inbox_direct_r2: 0, inbox_direct_r3: 0 } },
+    { totals: { inbox_direct_r1: 0, inbox_direct_r2: 1, inbox_direct_r3: 0 } },
+  ]) {
+    rmSync(state, { recursive: true, force: true }); rmSync(join(fake, "dispatches"), { force: true });
+    put("receipt_admission-quiet-dry", quietEnvelope({ guarantee: "observed_quiet" }));
+    const { dry, quiet } = throughMarkerDry();
+    // The pinned receipt carries the downgrade (as one an older runner pinned would): marker-execute re-verifies it.
+    const pinned = join(state, SCOPE, SHA, `quiet-${quiet}.json`), j = JSON.parse(readFileSync(pinned, "utf8"));
+    j.summary = { ...j.summary, ...downgrade }; writeFileSync(pinned, JSON.stringify(j));
+    const before = dispatches();
+    const r = run("marker-execute", dry);
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain("backlog_ops_bound_quiet_direct_downgraded");
+    expect(chain()).not.toContain("marker_execute_intent");
+    expect(dispatches()).toBe(before);
+  }
 });
 
 test("marker-execute: a quiet that credited direct-path attempts refuses before any intent (the attested deployment cannot be re-verified); a plain quiet proceeds", () => {
   const fence = { attested: true, deployment_id: "hosted_upload_admission", deployment_digest_a: "d" + "e".repeat(32), deployment_digest_b: "d" + "f".repeat(32) };
-  put("receipt_admission-quiet-dry", quietEnvelope({ guarantee: "observed_quiet_direct_waiting", direct_fence: fence }));
+  put("receipt_admission-quiet-dry", quietEnvelope({ guarantee: "observed_quiet_direct_waiting", ...DIRECT_COUNTED, direct_fence: fence }));
   const { dry, deploy } = throughMarkerDry();
   const r = run("marker-execute", dry);
   expect(r.err).toContain("cannot be re-verified before the write");

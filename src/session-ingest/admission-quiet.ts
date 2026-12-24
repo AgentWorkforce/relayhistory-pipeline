@@ -49,7 +49,7 @@
  * (inbox_direct_unlinked); a consistent status naming another (finished) attempt is neutral. Status objects are listed
  * AFTER the attempts (promoteUpload writes the status first), per workspace with a pending attempt, only those modified
  * no earlier than ADMISSION_QUIET_STATUS_MARGIN_MS before that workspace's own oldest pending attempt; each is at most
- * UPLOAD_STATUS_MAX_BYTES (larger refuses: admission_quiet_status_too_large; read incrementally and cancelled at the first byte past it), at most ADMISSION_QUIET_MAX_STATUS_KEYS kept (admission_quiet_status_cap; pending keys likewise, admission_quiet_pending_cap), read ADMISSION_QUIET_STATUS_CONCURRENCY at
+ * UPLOAD_STATUS_MAX_BYTES (larger refuses: admission_quiet_status_too_large; read incrementally and cancelled at the first byte past it), at most ADMISSION_QUIET_MAX_STATUS_KEYS kept across all workspaces, every workspace listed before any read (admission_quiet_status_cap; pending keys likewise, admission_quiet_pending_cap), read ADMISSION_QUIET_STATUS_CONCURRENCY at
  * a time, and the run's budget is checked on every page and read (admission_quiet_budget). A store error refuses
  * (admission_quiet_status_<code>, admission_quiet_marker_<code>). The reads use the read role's existing s3:GetObject
  * under the key root.
@@ -349,9 +349,12 @@ export async function admissionQuietInbox(store: ObjectStore, org: string, opts:
   }
   const linked = new Set<string>();
   let unlinked = 0, retained = 0;
+  // First every workspace's candidate status keys, the cap counted across them all; only then any read, so an
+  // overflow in a later workspace refuses before a single GET.
+  const work: Array<{ own: RegExp; keys: string[] }> = [];
   for (const [ws, first] of [...oldest].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     const prefix = `${orgPrefix}v1/${ws}/`, since = first - ADMISSION_QUIET_STATUS_MARGIN_MS;
-    const candidates: string[] = [];
+    const keys: string[] = [];
     let cursor: string | undefined;
     do {
       budget();
@@ -362,12 +365,14 @@ export async function admissionQuietInbox(store: ObjectStore, org: string, opts:
         if (!key.startsWith(prefix) || !UPLOAD_STATUS_KEY.test(key) || item.lastModified.getTime() < since) continue;
         if (item.size > UPLOAD_STATUS_MAX_BYTES) fail("admission_quiet_status_too_large");
         if (++retained > ADMISSION_QUIET_MAX_STATUS_KEYS) fail("admission_quiet_status_cap");
-        candidates.push(key);
+        keys.push(key);
       }
       cursor = page.nextCursor;
     } while (cursor);
     // The attempt key handOff wrote for a status in THIS workspace: its machine dir, its receipt, its received time.
-    const own = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}m=srv_[0-9a-f]{32}/r=([0-9a-f]{64})/a=([0-9]{15})-[0-9a-f]{16}\\.ndjson\\.zst$`, "u");
+    work.push({ keys, own: new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}m=srv_[0-9a-f]{32}/r=([0-9a-f]{64})/a=([0-9]{15})-[0-9a-f]{16}\\.ndjson\\.zst$`, "u") });
+  }
+  for (const { own, keys: candidates } of work) {
     let next = 0;
     const worker = async () => {
       while (next < candidates.length) {

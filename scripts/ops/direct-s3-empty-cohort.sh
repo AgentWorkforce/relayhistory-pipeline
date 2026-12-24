@@ -318,6 +318,10 @@ verify_quiet() { # $1 run id
   [ "$(rf "$j" stop_deploy_run)" = "$(get stop_deploy)" ] || die "quiet observed stop deploy '$(rf "$j" stop_deploy_run)', not this chain's $(get stop_deploy)"
   [ "$(rf "$j" stop_in_force)" = True ] || die "quiet did not find the stop in force (stop_in_force=$(rf "$j" stop_in_force))"
   [ "$(rf "$j" summary.verdict)" = pass ] || die "quiet verdict '$(rf "$j" summary.verdict)'"
+  # The guarantee against the direct-path counts: an exact mirror of backlog-ops.ts checkQuietGuarantee, so a downgraded
+  # or contradictory receipt stops here, before any intent or dispatch (marker-execute calls this via need_effective_stop).
+  local gq; gq=$(quiet_guarantee_check "$j") || die "cannot check the quiet guarantee of $j"
+  [ "$gq" = ok ] || die "quiet receipt $j: $gq"
   # The guarantee is a closed set; the weakest (direct-path attempts credited on a direct-fence attestation) must carry
   # the attested deployment, which marker-execute re-verifies before the write.
   case "$(rf "$j" summary.guarantee)" in
@@ -334,6 +338,33 @@ verify_quiet() { # $1 run id
   want=$(cat "$STATE/stop-readback-created-ms" 2>/dev/null || true)
   [[ "$want" =~ ^[0-9]+$ ]] || die "no live readback recorded for this chain's stop deploy"
   [ "$(rf "$j" summary.stop_at)" = "$want" ] || die "quiet observed stop_at $(rf "$j" summary.stop_at), not this chain's stop deploy ($want)"
+}
+
+# backlog-ops.ts checkQuietGuarantee, mirrored exactly: prints ok or the closed code it would refuse with.
+quiet_guarantee_check() { # $1 receipt
+  python3 -I -c 'import json,sys
+G=["observed_quiet","observed_quiet_settle","observed_quiet_with_stale","observed_quiet_direct_waiting"]
+R=["inbox_direct_r1","inbox_direct_r2","inbox_direct_r3"]
+s=json.load(open(sys.argv[1])).get("summary")
+s=s if isinstance(s,dict) else {}
+d=lambda v: v if isinstance(v,dict) else {}
+g=s.get("guarantee")
+def out(c): print(c); sys.exit(0)
+if not isinstance(g,str): out("backlog_ops_bound_quiet_guarantee_missing")
+if g not in G: out("backlog_ops_bound_quiet_guarantee_unknown")
+t=d(s.get("totals")); orgs=[d(o) for o in d(s.get("org_results")).values()]
+present=[t[k] for k in R if k in t]+[o[k] for k in R for o in orgs if k in o]
+# Number.isSafeInteger on what JSON.parse gives: 1.0 is the integer 1 there, a bool is never a number.
+safe=lambda n: type(n) in (int,float) and (type(n) is int or n.is_integer()) and -9007199254740991<=n<=9007199254740991
+if not all(safe(n) and n>=0 for n in present): out("backlog_ops_bound_quiet_direct_counts")
+direct=any(n>0 for n in present)
+if direct and g!="observed_quiet_direct_waiting": out("backlog_ops_bound_quiet_direct_downgraded")
+if not direct and g=="observed_quiet_direct_waiting": out("backlog_ops_bound_quiet_direct_empty")
+if present:
+  for k in R:
+    if k not in t: out("backlog_ops_bound_quiet_direct_total_missing")
+    if any(k not in o for o in orgs) or sum(o[k] for o in orgs)!=t[k]: out("backlog_ops_bound_quiet_direct_sum")
+out("ok")' "$1"
 }
 
 # From a deploy run's log: the live readback (PRIVATE_INGEST_LIVE_READBACK_PASS) createdOn, in epoch ms.

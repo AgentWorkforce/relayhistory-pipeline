@@ -2438,7 +2438,8 @@ test("the credential step, a quiet that credited direct-path attempts: needs its
   const digest = "e".repeat(32) + "f".repeat(32);
   const fence = { attested: true, deployment_id: "hosted_upload_admission", deployment_digest_a: "d" + "e".repeat(32), deployment_digest_b: "d" + "f".repeat(32), read_at_ms: now - 1, claimers: 3 };
   const base = quietSummary("pass");
-  const counted = (n: number) => ({ org_results: { org_1: { ...base.org_results.org_1, inbox_direct_r1: n } }, totals: { ...base.totals, inbox_direct_r1: n } });
+  const zero = { inbox_direct_r1: 0, inbox_direct_r2: 0, inbox_direct_r3: 0 };
+  const counted = (n: number) => ({ org_results: { org_1: { ...base.org_results.org_1, ...zero, inbox_direct_r1: n } }, totals: { ...base.totals, ...zero, inbox_direct_r1: n } });
   const direct = (f: unknown = fence) => quietReceipt({ end, summary: { guarantee: "observed_quiet_direct_waiting", ...counted(1), ...(f === null ? {} : { direct_fence: f }) } });
   const live = { id: "hosted_upload_admission", digest };
   expect(checkMarkerQuietReceipt(direct(), expect_, now, live)).toBe(end);
@@ -2469,6 +2470,18 @@ test("the credential step, a quiet that credited direct-path attempts: needs its
   expect(noRb({ guarantee: "observed_quiet", ...counted(-1) })).toBe("backlog_ops_bound_quiet_direct_counts");
   expect(noRb({ guarantee: "observed_quiet", totals: { ...base.totals, inbox_direct_r1: 0.5 } })).toBe("backlog_ops_bound_quiet_direct_counts");
   expect(noRb({ guarantee: "observed_quiet", ...counted(0) })).toBeNull();
+  // The per-round sums: with a matching live read-back, so the refusal is the sum check's own. org_1 credits r1=1 and
+  // the total is missing, or says 0, or another round's per-org field is missing.
+  const sums = (totals: Record<string, unknown>, org_1: Record<string, unknown> = { ...base.org_results.org_1, ...zero, inbox_direct_r1: 1 }) =>
+    code(quietReceipt({ end, summary: { guarantee: "observed_quiet_direct_waiting", direct_fence: fence, org_results: { org_1 }, totals } }), live);
+  const { inbox_direct_r1: _r1, ...noR1 } = { ...base.totals, ...zero };
+  expect(sums(noR1)).toBe("backlog_ops_bound_quiet_direct_total_missing");
+  expect(sums({ ...base.totals, ...zero })).toBe("backlog_ops_bound_quiet_direct_sum");
+  expect(sums({ ...base.totals, ...zero, inbox_direct_r1: 2 })).toBe("backlog_ops_bound_quiet_direct_sum");
+  expect(sums({ ...base.totals, ...zero, inbox_direct_r1: 1 }, { ...base.org_results.org_1, inbox_direct_r1: 1 })).toBe("backlog_ops_bound_quiet_direct_sum");
+  expect(sums({ ...base.totals, ...zero, inbox_direct_r1: 1 })).toBeNull();
+  // A legacy plain receipt with no direct field at all still passes.
+  expect(noRb({ guarantee: "observed_quiet" })).toBeNull();
 });
 
 test("the credential step, the bound quiet receipt: this sha and run, the run's scope, the same stop deploy still in force, verdict pass over the scope, stop_at the readback's, read3_end fresh", () => {

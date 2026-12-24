@@ -404,6 +404,15 @@ test("inbox: unattested counts by streaming (no cap applies); attested keeps key
   expect(await admissionQuietInbox(bodyStore([...statuses, { key: attemptAt(ORG_A, T), size: 4096, lastModified: T }], gets), ORG_A, CLASSIFY)
     .then(() => null, (e) => (e as Error).message)).toBe("admission_quiet_status_cap");
   expect(gets).toEqual([]);   // refused while listing, before any read
+  // The cap is cumulative: a first workspace well under it, a later one that tips the total over. Every workspace is
+  // listed before any read, so not one GET runs.
+  const wsA = Array.from({ length: 5 }, (_, i) => ({ key: statusKey(ORG_A, i + 1, "a"), lastModified: T, size: 100 }));
+  const wsB = Array.from({ length: ADMISSION_QUIET_MAX_STATUS_KEYS - 4 }, (_, i) => ({ key: statusKey(ORG_A, i + 1, "b"), lastModified: T, size: 100 }));
+  const gets2: string[] = [];
+  expect(await admissionQuietInbox(bodyStore([...wsA, ...wsB, { key: attemptAt(ORG_A, T, "a"), size: 4096, lastModified: T },
+    { key: attemptAt(ORG_A, T, "b"), size: 4096, lastModified: T }], gets2), ORG_A, CLASSIFY).then(() => null, (e) => (e as Error).message))
+    .toBe("admission_quiet_status_cap");
+  expect(gets2).toEqual([]);
   // The only GET outlasts the deadline: refused after it, never returned as a count.
   let clock = 0;
   const slow = { ...bodyStore(direct(ORG_A, 1, T)) } as Record<string, any>;

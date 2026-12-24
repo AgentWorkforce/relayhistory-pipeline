@@ -904,6 +904,39 @@ export function backlogOpsWithStopInForce(r: BacklogOpsReceipt, refusal: string 
 }
 
 /**
+ * An admission-quiet summary's guarantee against its direct-path counts (pure; checkMarkerQuietReceipt, and mirrored
+ * exactly by scripts/ops/direct-s3-empty-cohort.sh verify_quiet). In order: the guarantee present
+ * (backlog_ops_bound_quiet_guarantee_missing) and one of BACKLOG_OPS_QUIET_GUARANTEES (_guarantee_unknown); every
+ * inbox_direct_r* count, per org and total, a non-negative integer (_direct_counts); a positive one only under
+ * observed_quiet_direct_waiting (_direct_downgraded), which needs one (_direct_empty); and, when any direct field is
+ * present, for each round every org result carries it and the per-org values sum exactly to the total
+ * (_direct_total_missing when the total is absent, _direct_sum otherwise). A legacy receipt with no direct field passes.
+ */
+export function checkQuietGuarantee(s: Record<string, any>): void {
+  if (typeof s.guarantee !== "string") refuse("backlog_ops_bound_quiet_guarantee_missing");
+  if (!BACKLOG_OPS_QUIET_GUARANTEES.includes(s.guarantee)) refuse("backlog_ops_bound_quiet_guarantee_unknown");
+  const rounds = ["inbox_direct_r1", "inbox_direct_r2", "inbox_direct_r3"];
+  const totals = obj(s.totals) ?? {}, orgs = Object.values(obj(s.org_results) ?? {}).map((r) => obj(r) ?? {});
+  const present: unknown[] = [];
+  for (const k of rounds) {
+    if (k in totals) present.push(totals[k]);
+    for (const o of orgs) if (k in o) present.push(o[k]);
+  }
+  if (!present.every((n) => Number.isSafeInteger(n) && (n as number) >= 0)) refuse("backlog_ops_bound_quiet_direct_counts");
+  const direct = present.some((n) => (n as number) > 0);
+  if (direct && s.guarantee !== "observed_quiet_direct_waiting") refuse("backlog_ops_bound_quiet_direct_downgraded");
+  if (!direct && s.guarantee === "observed_quiet_direct_waiting") refuse("backlog_ops_bound_quiet_direct_empty");
+  if (present.length === 0) return;
+  for (const k of rounds) {
+    if (!(k in totals)) refuse("backlog_ops_bound_quiet_direct_total_missing");
+    if (orgs.some((o) => !(k in o)) || orgs.reduce((n, o) => n + (o[k] as number), 0) !== totals[k]) refuse("backlog_ops_bound_quiet_direct_sum");
+  }
+}
+
+/** The guarantees an admission-quiet summary may carry (admission-quiet.ts ADMISSION_QUIET_GUARANTEES); anything else refuses. */
+export const BACKLOG_OPS_QUIET_GUARANTEES: readonly string[] = ["observed_quiet", "observed_quiet_settle", "observed_quiet_with_stale", "observed_quiet_direct_waiting"];
+
+/**
  * marker-execute's bound admission-quiet-dry receipt (header, "Marker"), read from its downloaded artifact before any
  * credential, and re-checked for age right before the tool is spawned (`now` is the caller's fresh clock reading). It
  * must be this workflow's receipt of that run at this sha, the run's own scope, exit 0, gate quiet_observation, the
@@ -915,14 +948,9 @@ export function backlogOpsWithStopInForce(r: BacklogOpsReceipt, refusal: string 
  * on a direct-fence attestation, admission-quiet.ts) must carry that attestation's deployment (summary.direct_fence:
  * backlog_ops_bound_quiet_direct_unattested), and `deployment` (the live deployment's id and digest, read back by the
  * caller right before the write) must be given (backlog_ops_bound_quiet_direct_no_readback) and equal to it
- * (backlog_ops_bound_quiet_direct_drift). No caller passes a deployment yet, so such a quiet is refused. Before that, the
- * guarantee must be present (backlog_ops_bound_quiet_guarantee_missing) and one of BACKLOG_OPS_QUIET_GUARANTEES
- * (_guarantee_unknown), every inbox_direct_r* count (per org and total) a non-negative integer (_direct_counts), a
- * positive one only under observed_quiet_direct_waiting (_direct_downgraded), which needs one (_direct_empty). Returns read3_end.
+ * (backlog_ops_bound_quiet_direct_drift). No caller passes a deployment yet, so such a quiet is refused. Before that,
+ * the guarantee and the direct-path counts must agree (checkQuietGuarantee). Returns read3_end.
  */
-/** The guarantees an admission-quiet summary may carry (admission-quiet.ts ADMISSION_QUIET_GUARANTEES); anything else refuses. */
-export const BACKLOG_OPS_QUIET_GUARANTEES: readonly string[] = ["observed_quiet", "observed_quiet_settle", "observed_quiet_with_stale", "observed_quiet_direct_waiting"];
-
 export function checkMarkerQuietReceipt(raw: string, expect: { sha: string; run: string; scope: string; scopeSize: number; stopDeployRun: string; stopAtMs: number },
   now: number, deployment: { id: string; digest: string } | null = null): number {
   let r: Record<string, any> | null;
@@ -937,20 +965,7 @@ export function checkMarkerQuietReceipt(raw: string, expect: { sha: string; run:
       s.orgs !== expect.scopeSize)
     refuse("backlog_ops_bound_quiet_verdict");
   if (!Number.isSafeInteger(s.stop_at) || !Number.isSafeInteger(expect.stopAtMs) || s.stop_at !== expect.stopAtMs) refuse("backlog_ops_bound_quiet_stop_at");
-  // The guarantee is a closed set, and it must agree with the direct-path counts: positive counts only under
-  // observed_quiet_direct_waiting, which needs positive counts (header).
-  if (typeof s.guarantee !== "string") refuse("backlog_ops_bound_quiet_guarantee_missing");
-  if (!BACKLOG_OPS_QUIET_GUARANTEES.includes(s.guarantee)) refuse("backlog_ops_bound_quiet_guarantee_unknown");
-  const directCounts: unknown[] = [];
-  for (const k of ["inbox_direct_r1", "inbox_direct_r2", "inbox_direct_r3"]) {
-    const t = obj(s.totals);
-    if (t && k in t) directCounts.push(t[k]);
-    for (const r of Object.values(obj(s.org_results) ?? {})) { const o = obj(r); if (o && k in o) directCounts.push(o[k]); }
-  }
-  if (!directCounts.every((n) => Number.isSafeInteger(n) && (n as number) >= 0)) refuse("backlog_ops_bound_quiet_direct_counts");
-  const direct = directCounts.some((n) => (n as number) > 0);
-  if (direct && s.guarantee !== "observed_quiet_direct_waiting") refuse("backlog_ops_bound_quiet_direct_downgraded");
-  if (!direct && s.guarantee === "observed_quiet_direct_waiting") refuse("backlog_ops_bound_quiet_direct_empty");
+  checkQuietGuarantee(s);
   if (s.guarantee === "observed_quiet_direct_waiting") {
     const f = obj(s.direct_fence);
     if (!f || f.attested !== true || typeof f.deployment_id !== "string" || typeof f.deployment_digest_a !== "string" ||
