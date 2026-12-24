@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { ACTIVE_STATES, SECRET_LIKE, WEDGED_RUNS, WORKFLOWS, idleVerdict, latestRuns, parseWorkflows, refuseToPublish, snapshot, staleSnapshots, reviewedNpmrc } from "./remote-ci.mjs";
+import { SECRET_LIKE, WEDGED_RUNS, WORKFLOWS, idle, idleVerdict, latestRuns, listRuns, parseWorkflows, refuseToPublish, snapshot, staleSnapshots, reviewedNpmrc } from "./remote-ci.mjs";
 
 test("the gate dispatches only ci.yml and pg-proof.yml, and both keep their push triggers", () => {
   assert.deepEqual(parseWorkflows("ci.yml,pg-proof.yml"), ["ci.yml", "pg-proof.yml"]);
@@ -41,30 +41,100 @@ test("the added-line identifier scan finds what a diff adds and ignores what it 
   assert.deepEqual(scanAddedLines(tricky, flag).map((h) => `${h.path}:${h.line}`), ["docs/y.md:4", "docs/y.md:5"]);
 });
 
-test("the idle check ignores exactly the two wedged Dec 7 runs and counts every other unfinished run", () => {
-  assert.deepEqual(WEDGED_RUNS, [{ file: "ci.yml", id: 47900218750 }, { file: "pg-proof.yml", id: 47900221129 }]);
+// Idle-check fixtures: REST workflow runs as GitHub lists them, and one-workflow listings.
+const ghRun = (file, id, status, extra = {}) => ({
+  id, status, run_attempt: 1, created_at: "2026-12-20T00:00:00Z", path: `.github/workflows/${file}`, html_url: `https://example.invalid/${id}`, ...extra,
+});
+const ciWedged = (extra = {}) => ghRun("ci.yml", 47900218750, "queued", { created_at: "2026-12-07T19:22:00Z", ...extra });
+const pgWedged = (extra = {}) => ghRun("pg-proof.yml", 47900221129, "queued", { created_at: "2026-12-07T19:22:01Z", ...extra });
+const listing = (file, runs, total = runs.length) => ({ file, pages: [{ total_count: total, workflow_runs: runs }] });
+const both = (ciRuns, pgRuns) => [listing("ci.yml", ciRuns), listing("pg-proof.yml", pgRuns)];
+
+test("the idle check ignores only the two wedged runs' original queued attempts", () => {
+  assert.deepEqual(WEDGED_RUNS.map((w) => [w.file, w.id, w.createdAt]),
+    [["ci.yml", 47900218750, "2026-12-07T19:22:00Z"], ["pg-proof.yml", 47900221129, "2026-12-07T19:22:01Z"]]);
   assert.ok(Object.isFrozen(WEDGED_RUNS) && WEDGED_RUNS.every(Object.isFrozen));
-  assert.deepEqual(ACTIVE_STATES, ["queued", "waiting", "pending", "requested", "in_progress"]);
-  const page = (file, state, runs, total = runs.length) => ({ file, state, total_count: total, workflow_runs: runs });
-  const run = (id, status) => ({ id, status, html_url: `https://example.invalid/${id}` });
-  // Only the wedged pair is queued: idle.
-  const wedgedOnly = [page("ci.yml", "queued", [run(47900218750, "queued")]), page("pg-proof.yml", "queued", [run(47900221129, "queued")])];
-  assert.deepEqual(idleVerdict(wedgedOnly), { busy: [], ignored: [47900218750, 47900221129], incomplete: [] });
-  // Any other unfinished run, in any active state and either workflow, is busy, beside the wedged ones too.
-  for (const state of ACTIVE_STATES) {
-    const v = idleVerdict([...wedgedOnly, page("pg-proof.yml", state, [run(51000000001, state)])]);
-    assert.deepEqual(v.busy.map((r) => [r.file, r.id, r.status]), [["pg-proof.yml", 51000000001, state]], state);
+  const done = (file, id) => ghRun(file, id, "completed", { conclusion: "success" });
+  // Only the wedged pair is unfinished: idle.
+  assert.deepEqual(idleVerdict(both([ciWedged(), done("ci.yml", 1)], [pgWedged(), done("pg-proof.yml", 2)])),
+    { busy: [], ignored: [47900218750, 47900221129], incomplete: [] });
+  // Every other unfinished run is busy, in either workflow, beside the wedged ones too.
+  for (const status of ["queued", "waiting", "pending", "requested", "in_progress", "some_future_state"]) {
+    const v = idleVerdict(both([ciWedged()], [pgWedged(), ghRun("pg-proof.yml", 51000000001, status)]));
+    assert.deepEqual(v.busy.map((r) => [r.file, r.id, r.status]), [["pg-proof.yml", 51000000001, status]], status);
   }
-  // The exclusion is by exact numeric id: a near id, the id as a string, or a missing id still counts.
-  for (const id of [47900218751, 4790021875, "47900218750", undefined]) {
-    assert.equal(idleVerdict([page("ci.yml", "queued", [run(id, "queued")])]).busy.length, 1, String(id));
+  // Either wedged id leaving queued (picked up, waiting, a rerun in progress), or a later attempt, is busy again.
+  for (const change of [{ status: "in_progress" }, { status: "waiting" }, { status: "pending" }, { status: "requested" },
+    { run_attempt: 2 }, { run_attempt: 2, status: "queued" }, { created_at: "2026-12-24T00:00:00Z" }]) {
+    for (const [file, make] of [["ci.yml", ciWedged], ["pg-proof.yml", pgWedged]]) {
+      const v = idleVerdict([listing(file, [make(change)])]);
+      assert.equal(v.busy.length, 1, `${file} ${JSON.stringify(change)}`);
+      assert.deepEqual(v.ignored, []);
+    }
   }
-  // A wedged id in another workflow's listing is not one of the wedged runs.
-  assert.equal(idleVerdict([page("pg-proof.yml", "queued", [run(47900218750, "queued")])]).busy.length, 1);
-  // A listing GitHub truncated (more runs than the page holds) or malformed fails closed: it is never read as idle.
-  assert.deepEqual(idleVerdict([page("ci.yml", "queued", [run(47900218750, "queued")], 2)]).incomplete, ["ci.yml queued"]);
-  assert.deepEqual(idleVerdict([{ file: "ci.yml", state: "queued", total_count: 1 }]).incomplete, ["ci.yml queued"]);
-  assert.deepEqual(idleVerdict([{ file: "ci.yml", state: "queued", workflow_runs: [] }]).incomplete, ["ci.yml queued"]);
+  // The exclusion is by exact numeric id in its own workflow: a near id or the other workflow's id is busy.
+  assert.equal(idleVerdict([listing("ci.yml", [ciWedged({ id: 47900218751 })])]).busy.length, 1);
+  assert.equal(idleVerdict([listing("pg-proof.yml", [pgWedged({ id: 47900218750, created_at: "2026-12-07T19:22:00Z" })])]).busy.length, 1);
+});
+
+test("a listing that is not provably complete is never idle", () => {
+  const gap = (l) => idleVerdict([l]).incomplete;
+  // Undercounts and bad totals: total_count must be a nonnegative safe integer exactly equal to the runs listed.
+  assert.equal(gap(listing("ci.yml", [], -1)).length, 1);
+  assert.equal(gap(listing("ci.yml", [ciWedged()], 0)).length, 1);
+  assert.equal(gap(listing("ci.yml", [ciWedged()], 2)).length, 1);
+  assert.equal(gap(listing("ci.yml", [ciWedged()], 1.5)).length, 1);
+  assert.equal(gap(listing("ci.yml", [ciWedged()], "1")).length, 1);
+  assert.equal(gap(listing("ci.yml", [], 0)).length, 0);
+  // Missing or malformed runs, statuses, attempts, paths or pages stop it.
+  for (const bad of [{ status: undefined }, { status: "" }, { status: 3 }, { id: "47900218750" }, { id: undefined },
+    { run_attempt: undefined }, { created_at: undefined }, { path: ".github/workflows/pg-proof.yml" }]) {
+    assert.equal(gap(listing("ci.yml", [ciWedged(bad)])).length, 1, JSON.stringify(bad));
+  }
+  assert.equal(gap({ file: "ci.yml", pages: [] }).length, 1);
+  assert.equal(gap({ file: "ci.yml", pages: [{ total_count: 1 }] }).length, 1);
+  // A run listed twice (the listing shifted under a new run) or a total that moves between pages stops it.
+  const run = ghRun("ci.yml", 7, "completed");
+  assert.equal(gap({ file: "ci.yml", pages: [{ total_count: 2, workflow_runs: [run] }, { total_count: 2, workflow_runs: [run] }] }).length, 1);
+  assert.equal(gap({ file: "ci.yml", pages: [{ total_count: 2, workflow_runs: [run] }, { total_count: 3, workflow_runs: [ghRun("ci.yml", 8, "completed")] }] }).length, 1);
+  // And any gap reads NOT IDLE even when every run seen is wedged.
+  const v = idleVerdict(both([ciWedged()], [pgWedged()]).map((l, i) => (i ? { ...l, pages: [{ ...l.pages[0], total_count: 2 }] } : l)));
+  assert.equal(v.busy.length, 0);
+  assert.equal(v.incomplete.length, 1);
+});
+
+test("a run changing state while the pages are read is still seen, and a moving listing fails closed", () => {
+  // A paged fake of GitHub's newest-first unfiltered listing, with a hook that changes the runs between page reads.
+  const fake = (runs, between = () => {}) => {
+    let calls = 0;
+    return (file, page) => {
+      if (calls++) between(runs, calls);
+      const own = runs.filter((r) => r.path === `.github/workflows/${file}`).sort((x, y) => y.id - x.id);
+      return { total_count: own.length, workflow_runs: own.slice((page - 1) * 100, page * 100) };
+    };
+  };
+  const history = (file, from, n) => Array.from({ length: n }, (_, i) => ghRun(file, from + i, "completed"));
+  // 250 ci runs over three pages; an old run moves waiting -> queued after page 1 is read: it is busy either way.
+  const waiting = ghRun("ci.yml", 1000, "waiting");
+  const runs = [...history("ci.yml", 2000, 249), waiting, ciWedged(), pgWedged()];
+  const moved = idle(["ci.yml", "pg-proof.yml"], fake(runs, () => { waiting.status = "queued"; }));
+  assert.deepEqual(moved.busy.map((r) => [r.id, r.status]), [[1000, "queued"]]);
+  assert.deepEqual(moved.incomplete, []);
+  // A wedged run picked up mid-read is busy.
+  const runs2 = [...history("ci.yml", 2000, 249), ciWedged()];
+  const picked = idle(["ci.yml"], fake(runs2, (rs) => { rs.find((r) => r.id === 47900218750).status = "in_progress"; }));
+  assert.deepEqual(picked.busy.map((r) => [r.id, r.status]), [[47900218750, "in_progress"]]);
+  // A run created or deleted while paging shifts the listing: NOT IDLE, never a silent miss.
+  const created = idle(["ci.yml"], fake([...history("ci.yml", 2000, 250), ciWedged()], (rs, n) => { if (n === 2) rs.push(ghRun("ci.yml", 9999, "queued")); }));
+  assert.equal(created.incomplete.length, 1);
+  const deleted = idle(["ci.yml"], fake([...history("ci.yml", 2000, 250), ciWedged()], (rs, n) => { if (n === 2) rs.splice(0, 1); }));
+  assert.equal(deleted.incomplete.length, 1);
+  // Paging stops at total_count, and at an empty page short of it (which then fails closed).
+  let reads = 0;
+  listRuns("ci.yml", (file, page) => { reads++; return { total_count: 150, workflow_runs: page === 1 ? history("ci.yml", 1, 100) : history("ci.yml", 101, 50) }; });
+  assert.equal(reads, 2);
+  const short = listRuns("ci.yml", (file, page) => ({ total_count: 150, workflow_runs: page === 1 ? history("ci.yml", 1, 100) : [] }));
+  assert.equal(idleVerdict([{ file: "ci.yml", pages: short }]).incomplete.length, 1);
 });
 
 test("only this dispatch's newest run per workflow counts", () => {

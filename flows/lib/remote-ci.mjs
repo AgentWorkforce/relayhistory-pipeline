@@ -25,8 +25,9 @@
 //   node flows/lib/remote-ci.mjs idle
 //
 // The idle check AGENTS.md ("Overlapping runs") asks for before a dispatch:
-// exit 0 and IDLE only when neither gate workflow has an unfinished run,
-// other than the WEDGED_RUNS GitHub will not end.
+// it reads every run of both gate workflows and exits 0 with IDLE only when
+// none is unfinished, other than the original queued attempts of the
+// WEDGED_RUNS GitHub will not end. It grants no authority to dispatch.
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -166,49 +167,96 @@ export function latestRuns(runs, since, workflows) {
 /**
  * Gate runs GitHub lists as queued but will not end: queued since 2026-12-07 on a commit long gone, they refuse
  * `gh run cancel` ("completed"), force-cancel (409, "not been queued yet") and delete (403). The idle check (AGENTS.md,
- * "Overlapping runs") ignores exactly these, each by its numeric id in its own workflow; every other unfinished run
- * still counts. Remove an entry once GitHub lists that run as completed or gone.
+ * "Overlapping runs") ignores a run only while it is exactly this original attempt: the same id, in its own workflow,
+ * with the same creation time, run_attempt 1 and status `queued`. A rerun, or either run leaving `queued`, counts as
+ * busy again. Remove an entry once GitHub lists that run as completed or gone.
  */
 export const WEDGED_RUNS = Object.freeze([
-  Object.freeze({ file: "ci.yml", id: 47900218750 }),
-  Object.freeze({ file: "pg-proof.yml", id: 47900221129 }),
+  Object.freeze({ file: "ci.yml", id: 47900218750, createdAt: "2026-12-07T19:22:00Z" }),
+  Object.freeze({ file: "pg-proof.yml", id: 47900221129, createdAt: "2026-12-07T19:22:01Z" }),
 ]);
-/** Every run status GitHub counts as unfinished. */
-export const ACTIVE_STATES = Object.freeze(["queued", "waiting", "pending", "requested", "in_progress"]);
 const RUNS_PAGE = 100;
 
+/** Whether `run` (a REST workflow run listed for `file`) is one of the WEDGED_RUNS, still in its original queued attempt. */
+export function wedged(file, run) {
+  return WEDGED_RUNS.some((w) => w.file === file && w.id === run.id && w.createdAt === run.created_at &&
+    run.run_attempt === 1 && run.status === "queued");
+}
+
 /**
- * The idle check over the gate workflows' listings, one per workflow file and active state (GitHub's
- * /actions/workflows/<file>/runs?status=<state> response, with its `file` and `state`): `busy` holds every listed run
- * that is not a wedged run of that same workflow, `ignored` the wedged ids seen, and `incomplete` each listing that is
- * malformed or holds fewer runs than its total_count. Idle means `busy` and `incomplete` are both empty.
+ * The idle check over complete, unfiltered run listings: one entry per gate workflow, `{ file, pages }`, where pages
+ * are GitHub's /actions/workflows/<file>/runs responses in order. Every run is listed whatever its status, so a run
+ * moving between unfinished states while the pages are read cannot slip between two filtered reads.
+ *
+ * A listing counts only when it is provably complete: every page carries the same total_count, a nonnegative safe
+ * integer; the runs are unique, each with a safe integer id, a string status, run_attempt and created_at, and this
+ * workflow's path; and their number is exactly total_count. Anything else (a run created or deleted while paging,
+ * a malformed run, a short or padded listing) goes into `incomplete`.
+ *
+ * `busy` holds every unfinished run that is not wedged (above), `ignored` the wedged ids seen. Idle means `busy` and
+ * `incomplete` are both empty; it is one input to the protected-window accounting, never an authority to dispatch.
  */
 export function idleVerdict(listings) {
   const busy = [], ignored = [], incomplete = [];
-  for (const { file, state, total_count: total, workflow_runs: runs } of listings) {
-    if (!Array.isArray(runs) || !Number.isInteger(total) || runs.length < total) {
-      incomplete.push(`${file} ${state}`);
+  for (const { file, pages } of listings) {
+    const why = listingGap(file, pages);
+    if (why) {
+      incomplete.push(`${file}: ${why}`);
       continue;
     }
-    for (const run of runs) {
-      if (WEDGED_RUNS.some((w) => w.file === file && w.id === run?.id)) ignored.push(run.id);
-      else busy.push({ file, id: run?.id, status: run?.status ?? state, url: run?.html_url });
+    for (const run of pages.flatMap((p) => p.workflow_runs)) {
+      if (run.status === "completed") continue;
+      if (wedged(file, run)) ignored.push(run.id);
+      else busy.push({ file, id: run.id, status: run.status, attempt: run.run_attempt, url: run.html_url });
     }
   }
   return { busy, ignored, incomplete };
 }
 
-/** Lists the gate workflows' unfinished runs with gh (this checkout's repository) and judges them with idleVerdict. */
-export function idle(files = Object.keys(WORKFLOWS)) {
-  const listings = [];
-  for (const file of files) {
-    for (const state of ACTIVE_STATES) {
-      // A failed listing throws: an unreadable workflow is never taken for an idle one.
-      const page = JSON.parse(gh("api", `repos/{owner}/{repo}/actions/workflows/${file}/runs?status=${state}&per_page=${RUNS_PAGE}`));
-      listings.push({ file, state, total_count: page.total_count, workflow_runs: page.workflow_runs });
+/** Why a listing is not provably complete, or "" when it is (see idleVerdict). */
+function listingGap(file, pages) {
+  if (!Array.isArray(pages) || !pages.length) return "no pages";
+  const total = pages[0]?.total_count;
+  if (!Number.isSafeInteger(total) || total < 0) return "total_count is not a nonnegative integer";
+  const ids = new Set();
+  for (const page of pages) {
+    if (page?.total_count !== total) return "total_count changed while paging";
+    if (!Array.isArray(page.workflow_runs) || page.workflow_runs.length > RUNS_PAGE) return "malformed page";
+    for (const run of page.workflow_runs) {
+      if (!Number.isSafeInteger(run?.id) || typeof run.status !== "string" || !run.status ||
+        !Number.isSafeInteger(run.run_attempt) || typeof run.created_at !== "string" ||
+        run.path !== `.github/workflows/${file}`) return "malformed run";
+      if (ids.has(run.id)) return "a run was listed twice (the listing shifted)";
+      ids.add(run.id);
     }
   }
-  return idleVerdict(listings);
+  if (ids.size !== total) return `listed ${ids.size} runs of total_count ${total}`;
+  return "";
+}
+
+/**
+ * Reads one gate workflow's complete run listing, page by page, with `fetchPage(file, page)` (gh by default). It
+ * stops at total_count, at an empty page, or one page past what total_count allows; idleVerdict judges the result.
+ */
+export function listRuns(file, fetchPage = ghRunsPage) {
+  const pages = [];
+  for (let page = 1; ; page++) {
+    const body = fetchPage(file, page);
+    pages.push(body);
+    const total = pages[0]?.total_count;
+    const seen = pages.reduce((n, p) => n + (Array.isArray(p?.workflow_runs) ? p.workflow_runs.length : 0), 0);
+    if (!Number.isSafeInteger(total) || total < 0 || seen >= total || !body?.workflow_runs?.length) return pages;
+    if (page > Math.ceil(total / RUNS_PAGE)) return pages;
+  }
+}
+
+// A failed read throws: an unreadable workflow is never taken for an idle one.
+const ghRunsPage = (file, page) =>
+  JSON.parse(gh("api", `repos/{owner}/{repo}/actions/workflows/${file}/runs?per_page=${RUNS_PAGE}&page=${page}`));
+
+/** The idle check against GitHub, for this checkout's repository. */
+export function idle(files = Object.keys(WORKFLOWS), fetchPage = ghRunsPage) {
+  return idleVerdict(files.map((file) => ({ file, pages: listRuns(file, fetchPage) })));
 }
 
 /** The workflow files to dispatch, validated against WORKFLOWS. */
@@ -318,7 +366,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     else if (command === "dispatchable") console.log(dispatchable(base || undefined) ? 1 : 0);
     else if (command === "idle") {
       const { busy, ignored, incomplete } = idle();
-      for (const run of busy) console.log(`busy ${run.file} run ${run.id} ${run.status} ${run.url ?? ""}`.trim());
+      for (const run of busy) console.log(`busy ${run.file} run ${run.id} attempt ${run.attempt} ${run.status} ${run.url ?? ""}`.trim());
       for (const listing of incomplete) console.log(`unreadable listing: ${listing}`);
       if (ignored.length) console.log(`ignored wedged run(s): ${ignored.join(", ")}`);
       console.log(busy.length || incomplete.length ? "NOT IDLE" : "IDLE");
