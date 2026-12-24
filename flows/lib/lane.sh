@@ -184,7 +184,7 @@ case "$lane" in
         src/session-pipeline/__tests__/work-group-evidence-catch-up-erase-race.postgres.test.ts
     SEARCH_CONFORMANCE_PG_URL="postgres://postgres@127.0.0.1:$port/postgres" bun run --filter @96bulls/pipeline test test/search-index-postgres-real.test.ts
     # SEARCH_INDEX_LAG_CERTIFY's bootstrap columns: fresh, main-lineage upgrade and re-run end with one catalog (each case its own database).
-    SEARCH_STATE_UPGRADE_PG_URL="postgres://postgres@127.0.0.1:$port/postgres" bun test src/session-pipeline/__tests__/postgres-search-state-upgrade.test.ts
+    SEARCH_STATE_UPGRADE_PG_DISPOSABLE=1 SEARCH_STATE_UPGRADE_PG_URL="postgres://postgres@127.0.0.1:$port/postgres" bun test src/session-pipeline/__tests__/postgres-search-state-upgrade.test.ts
     FRESH_FIRST_CLAIM_PG_URL="postgres://postgres@127.0.0.1:$port/postgres" bun run --filter @96bulls/pipeline test test/pipeline-queue-fresh-first-postgres-real.test.ts
     PGPROOF_AUTH_UPGRADE_DISPOSABLE=1 PGPROOF_HOST=127.0.0.1 PGPROOF_PORT="$port" PGPROOF_SUPERUSER=postgres PGPROOF_HEAD="$head" PGPROOF_OUT="$out/auth.json" \
       bun scripts/pg-proof/auth-upgrade-proof.ts

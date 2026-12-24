@@ -71,9 +71,12 @@ interface Db { exec(sql: string): Promise<void>; query<T>(sql: string, params?: 
 const RUN_STAMP = `search-state-upgrade-test:${process.pid}:${Date.now()}:${Math.floor(Math.random() * 1e9)}`;
 
 /**
- * Drop the cluster-wide read role only if this run created it (its comment is still RUN_STAMP) and no object or
- * privilege in any database depends on it. Returns what it did; a role left in place because something still
- * depends on it is reported, not dropped.
+ * Drop the cluster-wide read role only if this run created it (its comment is still RUN_STAMP) and nothing in any
+ * database depends on it. Identity is held from the check through the drop: one transaction locks the role's
+ * pg_authid row (FOR UPDATE), so the role can be neither dropped, renamed nor replaced until it commits, and the
+ * DROP by name can only reach the role that was checked. A concurrent DROP ROLE either waits, or deadlocks and
+ * one side aborts; an abort here drops nothing and is reported. A role someone else created, or one that something
+ * still depends on, is left in place.
  */
 async function dropReaderIfOurs(): Promise<"absent" | "not_ours" | "dropped"> {
   const url = process.env.SEARCH_STATE_UPGRADE_PG_URL;
@@ -81,15 +84,24 @@ async function dropReaderIfOurs(): Promise<"absent" | "not_ours" | "dropped"> {
   const admin = new pg.Client({ connectionString: url });
   await admin.connect();
   try {
-    const role = (await admin.query<{ oid: string; stamp: string | null; deps: number }>(
-      `SELECT r.oid::text AS oid, shobj_description(r.oid,'pg_authid') AS stamp,
-              (SELECT count(*)::int FROM pg_shdepend d WHERE d.refclassid='pg_authid'::regclass AND d.refobjid=r.oid) AS deps
-         FROM pg_roles r WHERE r.rolname=$1`, [READER])).rows[0];
-    if (!role) return "absent";
-    if (role.stamp !== RUN_STAMP) return "not_ours";
-    if (role.deps > 0) throw new Error(`read_role_still_depended_on deps=${role.deps}`);
-    await admin.query(`DROP ROLE ${READER}`);
-    return "dropped";
+    await admin.query("BEGIN");
+    try {
+      const locked = (await admin.query<{ oid: string }>(
+        `SELECT oid::text AS oid FROM pg_authid WHERE rolname=$1 FOR UPDATE`, [READER])).rows[0];
+      if (!locked) { await admin.query("ROLLBACK"); return "absent"; }
+      const role = (await admin.query<{ stamp: string | null; deps: number }>(
+        `SELECT shobj_description($1::oid,'pg_authid') AS stamp,
+                (SELECT count(*)::int FROM pg_shdepend d WHERE d.refclassid='pg_authid'::regclass AND d.refobjid=$1::oid) AS deps`,
+        [locked.oid])).rows[0]!;
+      if (role.stamp !== RUN_STAMP) { await admin.query("ROLLBACK"); return "not_ours"; }
+      if (role.deps > 0) throw new Error(`read_role_still_depended_on deps=${role.deps}`);
+      await admin.query(`DROP ROLE ${READER}`);
+      await admin.query("COMMIT");
+      return "dropped";
+    } catch (error) {
+      await admin.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    }
   } finally {
     await admin.end();
   }
@@ -109,14 +121,28 @@ async function cleanupAll(steps: Array<() => Promise<unknown>>, last: () => Prom
   if (errors.length > 1) throw new AggregateError(errors, "cleanup_failed");
 }
 
+/**
+ * The real server may only be used under disposable custody: pg-proof's lane cluster, which flows/lib/lane.sh marks
+ * with SEARCH_STATE_UPGRADE_PG_DISPOSABLE=1 and runs serially. Without it this test refuses to create or drop the
+ * cluster-wide role at all.
+ */
+function requireDisposable(): void {
+  if (process.env.SEARCH_STATE_UPGRADE_PG_DISPOSABLE !== "1")
+    throw new Error("search_state_upgrade_requires_disposable_cluster: set SEARCH_STATE_UPGRADE_PG_DISPOSABLE=1 only on a disposable server");
+}
+
+/** Where a setup may be made to fail, for the partial-setup regressions. */
+type SetupFault = "after_create_database" | "after_role" | "after_connect";
+
 /** A fresh database with the read role: PGlite, or a new database on the real server (dropped by close). */
-async function database(): Promise<Db> {
+async function database(fault?: SetupFault): Promise<Db> {
   const url = process.env.SEARCH_STATE_UPGRADE_PG_URL;
   if (!url) {
     const lite = new PGlite();
     await lite.exec(`DO $$ BEGIN IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='${READER}') THEN CREATE ROLE ${READER}; END IF; END $$`);
     return { exec: async (sql) => { await lite.exec(sql); }, query: (sql, params) => lite.query(sql, params) as never, close: () => lite.close() };
   }
+  requireDisposable();
   const admin = new pg.Client({ connectionString: url });
   await admin.connect();
   const name = `search_state_upgrade_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
@@ -130,16 +156,20 @@ async function database(): Promise<Db> {
   try {
     await admin.query(`CREATE DATABASE ${name}`);
     created = true;
+    if (fault === "after_create_database") throw new Error("injected_setup_fault after_create_database");
     // Create-and-stamp is one statement block, so a role this run did not create is never stamped as ours.
     await admin.query(`DO $$ BEGIN IF NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='${READER}') THEN
       CREATE ROLE ${READER}; COMMENT ON ROLE ${READER} IS '${RUN_STAMP}'; END IF; END $$`);
+    if (fault === "after_role") throw new Error("injected_setup_fault after_role");
     const target = new URL(url);
     target.pathname = `/${name}`;
     client = new pg.Client({ connectionString: target.toString() });
     await client.connect();
+    if (fault === "after_connect") throw new Error("injected_setup_fault after_connect");
   } catch (error) {
-    await undo().catch(() => undefined);
-    throw error;
+    // The setup error and any undo error are reported together; neither hides the other.
+    const undoError = await undo().then(() => null, (e: unknown) => e);
+    throw undoError ? new AggregateError([error, undoError], "setup_and_undo_failed") : error;
   }
   const db = client;
   return {
@@ -217,3 +247,84 @@ test("a setup that fails after its first database leaves nothing open and still 
   expect(result).toBe("second_setup_failed");
   expect(ran).toEqual(["first", "role"]);
 });
+
+
+const REAL = !!process.env.SEARCH_STATE_UPGRADE_PG_URL && process.env.SEARCH_STATE_UPGRADE_PG_DISPOSABLE === "1";
+
+/** Admin queries on the disposable server, for the regressions below. */
+async function adminQuery<T = Record<string, unknown>>(sql: string): Promise<T[]> {
+  const admin = new pg.Client({ connectionString: process.env.SEARCH_STATE_UPGRADE_PG_URL });
+  await admin.connect();
+  try { return (await admin.query(sql)).rows as T[]; } finally { await admin.end(); }
+}
+const scratchDatabases = async () =>
+  Number((await adminQuery<{ n: number }>(`SELECT count(*)::int AS n FROM pg_database WHERE datname LIKE 'search_state_upgrade_%'`))[0]!.n);
+const readerStamp = async () =>
+  (await adminQuery<{ stamp: string | null }>(`SELECT shobj_description(oid,'pg_authid') AS stamp FROM pg_roles WHERE rolname='${READER}'`))[0];
+
+test.skipIf(!REAL)("disposable only: a setup that fails at each step leaves no scratch database and reports the fault", async () => {
+  const before = await scratchDatabases();
+  for (const fault of ["after_create_database", "after_role", "after_connect"] as const) {
+    await expect(database(fault)).rejects.toThrow(`injected_setup_fault ${fault}`);
+    expect(await scratchDatabases()).toBe(before);
+  }
+  expect(await dropReaderIfOurs()).toBe("dropped");
+  expect(await readerStamp()).toBeUndefined();
+}, 60_000);
+
+test.skipIf(!REAL)("disposable only: a role something still depends on is refused, kept, and dropped once free", async () => {
+  const db = await database();
+  await db.close();
+  await adminQuery(`CREATE DATABASE search_state_upgrade_foreign_dep`);
+  try {
+    await adminQuery(`GRANT CONNECT ON DATABASE search_state_upgrade_foreign_dep TO ${READER}`);
+    await expect(dropReaderIfOurs()).rejects.toThrow("read_role_still_depended_on");
+    expect((await readerStamp())?.stamp).toBe(RUN_STAMP);
+  } finally {
+    await adminQuery(`DROP DATABASE IF EXISTS search_state_upgrade_foreign_dep`);
+  }
+  expect(await dropReaderIfOurs()).toBe("dropped");
+  expect(await readerStamp()).toBeUndefined();
+}, 60_000);
+
+test.skipIf(!REAL)("disposable only: a replacement role created after ours is never dropped", async () => {
+  const db = await database();
+  await db.close();
+  // Someone drops our role and creates their own with the same name.
+  await adminQuery(`DROP ROLE ${READER}`);
+  await adminQuery(`CREATE ROLE ${READER} NOINHERIT`);
+  await adminQuery(`COMMENT ON ROLE ${READER} IS 'replacement'`);
+  try {
+    expect(await dropReaderIfOurs()).toBe("not_ours");
+    expect((await readerStamp())?.stamp).toBe("replacement");
+  } finally {
+    // The test made the replacement on a disposable server, so it removes it.
+    await adminQuery(`DROP ROLE IF EXISTS ${READER}`);
+  }
+}, 60_000);
+
+test.skipIf(!REAL)("disposable only: a drop waits for a concurrent holder of the role row and drops nothing it did not check", async () => {
+  const db = await database();
+  await db.close();
+  const holder = new pg.Client({ connectionString: process.env.SEARCH_STATE_UPGRADE_PG_URL });
+  await holder.connect();
+  try {
+    // Another session holds the role row, then replaces the role before it lets go.
+    await holder.query("BEGIN");
+    await holder.query(`SELECT 1 FROM pg_authid WHERE rolname='${READER}' FOR UPDATE`);
+    const pending = dropReaderIfOurs().then((r) => r, (e: unknown) => e as Error);
+    await new Promise((r) => setTimeout(r, 500));
+    await holder.query(`DROP ROLE ${READER}`);
+    await holder.query(`CREATE ROLE ${READER} NOINHERIT`);
+    await holder.query(`COMMENT ON ROLE ${READER} IS 'replacement'`);
+    await holder.query("COMMIT");
+    const outcome = await pending;
+    // Whatever the interleaving, the replacement survives.
+    expect(outcome === "absent" || outcome === "not_ours" || outcome instanceof Error).toBe(true);
+    expect((await readerStamp())?.stamp).toBe("replacement");
+  } finally {
+    await holder.query("ROLLBACK").catch(() => undefined);
+    await holder.end();
+    await adminQuery(`DROP ROLE IF EXISTS ${READER}`);
+  }
+}, 60_000);
