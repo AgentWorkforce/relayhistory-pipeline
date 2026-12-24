@@ -20,7 +20,10 @@ some sessions that did not change.
 2. A record of any other kind whose `task_title` is a string **longer than 200 code points**. Only those whose
    first 200 code points are blank changed. Taking every long string keeps the filter simple and conservative.
 
-Judge length in Unicode code points, not UTF-16 units or bytes. Judge whitespace on the raw payload value.
+Judge length in Unicode code points, not UTF-16 units or bytes. Judge whitespace on the raw payload value with
+JavaScript `String.prototype.trim()` semantics (the projection's own test: `value.trim() === ""`), which strips
+the ECMAScript WhiteSpace and LineTerminator code points. PostgreSQL `btrim` or a regex `\s` class is a different
+set; don't substitute either.
 Neither rule depends on a session's other records, so evaluate the filter over typed source records (the stored
 relayhistory payloads), not over indexed documents. An indexed document already holds the projected, possibly
 stringified, value and can't tell a JSON `true` from the string `"true"`.
@@ -40,6 +43,12 @@ earlier record, so a partial rebuild can leave a title that is neither the old n
 
 ## Check
 
-For a sample of reconciled sessions, compare the old and new projection of every record (both trees, the same
-typed source). Every difference must belong to a session in the set, and the session's directory title must
-equal the latest non-null new title.
+Compare the old and new projection of every record (both trees, the same typed source) for two samples:
+
+- sessions **in** the set, after reconciling: each session's directory title must equal the latest non-null new
+  title;
+- sessions **outside** the set, drawn at random from the same scope: there must be no title difference at all. A
+  difference here means the filter missed a case. Widen the set and reconcile again before treating titles as
+  current.
+
+Sampling only selected sessions can't detect omissions.
