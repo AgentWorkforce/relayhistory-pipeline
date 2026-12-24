@@ -104,6 +104,15 @@ Org ids never go into this repository, a log line, a run input or Relay. Runs re
     delegate-marked approval, or the owner's own direct message.
   - When it rests on a platform approval, **its redemption must succeed** before the dispatch. A refused or
     unavailable redemption means stop and report. This runbook is stricter here than AGENTS.md's single-use allowance.
+  - When it rests on a **delegate-marked approval**, the executor follows the platform's handling of the mark and its
+    redemption must be **verified as succeeded** before the dispatch. The mark alone grants nothing; a refused,
+    unavailable or unverifiable redemption means stop and report.
+  - When it rests on the **owner's own direct message** to the executor (AGENTS.md "Owner authority", route 3), there is
+    no request to redeem: the message itself is the authority, for exactly what it says.
+  - Where the platform itself requires a platform approval for an action, only a platform approval satisfies it,
+    whatever any message says; those gates are never met by a mark or a direct message.
+  - "Redeemed successfully" in the per-step lines below means: redemption verified as succeeded for a platform or
+    delegate-marked approval; not applicable to a direct owner message where AGENTS.md allows that route.
   - **Environment approval is separate.** The GitHub environment's protection (`session-schema-production`,
     `session-backlog-execute`, `private-ingest-production`) is approved on the run itself, after dispatch. It does not
     substitute for dispatch authority, and dispatch authority does not substitute for it.
