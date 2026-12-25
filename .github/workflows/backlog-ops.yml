@@ -57,7 +57,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, marker-dry, marker-execute, verify-dry, admission-quiet-dry]
+        options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, marker-dry, marker-execute, verify-dry, admission-quiet-dry, admission-quiet-marker-dry]
         default: backfill-dry
         required: true
       sha:
@@ -144,6 +144,9 @@ on:
       - src/session-ingest/admission-quiet.ts
       - src/session-ingest/admission-stop.ts
       - src/session-ingest/__tests__/admission-quiet*
+      - src/session-ingest/marker-stop.ts
+      - src/session-ingest/marker-stop-runs.ts
+      - src/session-ingest/__tests__/marker-stop*
   push:
     branches: [main]
     paths:
@@ -173,6 +176,9 @@ on:
       - src/session-ingest/admission-quiet.ts
       - src/session-ingest/admission-stop.ts
       - src/session-ingest/__tests__/admission-quiet*
+      - src/session-ingest/marker-stop.ts
+      - src/session-ingest/marker-stop-runs.ts
+      - src/session-ingest/__tests__/marker-stop*
 
 permissions:
   contents: read
@@ -240,6 +246,8 @@ jobs:
         run: |
           bun test --timeout 300000 ./src/session-ingest/__tests__/admission-quiet.test.ts
           bun test --timeout 300000 ./src/session-ingest/__tests__/admission-quiet.pglite.test.ts
+          bun test --timeout 300000 ./src/session-ingest/__tests__/marker-stop.test.ts
+          bun test --timeout 300000 ./src/session-ingest/__tests__/marker-stop-runs.test.ts
 
   # No environment here: a typo/missing environment must not auto-create an unprotected one.
   prerequisite-gate:
@@ -367,18 +375,19 @@ jobs:
       # URL reaches the tool only over its stdin pipe; the role session only in the tool's environment. The presence
       # session id is given to this step only, for presence-dry only, and reaches the tool on the same stdin pipe.
       - name: Run the backlog tool (the only step holding the DB secret or the role session)
-        # admission-quiet-dry: settle (<= 1 min) + quiet_seconds (<= 30 min) + its own 15-minute slack, plus the live
-        # stop checks; every other mode keeps the job's limit.
-        timeout-minutes: ${{ inputs.mode == 'admission-quiet-dry' && 50 || 355 }}
+        # admission-quiet-dry and admission-quiet-marker-dry: settle (<= 1 min) + quiet_seconds (<= 30 min) + its own
+        # 15-minute slack, plus the live stop checks; every other mode keeps the job's limit.
+        timeout-minutes: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'admission-quiet-marker-dry') && 50 || 355 }}
         env:
-          SUPABASE_MIGRATION_OWNER_URL: ${{ (startsWith(inputs.mode, 'backfill-') || startsWith(inputs.mode, 'export-') || startsWith(inputs.mode, 'marker-') || inputs.mode == 'presence-dry' || inputs.mode == 'admission-quiet-dry') && secrets.SUPABASE_MIGRATION_OWNER_URL || '' }}
+          SUPABASE_MIGRATION_OWNER_URL: ${{ (startsWith(inputs.mode, 'backfill-') || startsWith(inputs.mode, 'export-') || startsWith(inputs.mode, 'marker-') || inputs.mode == 'presence-dry' || inputs.mode == 'admission-quiet-dry' || inputs.mode == 'admission-quiet-marker-dry') && secrets.SUPABASE_MIGRATION_OWNER_URL || '' }}
           SESSION_PRESENCE_SESSION: ${{ inputs.mode == 'presence-dry' && secrets.SESSION_PRESENCE_SESSION || '' }}
           # admission-quiet-dry's and marker-execute's live stop check: a read-only Cloudflare token (Workers Scripts:
           # Read; each mode's own environment's secret, so marker-execute needs it on session-backlog-execute and refuses
           # while it is unset) and this job's GITHUB_TOKEN (actions: read). Never passed to the tool child (its
-          # environment is an allowlist).
-          BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute') && secrets.BACKLOG_OPS_CLOUDFLARE_READ_TOKEN || '' }}
-          GITHUB_TOKEN: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute') && github.token || '' }}
+          # environment is an allowlist). admission-quiet-marker-dry uses both for its marker-stop evidence
+          # (marker-stop.ts: the live Worker; marker-stop-runs.ts: the deploy workflow's complete run history).
+          BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute' || inputs.mode == 'admission-quiet-marker-dry') && secrets.BACKLOG_OPS_CLOUDFLARE_READ_TOKEN || '' }}
+          GITHUB_TOKEN: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute' || inputs.mode == 'admission-quiet-marker-dry') && github.token || '' }}
           BACKLOG_OPS_BUCKET: ${{ vars.BACKLOG_OPS_BUCKET }}
           BACKLOG_OPS_REGION: ${{ vars.BACKLOG_OPS_REGION }}
           BACKLOG_OPS_KMS_KEY_ARN: ${{ vars.BACKLOG_OPS_KMS_KEY_ARN }}

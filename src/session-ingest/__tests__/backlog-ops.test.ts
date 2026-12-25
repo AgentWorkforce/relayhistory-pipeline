@@ -66,6 +66,10 @@ import {
   BACKLOG_OPS_STOP_READBACK_STATUS,
   checkBoundReceipt,
   checkMarkerQuietReceipt,
+  backlogOpsWithMarkerStop,
+  BACKLOG_OPS_MARKER_QUIET_GATE,
+  isMarkerQuiet,
+  checkBoundReceipt,
   checkRefreshFingerprint,
   checkStsExpiration,
   BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS,
@@ -123,10 +127,10 @@ const dispatchEnv = (mode: BacklogOpsMode, extra: Record<string, string> = {}) =
 
 // ---- dispatch ----
 
-test("fifteen modes (presence, verify and admission-quiet dry only; the backfill refresh's and catch-up's own two; the marker's two); executes are enabled, and refuse before anything else while disabled", () => {
+test("sixteen modes (presence, verify, admission-quiet and admission-quiet-marker dry only; the backfill refresh's and catch-up's own two; the marker's two); executes are enabled, and refuse before anything else while disabled", () => {
   expect([...BACKLOG_OPS_MODES]).toEqual(["backfill-dry", "backfill-execute", "export-dry", "export-execute", "drain-dry", "drain-execute", "presence-dry",
     "backfill-refresh-dry", "backfill-refresh-execute", "backfill-catchup-dry", "backfill-catchup-execute", "marker-dry", "marker-execute", "verify-dry",
-    "admission-quiet-dry"]);
+    "admission-quiet-dry", "admission-quiet-marker-dry"]);
   expect(BACKLOG_OPS_EXECUTE_ENABLED).toBe(true);
   for (const mode of BACKLOG_OPS_MODES) {
     const exec = mode.endsWith("-execute");
@@ -304,7 +308,7 @@ test("org scope: BACKLOG_OPS_ORGS, lowercase UUIDs only; an id (never an org) fo
   for (const mode of BACKLOG_OPS_MODES) {
     const d = backlogOpsDispatch(dispatchEnv(mode), true);
     const since = mode.startsWith("backfill-catchup-") ? SINCE : null, created = mode.startsWith("marker-") ? CREATED : null;
-    const stopAt = mode === "admission-quiet-dry" ? STOP_AT : null;
+    const stopAt = mode === "admission-quiet-dry" || mode === "admission-quiet-marker-dry" ? STOP_AT : null;
     // The marker takes exactly one org (its own test below); every other tool one --org per org.
     if (mode.startsWith("marker-")) {
       expect(backlogOpsToolArgs(d, t, backlogOpsScope({ BACKLOG_OPS_ORGS: `${ORG2},${ORG1}` }), since, null, created).args.slice(-4))
@@ -316,7 +320,8 @@ test("org scope: BACKLOG_OPS_ORGS, lowercase UUIDs only; an id (never an org) fo
     }
     // The marker and admission-quiet are scoped only: an unscoped run refuses before any credential.
     if (mode.startsWith("marker-")) expect(codeSync(() => backlogOpsToolArgs(d, t, backlogOpsScope({}), since, null, created))).toBe("backlog_ops_marker_scope");
-    else if (mode === "admission-quiet-dry") expect(codeSync(() => backlogOpsToolArgs(d, t, backlogOpsScope({}), null, null, null, stopAt))).toBe("backlog_ops_admission_scope");
+    else if (mode === "admission-quiet-dry" || mode === "admission-quiet-marker-dry")
+      expect(codeSync(() => backlogOpsToolArgs(d, t, backlogOpsScope({}), null, null, null, stopAt))).toBe("backlog_ops_admission_scope");
     else expect(backlogOpsToolArgs(d, t, backlogOpsScope({}), since).args).not.toContain("--org");
   }
 });
@@ -683,7 +688,7 @@ test("workflow: the proof job runs the presence tests, and every presence file i
 test("workflow: dispatch inputs, gates, one credential step, OIDC, protected vars, counts-only receipt, one op at a time", () => {
   const yml = readFileSync(fileURLToPath(new URL("../../../" + BACKLOG_OPS_WORKFLOW, import.meta.url)), "utf8");
   const code_ = yml.split("\n").filter((l) => !l.trimStart().startsWith("#")).join("\n");
-  expect(yml).toContain("options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, marker-dry, marker-execute, verify-dry, admission-quiet-dry]");
+  expect(yml).toContain("options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, marker-dry, marker-execute, verify-dry, admission-quiet-dry, admission-quiet-marker-dry]");
   // The FULL binding: an input, its env, and its receipt downloaded (drain-execute with FULL, a catch-up) before the tool step.
   expect(yml).toContain("BACKLOG_OPS_FULL_BACKFILL_RUN: ${{ inputs.full_backfill_run }}");
   expect(yml).toContain("BACKLOG_OPS_SLOTS_READ: ${{ inputs.slots_read }}");
@@ -722,7 +727,7 @@ test("workflow: dispatch inputs, gates, one credential step, OIDC, protected var
   expect(yml.match(/secrets\./g)?.length).toBe(5);
   expect(yml).toContain("BACKLOG_OPS_ORGS: ${{ secrets.BACKLOG_OPS_ORGS }}");
   expect(yml).not.toContain("vars.BACKLOG_OPS_ORGS");
-  expect(yml).toContain("SUPABASE_MIGRATION_OWNER_URL: ${{ (startsWith(inputs.mode, 'backfill-') || startsWith(inputs.mode, 'export-') || startsWith(inputs.mode, 'marker-') || inputs.mode == 'presence-dry' || inputs.mode == 'admission-quiet-dry') && secrets.SUPABASE_MIGRATION_OWNER_URL || '' }}");
+  expect(yml).toContain("SUPABASE_MIGRATION_OWNER_URL: ${{ (startsWith(inputs.mode, 'backfill-') || startsWith(inputs.mode, 'export-') || startsWith(inputs.mode, 'marker-') || inputs.mode == 'presence-dry' || inputs.mode == 'admission-quiet-dry' || inputs.mode == 'admission-quiet-marker-dry') && secrets.SUPABASE_MIGRATION_OWNER_URL || '' }}");
   expect(yml).toContain("SESSION_PRESENCE_SESSION: ${{ inputs.mode == 'presence-dry' && secrets.SESSION_PRESENCE_SESSION || '' }}");
   for (const v of ["BACKLOG_OPS_BUCKET", "BACKLOG_OPS_REGION", "BACKLOG_OPS_KMS_KEY_ARN", "BACKLOG_OPS_DRY_ROLE_ARN", "BACKLOG_OPS_EXECUTE_ROLE_ARN"])
     expect(yml).toContain(`${v}: \${{ vars.${v} }}`);
@@ -1948,7 +1953,8 @@ test("admission-quiet dispatch: dry only, no confirmation or bound run; stop_dep
   expect(on({ BACKLOG_OPS_MAX_OBJECTS: "5" })).toBe("backlog_ops_max_objects");
   // Every other mode refuses either input set.
   for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "admission-quiet-dry")) {
-    expect(on({ BACKLOG_OPS_QUIET_SECONDS: "600" }, mode)).toBe("backlog_ops_quiet_seconds");
+    // admission-quiet-marker-dry takes quiet_seconds too (its own test), never a stop deploy.
+    if (mode !== "admission-quiet-marker-dry") expect(on({ BACKLOG_OPS_QUIET_SECONDS: "600" }, mode)).toBe("backlog_ops_quiet_seconds");
     // marker-execute binds the stop deploy too (its own test, below).
     if (mode === "marker-execute") continue;
     expect(on({ BACKLOG_OPS_STOP_DEPLOY_RUN: STOP }, mode)).toBe("backlog_ops_stop_deploy_run");
@@ -1957,7 +1963,7 @@ test("admission-quiet dispatch: dry only, no confirmation or bound run; stop_dep
   // admission-quiet-dry takes no quiet_run (that is marker-execute's binding of one).
   expect(on({ BACKLOG_OPS_QUIET_RUN: QUIET })).toBe("backlog_ops_quiet_run");
   // There is no execute, under either name.
-  for (const mode of ["admission-quiet-execute", "admission-execute"])
+  for (const mode of ["admission-quiet-execute", "admission-execute", "admission-quiet-marker-execute"])
     expect(codeSync(() => backlogOpsDispatch({ BACKLOG_OPS_MODE: mode, BACKLOG_OPS_SHA: sha }, true))).toBe("backlog_ops_admission_dry_only");
   expect(backlogOpsEnvironment("admission-quiet-dry")).toBe(BACKLOG_OPS_DRY_ENVIRONMENT);
   expect(backlogOpsRole(d, backlogOpsTarget(target))).toBe(target.BACKLOG_OPS_DRY_ROLE_ARN);
@@ -2143,12 +2149,12 @@ test("workflow: admission-quiet-dry's inputs, the readback download, the window 
   ].join("\n"));
   // The live stop check's tokens: the read-only Cloudflare secret and the job's GITHUB_TOKEN, this mode only, in the
   // tool step only (the child's environment is an allowlist).
-  expect(yml).toContain("          BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute') && secrets.BACKLOG_OPS_CLOUDFLARE_READ_TOKEN || '' }}\n");
-  expect(yml).toContain("          GITHUB_TOKEN: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute') && github.token || '' }}\n");
+  expect(yml).toContain("          BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute' || inputs.mode == 'admission-quiet-marker-dry') && secrets.BACKLOG_OPS_CLOUDFLARE_READ_TOKEN || '' }}\n");
+  expect(yml).toContain("          GITHUB_TOKEN: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'marker-execute' || inputs.mode == 'admission-quiet-marker-dry') && github.token || '' }}\n");
   expect(code_.match(/BACKLOG_OPS_CLOUDFLARE_READ_TOKEN/g)?.length).toBe(2);
   // The tool step is capped for this mode (settle + 30 min quiet + 15 min slack + the stop checks).
   const tool = yml.indexOf("      - name: Run the backlog tool (the only step holding the DB secret or the role session)");
-  expect(yml.slice(tool, yml.indexOf("        env:", tool))).toContain("        timeout-minutes: ${{ inputs.mode == 'admission-quiet-dry' && 50 || 355 }}\n");
+  expect(yml.slice(tool, yml.indexOf("        env:", tool))).toContain("        timeout-minutes: ${{ (inputs.mode == 'admission-quiet-dry' || inputs.mode == 'admission-quiet-marker-dry') && 50 || 355 }}\n");
   // The proof job runs both admission-quiet test files; every admission-quiet file is in both path filters.
   expect(yml).toContain("          bun test --timeout 300000 ./src/session-ingest/__tests__/admission-quiet.test.ts\n          bun test --timeout 300000 ./src/session-ingest/__tests__/admission-quiet.pglite.test.ts\n");
   for (const f of ["scripts/admission-quiet.ts", "src/session-ingest/admission-quiet.ts", "src/session-ingest/admission-stop.ts", "src/session-ingest/__tests__/admission-quiet*"])
@@ -2248,7 +2254,7 @@ test("the read-only Cloudflare token: admission-quiet-dry only, shape-checked, n
   expect(backlogOpsCloudflareToken({ BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: CF_TOKEN }, d)).toBe(CF_TOKEN);
   for (const bad of ["", "short", "has space in the token value", "x".repeat(201)])
     expect(codeSync(() => backlogOpsCloudflareToken({ BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: bad }, d))).toBe("backlog_ops_stop_live_token");
-  for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "admission-quiet-dry" && m !== "marker-execute")) {
+  for (const mode of BACKLOG_OPS_MODES.filter((m) => m !== "admission-quiet-dry" && m !== "marker-execute" && m !== "admission-quiet-marker-dry")) {
     expect(backlogOpsCloudflareToken({}, { mode })).toBeNull();
     expect(codeSync(() => backlogOpsCloudflareToken({ BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: CF_TOKEN }, { mode }))).toBe("backlog_ops_stop_live_token_unexpected");
   }
@@ -2655,4 +2661,55 @@ test("workflow: marker-execute's quiet_run input, the readback and quiet receipt
   ].join("\n"));
   // The confirmation's documented form names STOP and QUIET before ATTEST.
   expect(yml).toContain("STOP <stop_deploy_run> QUIET <quiet_run> ATTEST <scope id from the marker-dry receipt>");
+});
+
+// ---- admission-quiet-marker-dry: dispatch, token, receipt, and nothing binds it ----
+
+test("admission-quiet-marker-dry dispatch: dry only, explicit scope, quiet_seconds only; never a stop deploy, quiet run, other binding or confirmation", () => {
+  const on = (extra: Record<string, string>) => codeSync(() => backlogOpsDispatch(dispatchEnv("admission-quiet-marker-dry", extra), true));
+  const d = backlogOpsDispatch(dispatchEnv("admission-quiet-marker-dry"), true);
+  expect([isMarkerQuiet(d.mode), d.quietSeconds, "stopDeployRun" in d, "quietRun" in d, d.confirmation]).toEqual([true, BACKLOG_OPS_QUIET_DEFAULT_SECONDS, false, false, ""]);
+  expect(codeSync(() => backlogOpsDispatch(dispatchEnv("admission-quiet-marker-dry"), false))).toBeNull();
+  expect(backlogOpsDispatch(dispatchEnv("admission-quiet-marker-dry", { BACKLOG_OPS_QUIET_SECONDS: "1800" })).quietSeconds).toBe(1800);
+  for (const q of ["299", "1801", "0600", "600s"]) expect(on({ BACKLOG_OPS_QUIET_SECONDS: q })).toBe("backlog_ops_quiet_seconds");
+  expect(on({ BACKLOG_OPS_STOP_DEPLOY_RUN: STOP })).toBe("backlog_ops_stop_deploy_run");
+  expect(on({ BACKLOG_OPS_QUIET_RUN: QUIET })).toBe("backlog_ops_quiet_run");
+  expect(on({ BACKLOG_OPS_DRY_RUN: DRY })).toBe("backlog_ops_dry_run");
+  expect(on({ BACKLOG_OPS_BACKFILL_RUN: BACKFILL })).toBe("backlog_ops_backfill_run");
+  expect(on({ BACKLOG_OPS_CONFIRMATION: `ADMISSION-QUIET-MARKER-DRY ${sha}` })).toBe("backlog_ops_confirmation");
+  expect(codeSync(() => backlogOpsDispatch({ BACKLOG_OPS_MODE: "admission-quiet-marker-execute", BACKLOG_OPS_SHA: sha }, true))).toBe("backlog_ops_admission_dry_only");
+  // Scope: explicit orgs only (the tool's own check), before any credential.
+  const t = backlogOpsTarget(target);
+  expect(codeSync(() => backlogOpsToolArgs(d, t, backlogOpsScope({}), null, null, null, STOP_AT))).toBe("backlog_ops_admission_scope");
+  // Its stop_at reaches the tool, and the tool never runs without one.
+  expect(backlogOpsToolArgs(d, t, backlogOpsScope({ BACKLOG_OPS_ORGS: ORG1 }), null, null, null, STOP_AT).args).toContain(String(STOP_AT));
+  expect(codeSync(() => backlogOpsToolArgs(d, t, backlogOpsScope({ BACKLOG_OPS_ORGS: ORG1 }), null, null, null, null))).toBe("backlog_ops_stop_readback");
+  // The read-only Cloudflare token: required and shape-checked, as for admission-quiet-dry.
+  expect(backlogOpsCloudflareToken({ BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: CF_TOKEN }, d)).toBe(CF_TOKEN);
+  expect(codeSync(() => backlogOpsCloudflareToken({}, d))).toBe("backlog_ops_stop_live_token");
+});
+
+test("admission-quiet-marker-dry receipt: its own gate, unproven enforcement, endpoint identity only; a POST refusal fails it; marker-execute and every binding refuse it", () => {
+  const d = backlogOpsDispatch(dispatchEnv("admission-quiet-marker-dry"), true);
+  const summary = { ...quietSummary("pass"), orgs: 1 };
+  const r = backlogOpsReceipt(d, "9", 0, JSON.stringify(summary), backlogOpsScope({ BACKLOG_OPS_ORGS: ORG1 }).id);
+  expect([r.gate, r.exitCode, "stop_deploy_run" in r]).toEqual([BACKLOG_OPS_MARKER_QUIET_GATE, 0, false]);
+  expect(backlogOpsReceipt(d, "9", 0, JSON.stringify(quietSummary("fail"))).exitCode).toBe(1);
+  const e = { boundaryMs: 1000, quietStopAtMs: 1000, overlap: false, deployRunsSeen: 117, orgEvidenceMs: [900, 1000] };
+  const held = backlogOpsWithMarkerStop(r, e, null);
+  expect(held.marker_stop).toEqual({ enforcement_timing: "unproven", continuity: "endpoints_only", visibility: "deploy_workflow_only", boundary_ms: 1000,
+    quiet_stop_at_ms: 1000, overlap: false, deploy_runs_seen: 117, org_evidence: { org_1: 900, org_2: 1000 }, held: true });
+  expect(countsOnly(held.marker_stop)).toEqual(held.marker_stop);
+  const failed = backlogOpsWithMarkerStop(r, e, "backlog_ops_marker_stop_changed");
+  expect([failed.exitCode, failed.marker_stop!.held, failed.marker_stop!.refused]).toEqual([1, false, "backlog_ops_marker_stop_changed"]);
+  expect(backlogOpsWithMarkerStop(r, e, "Error: host x").marker_stop!.refused).toBe("backlog_ops_marker_stop_failed");
+  expect(codeSync(() => backlogOpsWithMarkerStop(r, { ...e, quietStopAtMs: 999 }, null))).toBe("backlog_ops_marker_stop_shape");
+  expect(codeSync(() => backlogOpsWithMarkerStop(backlogOpsReceipt(backlogOpsDispatch(dispatchEnv("admission-quiet-dry")), "9", 0, "{}"), e, null))).toBe("backlog_ops_marker_stop_unexpected");
+  // marker-execute's quiet binding refuses it on mode alone, even with every other field shaped as a pass.
+  const raw = JSON.stringify({ ...held, gate: "quiet_observation", stop_deploy_run: STOP, stop_in_force: true, run: QUIET, sha,
+    summary: { ...summary, read3_end: Date.now() } });
+  expect(codeSync(() => checkMarkerQuietReceipt(raw, { sha, run: QUIET, scope: r.scope, scopeSize: 1, stopDeployRun: STOP, stopAtMs: summary.stop_at }, Date.now())))
+    .toBe("backlog_ops_bound_quiet_receipt");
+  // And no binding of any kind accepts an admission-tool receipt.
+  expect(codeSync(() => checkBoundReceipt(JSON.stringify(held), { mode: "admission-quiet-marker-dry", sha, run: "9" }))).toBe("backlog_ops_bound_admission_receipt");
 });

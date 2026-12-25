@@ -32,6 +32,7 @@ See [decision 0005](decisions/0005-s3-native-upload-ledger.md), "The buffered ba
 | `presence-dry` | nothing (dry only; there is no `presence-execute`) | none |
 | `verify-dry` | nothing (dry only; there is no `verify-execute`) | none |
 | `admission-quiet-dry` | nothing (dry only; there is no `admission-quiet-execute`) | `stop_deploy_run` (a deploy-private-ingest-worker run; no confirmation) |
+| `admission-quiet-marker-dry` | nothing (dry only; nothing binds it) | no run; an explicit org scope; the live Worker and each org's marker (see [Marker-stop quiet](#marker-stop-quiet-admission-quiet-marker-dry)) |
 | `marker-dry` | nothing | `backfill_run` (the catch-up) and `full_backfill_run` (no confirmation) |
 | `marker-execute` | the per-org fence-authority markers, create-only | `DRY <marker-dry run> BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run> STOP <stop_deploy_run> QUIET <quiet_run> ATTEST <scope id> worker_http_admission_off,control_mirror_on` |
 
@@ -997,6 +998,35 @@ admit only lowercase codes. The run is green (exit 0) only on `verdict: "pass"` 
 refusal or a missing verdict exits 1. A runner reads a green run as "quiet observed", not "drained forever", and goes
 on to the catch-up and then the marker, which is the fence. Nothing binds an admission-quiet receipt yet
 (`backlog_ops_bound_admission_receipt`): the catch-up still runs on the operator's or runner's reading of it.
+
+## Marker-stop quiet (admission-quiet-marker-dry)
+
+The same quiet observation as `admission-quiet-dry` (all twelve rules, the same reads and window), for orgs whose Worker
+HTTP admission is already stopped by their own fence-authority marker. `admission-quiet-dry` cannot observe those orgs:
+its stop proof needs `INGEST_HTTP_ADMISSION_STOPPED_ORGS` to name every scoped org. Dry only; it binds no run and no run
+binds it (its receipt's mode and gate `marker_quiet_observation` differ, so `marker-execute` refuses it). An explicit
+org scope is required.
+
+What it reads, at both ends of the observation (`src/session-ingest/marker-stop.ts`, `marker-stop-runs.ts`):
+
+- the live Worker: its single 100% version must carry `INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER` exactly `true`;
+- each scoped org's marker, read as the Worker reads it (same key under the Worker's root, size cap and validity rule),
+  with its S3 VersionId; an access, KMS or other store error refuses and is never read as absent;
+- the complete history of `deploy-private-ingest-worker` runs (every page, every attempt of every deploy).
+
+The quiet window starts at a **common observation boundary**: the latest of the live deployment's `createdOn` and each
+marker's `lastModified` and `writtenAtMs`. When a deploy attempt ended at or after that boundary, the window starts at
+the independently recorded PRE time instead. A deploy attempt that had not ended before PRE refuses. **Neither time is
+when the stop took effect.** A start later than the real enforcement time relaxes the quiet rules (a claim between the
+two reads as pre-stop; a late finisher can pass; a staggered scope hides an earlier-stopped org's claim; all pinned in
+`admission-quiet.pglite.test.ts`). The receipt says so: `marker_stop.enforcement_timing` is `unproven`, `continuity` is
+`endpoints_only` (marker identity at both ends, not continuity between them), and `visibility` is
+`deploy_workflow_only` (a change to the Worker by any other path is caught only by the live deployment check). Per-org
+coverage from effective enforcement is a separate requirement this mode does not meet.
+
+POST repeats the reads. The run fails, whatever the tool reported, unless the deployment and version, the flag, every
+marker's VersionId, eTag, `lastModified` and `writtenAtMs`, and the set of deploy attempts are all unchanged. Nothing of
+the tool's output is printed or written before POST.
 
 ## Session presence (presence-dry)
 

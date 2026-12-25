@@ -468,3 +468,117 @@ test("staggered two-org scope: the shared max hides an org's post-enforcement cl
   const own = await quiet(f, [ORG]);
   expect([own.code, own.s.org_results.org_1.reason]).toEqual([1, "claim_after_stop"]);
 });
+
+// ---- admission-quiet-marker-dry end to end (scripts/backlog-ops.ts markerQuietRun) ----
+
+test("backlogOpsRun admission-quiet-marker-dry: PRE refusals spawn nothing; overlap moves the start to PRE; a marker rewritten during the tool fails the receipt; nothing of the tool is printed before POST", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  const { orgFenceAuthorityKey } = await import("../ledger-s3.ts");
+  const { orgMarkerDoc } = await import("../fence-authority-marker.ts");
+  const sha = "3".repeat(40), now = Date.now();
+  const createdOn = now - H * 1000, writtenAt = now - 40 * 60_000, lastMod = now - 30 * 60_000;
+  const LIVE = { deploymentId: "00000000-0000-4000-8000-00000000d001", versionId: "00000000-0000-4000-8000-00000000d002" };
+  const xml = "<AssumeRoleWithWebIdentityResponse><Credentials><AccessKeyId>ASIAAAAAAAAAAAAAAAAA</AccessKeyId><SecretAccessKey>secret</SecretAccessKey>" +
+    `<SessionToken>token</SessionToken><Expiration>${new Date(Date.now() + 6 * 3600_000).toISOString()}</Expiration></Credentials></AssumeRoleWithWebIdentityResponse>`;
+  const fetcher = (async (url: string) => url.startsWith("https://token.example/") ? new Response(JSON.stringify({ value: "a.b.c" })) : new Response(xml)) as unknown as typeof fetch;
+  const cloudflare = (flag: string | null) => (async (url: string) => {
+    if (!url.startsWith(`https://api.cloudflare.com/client/v4/accounts/${PRIVATE_INGEST_RELEASE.accountId}/workers/scripts/`)) return new Response("{}", { status: 404 });
+    if (url.endsWith("/deployments")) return new Response(JSON.stringify({ success: true, result: { deployments: [{ id: LIVE.deploymentId, created_on: new Date(createdOn).toISOString(),
+      versions: [{ version_id: LIVE.versionId, percentage: 100 }] }] } }));
+    return new Response(JSON.stringify({ success: true, result: { id: LIVE.versionId, resources: { bindings:
+      flag === null ? [] : [{ name: "INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER", type: "plain_text", text: flag }] } } }));
+  }) as unknown as typeof fetch;
+  const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/u, "Z");
+  /** The deploy workflow's history: one deploy whose single attempt ended at `deployEnd`, and a plan. */
+  const github = (deployEnd: number) => async (path: string) => {
+    if (path.includes("/workflows/")) return { total_count: 2, workflow_runs: [{ id: 501, display_title: `private-ingest plan ${"5".repeat(40)}`, run_attempt: 1 },
+      { id: 500, display_title: `private-ingest deploy ${"5".repeat(40)}`, run_attempt: 1 }] };
+    return { id: 500, run_attempt: 1, status: "completed", run_started_at: iso(deployEnd - 120_000), updated_at: iso(deployEnd) };
+  };
+  // Markers in a scratch store, read through a wrapper that reports an S3 VersionId and lastModified (the fs store has neither).
+  const versions = new Map<string, string>();
+  const markerStore = {
+    ...f.store,
+    getObject: async (key: never, ...rest: never[]) => {
+      const r = await (f.store.getObject as (...a: unknown[]) => Promise<any>)(key, ...rest);
+      return { ...r, meta: { ...r.meta, lastModified: new Date(lastMod), version: { eTag: '"e1"', version: versions.get(String(key)) ?? "v1" } } };
+    },
+  } as typeof f.store;
+  const putMarker = (org: string) => f.store.put(objectKey(orgFenceAuthorityKey("96bulls", org)), new TextEncoder().encode(JSON.stringify(orgMarkerDoc(org, writtenAt))));
+  await putMarker(ORG); await putMarker(OTHER_ORG);
+  const lines: string[] = [];
+  const saved = { log: console.log, error: console.error, warn: console.warn, info: console.info, write: process.stdout.write, ewrite: process.stderr.write };
+  const capture = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+  const temps: string[] = [];
+  const runOnce = async (o: { flag?: string | null; deployEnd?: number; orgs?: string; duringTool?: () => Promise<unknown> | unknown } = {}) => {
+    const temp = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "marker-quiet-")); temps.push(temp);
+    const env: Record<string, string> = {
+      BACKLOG_OPS_MODE: "admission-quiet-marker-dry", BACKLOG_OPS_SHA: sha, BACKLOG_OPS_QUIET_SECONDS: "300",
+      BACKLOG_OPS_ORGS: o.orgs ?? `${OTHER_ORG},${ORG}`, GITHUB_SHA: sha, GITHUB_RUN_ID: "78", RUNNER_TEMP: temp, PATH: "/usr/bin",
+      BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: "cf-read-token-fixture-0000000000", GITHUB_TOKEN: "ghs_fixture",
+      BACKLOG_OPS_BUCKET: "96bulls-aws-sessions-prod-transcripts-000000000000", BACKLOG_OPS_REGION: "us-east-1",
+      BACKLOG_OPS_KMS_KEY_ARN: "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-4000-8000-000000000000",
+      BACKLOG_OPS_DRY_ROLE_ARN: "arn:aws:iam::000000000000:role/96bulls-aws-sessions-prod-backlog-ops-read",
+      BACKLOG_OPS_EXECUTE_ROLE_ARN: "arn:aws:iam::000000000000:role/96bulls-aws-sessions-prod-backlog-ops-write",
+      SUPABASE_MIGRATION_OWNER_URL: `postgresql://${P.owner}.${P.project}:pw@${P.host}:${P.port}/${P.database}?sslmode=verify-full`,
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example/x", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req",
+    };
+    let spawned: ChildSpec | null = null, linesAtSpawnEnd = -1;
+    const linesAtStart = lines.length;
+    const inProcess = async (c: ChildSpec) => {
+      spawned = c;
+      const out = await admissionQuietMain(c.args.slice(1), c.input ?? "", { connect: async () => f.sql, inbox: async () => 0, ...fakeClock() });
+      await o.duringTool?.();
+      linesAtSpawnEnd = lines.length;
+      // The real runner pipes the child's stdout into memory (runChild): nothing is printed here.
+      return { code: out.code, stdout: out.line + "\n" };
+    };
+    const result = await backlogOpsRun(env, { fetcher, cloudflare: cloudflare(o.flag === undefined ? "true" : o.flag), github: github(o.deployEnd ?? now - 3 * 86_400_000),
+      runChild: inProcess, markerStore }).then((c) => ({ c }), (e) => ({ refused: (e as { code?: string }).code ?? "?" }));
+    let receipt = "";
+    try { receipt = readFileSync(join(temp, "backlog-ops-out", readdirSync(join(temp, "backlog-ops-out"))[0]!), "utf8"); } catch { /* refused before a receipt */ }
+    return { result, receipt, spawned: spawned as ChildSpec | null, linesAtSpawnEnd, linesAtStart };
+  };
+  console.log = capture; console.error = capture; console.warn = capture; console.info = capture;
+  process.stdout.write = ((chunk: unknown) => { lines.push(String(chunk)); return true; }) as typeof process.stdout.write;
+  process.stderr.write = ((chunk: unknown) => { lines.push(String(chunk)); return true; }) as typeof process.stderr.write;
+  const r: Array<Awaited<ReturnType<typeof runOnce>>> = [];
+  try {
+    r.push(await runOnce());                                                   // 0 pass, no overlap
+    r.push(await runOnce({ deployEnd: now - 20 * 60_000 }));                    // 1 overlap: a deploy ended after the boundary
+    r.push(await runOnce({ flag: null }));                                      // 2 flag absent: PRE refuses
+    r.push(await runOnce({ orgs: `${ORG},${"00000000-0000-4000-8000-0000000000c3"}` })); // 3 a scoped org with no marker
+    r.push(await runOnce({ duringTool: () => versions.set(orgFenceAuthorityKey("96bulls", ORG), "v2") })); // 4 rewritten during the tool
+    versions.clear();
+    r.push(await runOnce({ deployEnd: Date.now() + 60_000 }));                  // 5 a deploy ending at/after PRE: refuses
+  } finally {
+    Object.assign(console, { log: saved.log, error: saved.error, warn: saved.warn, info: saved.info });
+    process.stdout.write = saved.write; process.stderr.write = saved.ewrite;
+    for (const t of temps) rmSync(t, { recursive: true, force: true });
+  }
+  expect(r.map((x) => x.result)).toEqual([{ c: 0 }, { c: 0 }, { refused: "backlog_ops_marker_stop_flag" }, { refused: "backlog_ops_marker_stop_marker" }, { c: 1 },
+    { refused: "backlog_ops_marker_runs_overlap_pre" }]);
+  for (const i of [2, 3, 5]) expect([r[i]!.spawned, r[i]!.receipt]).toEqual([null, ""]);
+  const ok = JSON.parse(r[0]!.receipt);
+  expect([ok.mode, ok.exitCode, ok.gate, ok.summary.verdict, ok.summary.stop_at, "stop_deploy_run" in ok, "stop_in_force" in ok])
+    .toEqual(["admission-quiet-marker-dry", 0, "marker_quiet_observation", "pass", lastMod, false, false]);
+  expect(ok.marker_stop).toEqual({ enforcement_timing: "unproven", continuity: "endpoints_only", visibility: "deploy_workflow_only", boundary_ms: lastMod,
+    quiet_stop_at_ms: lastMod, overlap: false, deploy_runs_seen: 2, org_evidence: { org_1: lastMod, org_2: lastMod }, held: true });
+  expect(r[0]!.spawned!.args).toContain(String(lastMod));
+  const ov = JSON.parse(r[1]!.receipt);
+  expect([ov.marker_stop.overlap, ov.marker_stop.boundary_ms, ov.marker_stop.quiet_stop_at_ms > lastMod, ov.summary.stop_at]).toEqual([true, lastMod, true, ov.marker_stop.quiet_stop_at_ms]);
+  const changed = JSON.parse(r[4]!.receipt);
+  expect([changed.exitCode, changed.summary.verdict, changed.marker_stop.held, changed.marker_stop.refused]).toEqual([1, "pass", false, "backlog_ops_marker_stop_changed"]);
+  // Nothing of the tool reached the log before POST: no line before the receipt carries its verdict or gate.
+  for (const x of [r[0]!, r[4]!]) {
+    expect(x.linesAtSpawnEnd).toBeGreaterThanOrEqual(x.linesAtStart);
+    expect(lines.slice(x.linesAtStart, x.linesAtSpawnEnd).some((l) => /verdict|quiet_observation/u.test(l))).toBe(false);
+  }
+  expect(countsOnly(ok.summary)).toEqual(ok.summary);
+  expect(countsOnly(ok.marker_stop)).toEqual(ok.marker_stop);
+  for (const value of [ORG, OTHER_ORG, "0000000000a1", "0000000000b2", "cf-read-token-fixture"]) {
+    for (const x of r) expect(x.receipt).not.toContain(value);
+    for (const l of lines.filter((l) => !l.startsWith("::add-mask::"))) expect(l).not.toContain(value);
+  }
+});
