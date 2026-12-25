@@ -12,7 +12,7 @@
  * is MATCHED only if its scope is DENSE and equals the expected scope element for element (no holes: a sparse array's
  * missing index is not skipped), it has exactly one present, WELL-FORMED row per org (dense, not merely the right length;
  * each row a non-array object with every QuietOrgRead field as an own property of its type: counts are non-negative safe integers,
- * fingerprints strings, last_activity_ms a finite number or null; `{}`, arrays and partial rows are refused),
+ * fingerprints signed decimals of 1-40 digits as admission-quiet's reader shapes them, last_activity_ms a finite number or null; `{}`, arrays and partial rows are refused),
  * its stop_at equals the boundary (from the PRE marker snapshot), and its times are finite with start <= end. The
  * expected scope must itself be dense non-empty strings with no duplicate. Each row also carries the `key` of the org the
  * reader read it for, as an OWN property (an inherited key is refused), which must equal the scope key at its position:
@@ -30,7 +30,7 @@
  *     rule: the parent applies it to SQL 3 only (a batch still uncommitted at the END of the observation), and an early
  *     read's recent uncommitted batch that has committed or gone by SQL 3 is not activity. It is zeroed for single-read
  *     evaluation and keeps its final-read meaning inside the movement evaluation.
- *   - MOVEMENT (only over exactly three matched samples, in order, each started at or after the boundary): the same
+ *   - MOVEMENT (only when exactly three samples are SUPPLIED and all three match, in order, each started at or after the boundary): the same
  *     rules plus the between-read rules (a committed, batch, outbox, stage or claim-attempt set that changed). A change
  *     is `activity`. A short SQL 1 -> SQL 2 gap (below quiet_seconds) does NOT prevent the evaluation, and positive
  *     movement on a short gap stays `activity`; the short gap only prevents `sampled_quiet` (gap `gap_short`).
@@ -159,6 +159,8 @@ const dense = <T>(a: unknown, n: number, ok: (x: unknown) => x is T): a is reado
 };
 const isKey = (x: unknown): x is string => typeof x === "string" && x.length > 0;
 const isCount = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+/** A fingerprint as admission-quiet's reader shapes it (admission-quiet.ts `print`): a signed decimal of 1-40 digits. */
+const isFp = (x: unknown): x is string => typeof x === "string" && /^-?[0-9]{1,40}$/u.test(x);
 const ROW_COUNTS = ["claims_after_stop", "commits_after_stop", "inflight_finishers", "late_finishers", "finishers_multi_attempt",
   "uncommitted_recent", "stale_uncommitted", "stale_active", "committed", "attempts", "outbox", "outbox_after_stop", "stage",
   "stage_after_stop", "inbox"] as const satisfies readonly (keyof QuietOrgRead)[];
@@ -167,7 +169,7 @@ const ROW_FPS = ["stale_attempts_fp", "committed_fp", "batches_fp", "attempts_fp
 const isRow = (x: unknown): x is QuietOrgRead => {
   if (typeof x !== "object" || x === null || Array.isArray(x)) return false;
   const r = x as Record<string, unknown>, own = (k: string) => Object.prototype.hasOwnProperty.call(r, k);
-  return ROW_COUNTS.every((k) => own(k) && isCount(r[k])) && ROW_FPS.every((k) => own(k) && typeof r[k] === "string")
+  return ROW_COUNTS.every((k) => own(k) && isCount(r[k])) && ROW_FPS.every((k) => own(k) && isFp(r[k]))
     && own("last_activity_ms") && (r.last_activity_ms === null || Number.isFinite(r.last_activity_ms));
 };
 
@@ -207,7 +209,9 @@ export function sqlQuietMarkedSummary(expectedScope: readonly string[], samples:
   if (postBoundary.length !== matched.length) gaps.add("pre_boundary_sample");
   const ordered = matched.every((m, i) => i === 0 || matched[i - 1]!.s.endMs <= m.s.startMs);
   if (!ordered) gaps.add("reads_out_of_order");
-  const movementOk = postBoundary.length === 3 && matched.length === 3 && ordered;
+  // Exactly three SUPPLIED and three matched: movement is never inferred across an unmatched sample, even when three
+  // others match (decisive single reads on any matched sample still count).
+  const movementOk = sampleList.length === 3 && postBoundary.length === 3 && matched.length === 3 && ordered;
   if (!movementOk) gaps.add("reads_missing");
   const q = coverage.quietSeconds;
   const quietOk = Number.isSafeInteger(q) && q >= ADMISSION_QUIET_MIN_SECONDS && q <= ADMISSION_QUIET_MAX_SECONDS;

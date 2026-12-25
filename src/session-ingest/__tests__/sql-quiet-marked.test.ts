@@ -311,3 +311,29 @@ test("reader contract, inclusive: just before and EQUAL to the boundary count as
 test("reader contract precondition: an invalid boundary counts every attempt (fail closed)", () => {
   for (const b of [Number.NaN, 0, -1, 1.5, Number.POSITIVE_INFINITY]) expect(sqlQuietPreStopCounted(STOP + 1, b)).toBe(true);
 });
+
+test("fingerprints must be signed decimals of 1-40 digits: blank, non-numeric or overlong in any read leaves that sample unmatched", () => {
+  const fps = ["stale_attempts_fp", "committed_fp", "batches_fp", "attempts_fp", "outbox_fp", "stage_fp"] as const;
+  for (const k of fps) for (const bad of ["", "abc", "12a", "1".repeat(41), "--1", " 1"]) for (const i of [0, 1, 2]) {
+    const samples = ok3(); samples[i] = sample(i, [read({ [k]: bad } as Partial<QuietOrgRead>), read()]);
+    const s = run(samples);
+    expect([s.result, s.coverage.samples_matched, s.gaps.includes("sample_unmatched")]).toEqual(["inconclusive", 2, true]);
+  }
+  // The lander's case: batches_fp "" throughout no longer passes as quiet.
+  const blank = [0, 1, 2].map((i) => sample(i, [read({ batches_fp: "" }), read({ batches_fp: "" })]));
+  expect([run(blank).result, run(blank).coverage.samples_matched]).toEqual(["inconclusive", 0]);
+  expect(run([0, 1, 2].map((i) => sample(i, [read({ stage_fp: "-" + "9".repeat(40) }), read()]))).result).toBe("sampled_quiet");
+});
+
+test("movement needs exactly three SUPPLIED samples: four inputs with an invalid second and a changed final fingerprint are not movement", () => {
+  const moved = read({ outbox: 11, outbox_fp: "124" });
+  const at4 = at[2]! + 600_000;
+  const four = [sample(0), sample(1, [read(), read()], { stopAtMs: STOP + 1 }), sample(2), sample(2, [moved, read()], { startMs: at4, endMs: at4 + 500 })];
+  const s = run(four);
+  expect([s.result, s.coverage.samples_given, s.coverage.samples_matched, s.coverage.movement_evaluated, s.evidence])
+    .toEqual(["inconclusive", 4, 3, false, "single_read_only"]);
+  expect(s.gaps).toEqual(expect.arrayContaining(["sample_unmatched", "reads_missing"]));
+  // A decisive single read on a matched sample still counts in the same four-input run.
+  const hot = run([sample(0, [read({ claims_after_stop: 1 }), read()]), four[1]!, four[2]!, four[3]!]);
+  expect([hot.result, hot.org_results.org_1!.fired_by]).toEqual(["activity", "single_read"]);
+});
