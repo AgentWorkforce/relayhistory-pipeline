@@ -516,7 +516,7 @@ test("backlogOpsRun admission-quiet-marker-dry: PRE refusals spawn nothing; over
   const temps: string[] = [];
   let deployEnds: number[] = [];
   const runOnce = async (o: { flag?: string | null; deployEnd?: number; orgs?: string; duringTool?: () => Promise<unknown> | unknown; toolThrows?: boolean;
-    cloudflareAfterTool?: typeof fetch; preseed?: string } = {}) => {
+    cloudflareAfterTool?: typeof fetch; preseed?: string; envExtra?: Record<string, string> } = {}) => {
     deployEnds = [o.deployEnd ?? now - 3 * 86_400_000];
     let toolDone = false;
     const temp = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "marker-quiet-")); temps.push(temp);
@@ -531,7 +531,7 @@ test("backlogOpsRun admission-quiet-marker-dry: PRE refusals spawn nothing; over
       BACKLOG_OPS_DRY_ROLE_ARN: "arn:aws:iam::000000000000:role/96bulls-aws-sessions-prod-backlog-ops-read",
       BACKLOG_OPS_EXECUTE_ROLE_ARN: "arn:aws:iam::000000000000:role/96bulls-aws-sessions-prod-backlog-ops-write",
       SUPABASE_MIGRATION_OWNER_URL: `postgresql://${P.owner}.${P.project}:pw@${P.host}:${P.port}/${P.database}?sslmode=verify-full`,
-      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example/x", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req",
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example/x", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req", ...o.envExtra,
     };
     let spawned: ChildSpec | null = null, linesAtSpawnEnd = -1;
     const linesAtStart = lines.length;
@@ -571,23 +571,30 @@ test("backlogOpsRun admission-quiet-marker-dry: PRE refusals spawn nothing; over
     const priorPass = r[0]!.receipt;
     r.push(await runOnce({ preseed: priorPass, flag: null }));                  // 9 a prior pass present, PRE would refuse
     r.push(await runOnce({ preseed: priorPass, toolThrows: true }));            // 10 a prior pass present, the tool would fail
+    r.push(await runOnce({ preseed: priorPass, envExtra: { BACKLOG_OPS_BUCKET: "Not A Bucket" } }));   // 11 prior pass + invalid target
+    r.push(await runOnce({ preseed: priorPass, envExtra: { BACKLOG_OPS_STOP_DEPLOY_RUN: "666" } }));   // 12 prior pass + malformed dispatch
+    r.push(await runOnce({ envExtra: { BACKLOG_OPS_BUCKET: "Not A Bucket" } }));                        // 13 invalid target, no prior file
   } finally {
     Object.assign(console, { log: saved.log, error: saved.error, warn: saved.warn, info: saved.info });
     process.stdout.write = saved.write; process.stderr.write = saved.ewrite;
     for (const t of temps) rmSync(t, { recursive: true, force: true });
   }
   expect(r.map((x) => x.result)).toEqual([{ c: 0 }, { c: 0 }, { refused: "backlog_ops_marker_stop_flag" }, { refused: "backlog_ops_marker_stop_marker" }, { c: 1 },
-    { refused: "backlog_ops_marker_runs_overlap_pre" }, { c: 1 }, { c: 1 }, { refused: "?" }, { refused: "backlog_ops_receipt_exists" }, { refused: "backlog_ops_receipt_exists" }]);
+    { refused: "backlog_ops_marker_runs_overlap_pre" }, { c: 1 }, { c: 1 }, { refused: "?" }, { refused: "backlog_ops_receipt_exists" }, { refused: "backlog_ops_receipt_exists" },
+    { refused: "backlog_ops_target_bucket" }, { refused: "backlog_ops_stop_deploy_run" }, { refused: "backlog_ops_target_bucket" }]);
   // The upload path (if: always()) only ever holds a FAILING receipt after a PRE refusal, an exception, or a prior file:
   // the placeholder written before any credential, or the prior file overwritten. Never a pass, and no receipt line.
   for (const [i, code] of [[2, "backlog_ops_marker_quiet_incomplete"], [3, "backlog_ops_marker_quiet_incomplete"], [5, "backlog_ops_marker_quiet_incomplete"],
-    [8, "backlog_ops_marker_quiet_incomplete"], [9, "backlog_ops_receipt_exists"], [10, "backlog_ops_receipt_exists"]] as const) {
+    [8, "backlog_ops_marker_quiet_incomplete"], [9, "backlog_ops_receipt_exists"], [10, "backlog_ops_receipt_exists"],
+    // A prior pass with a refusal BEFORE the scope or targets are even read (an invalid ledger target, a malformed
+    // dispatch): the upload path was already claimed with a failing receipt of this invocation.
+    [11, "backlog_ops_receipt_exists"], [12, "backlog_ops_receipt_exists"], [13, "backlog_ops_marker_quiet_incomplete"]] as const) {
     const f = JSON.parse(r[i]!.receipt);
     expect([r[i]!.outFiles, r[i]!.printed, f.mode, f.gate, f.exitCode, f.summary.verdict, f.summary.refused, "marker_stop" in f])
       .toEqual([["backlog-ops-receipt.json"], [], "admission-quiet-marker-dry", "marker_quiet_observation", 1, "fail", code, false]);
     expect(r[i]!.receipt).not.toContain('"pass"');
   }
-  for (const i of [2, 3, 5, 9, 10]) expect(r[i]!.spawned).toBeNull();
+  for (const i of [2, 3, 5, 9, 10, 11, 12, 13]) expect(r[i]!.spawned).toBeNull();
   // Marker drift (4), deploy drift (6) and a failed POST read (7): the serialized artifact AND the printed line fail at
   // the top; the tool's pass survives only nested under subordinate_tool_summary.
   for (const [i, code] of [[4, "backlog_ops_marker_stop_changed"], [6, "backlog_ops_marker_runs_changed"], [7, "backlog_ops_stop_live_read"]] as const) {

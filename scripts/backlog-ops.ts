@@ -411,6 +411,10 @@ export async function backlogOpsRun(
     /** The clock of marker-execute's quiet-receipt age checks (default Date.now), read afresh for each. */
     now?: () => number } = {},
 ) {
+  // admission-quiet-marker-dry: before ANY check that can refuse (dispatch, scope, targets), the upload path is made to
+  // hold a failing receipt of this invocation (markerQuietClaimUploadPath), so the always-run upload can never publish
+  // an earlier file. Keyed on the raw mode input: a malformed dispatch of this mode is covered too.
+  const markerPreexisting = env.BACKLOG_OPS_MODE === "admission-quiet-marker-dry" ? markerQuietClaimUploadPath(env) : false;
   const d = backlogOpsDispatch(env);
   if (env.GITHUB_SHA !== d.sha || !/^[1-9][0-9]*$/u.test(env.GITHUB_RUN_ID ?? "")) refuse("backlog_ops_checkout");
   // presence-dry's session id (and, for every other mode, that none was passed), before any credential. Never logged:
@@ -450,11 +454,7 @@ export async function backlogOpsRun(
   // a file that could read as a pass. A receipt already present (it cannot be this run's) is overwritten with a failing
   // one before the refusal; otherwise a failing placeholder is written now, before any credential, and replaced only by
   // the final receipt after POST. A PRE refusal or an exception therefore leaves a failing receipt, never a stale pass.
-  if (existsSync(paths.receipt)) {
-    if (markerQuiet) writePrivate(paths.receipt, markerQuietFailing(d, env.GITHUB_RUN_ID!, scope.id, ledger, nhpId, "backlog_ops_receipt_exists"));
-    refuse("backlog_ops_receipt_exists");
-  }
-  if (markerQuiet) writePrivate(paths.receipt, markerQuietFailing(d, env.GITHUB_RUN_ID!, scope.id, ledger, nhpId, "backlog_ops_marker_quiet_incomplete"));
+  if (markerQuiet ? markerPreexisting : existsSync(paths.receipt)) refuse("backlog_ops_receipt_exists");
   // Credentials from here on: the database URL (backfill, export, presence) and the role session.
   const dbUrl = spec.needsDb ? toolDbUrl(env.SUPABASE_MIGRATION_OWNER_URL) : null;
   const aws = await assumeRole(env, backlogOpsRole(d, t), t.region, backlogOpsSessionName(d.mode, env.GITHUB_RUN_ID!), deps.fetcher);
@@ -482,9 +482,23 @@ export async function backlogOpsRun(
   return receipt.exitCode === 0 && code === 0 ? 0 : 1;
 }
 
-/** A failing admission-quiet-marker-dry receipt (no tool result): verdict fail with a fixed refusal code, exit 1. */
-function markerQuietFailing(d: ReturnType<typeof backlogOpsDispatch>, run: string, scopeId: string, ledger: string, nhpId: string, code: string) {
-  return backlogOpsReceipt(d, run, 1, JSON.stringify({ verdict: "fail", gate: "marker_quiet_observation", refused: code }), scopeId, ledger, nhpId);
+/**
+ * admission-quiet-marker-dry's first act: whatever is at the receipt path is replaced by a failing receipt of this
+ * invocation (refused backlog_ops_receipt_exists when a file was already there, backlog_ops_marker_quiet_incomplete
+ * otherwise), written before any validation that can refuse. Only the final receipt after POST replaces it. Its fields
+ * are fixed or shape-checked here (an invalid sha or run id is recorded as a placeholder), never other input. Returns
+ * whether a file was already present (the run then refuses backlog_ops_receipt_exists). No RUNNER_TEMP: no upload path.
+ */
+export function markerQuietClaimUploadPath(env: Record<string, string | undefined>): boolean {
+  const temp = env.RUNNER_TEMP ?? "";
+  if (!temp.startsWith("/")) return false;
+  const path = join(temp, "backlog-ops-out", BACKLOG_OPS_RECEIPT_FILE), existed = existsSync(path);
+  const sha = /^[0-9a-f]{40}$/u.test(env.BACKLOG_OPS_SHA ?? "") ? env.BACKLOG_OPS_SHA! : "0".repeat(40);
+  const run = /^[1-9][0-9]{0,19}$/u.test(env.GITHUB_RUN_ID ?? "") ? env.GITHUB_RUN_ID! : "0";
+  const code = existed ? "backlog_ops_receipt_exists" : "backlog_ops_marker_quiet_incomplete";
+  writePrivate(path, backlogOpsReceipt({ mode: "admission-quiet-marker-dry", sha } as ReturnType<typeof backlogOpsDispatch>, run, 1,
+    JSON.stringify({ verdict: "fail", gate: "marker_quiet_observation", refused: code })));
+  return existed;
 }
 
 /**
