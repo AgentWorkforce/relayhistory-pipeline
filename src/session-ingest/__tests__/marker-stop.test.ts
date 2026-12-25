@@ -127,7 +127,13 @@ describe("checkMarkerStopHeld", () => {
     for (const over of [{ version: "ver2" }, { eTag: "e2" }, { lastModifiedMs: CREATED }, { writtenAtMs: CREATED - 1 }])
       expect(code(() => checkMarkerStopHeld(snap(), snap(LIVE, m(over)), scope))).toBe("backlog_ops_marker_stop_changed");
   });
-  test("a store that reports neither a version nor an eTag cannot show the object unchanged", () => {
+  test("a missing VersionId refuses even when eTag, lastModified and writtenAtMs all match (identical-bytes rewrite)", () => {
+    for (const v of [null, ""]) {
+      const noVersion = m({ version: v });
+      expect(code(() => checkMarkerStopHeld(snap(LIVE, noVersion), snap(LIVE, noVersion), scope))).toBe("backlog_ops_marker_stop_changed");
+      expect(code(() => checkMarkerStopHeld(snap(), snap(LIVE, noVersion), scope))).toBe("backlog_ops_marker_stop_changed");
+      expect(code(() => checkMarkerStopHeld(snap(LIVE, noVersion), snap(), scope))).toBe("backlog_ops_marker_stop_changed");
+    }
     const bare = m({ version: null, eTag: null });
     expect(code(() => checkMarkerStopHeld(snap(LIVE, bare), snap(LIVE, bare), scope))).toBe("backlog_ops_marker_stop_changed");
   });

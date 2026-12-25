@@ -124,7 +124,8 @@ export function markerStopBoundary(live: LiveMarkerStop, markers: ReadonlyMap<st
  *   backlog_ops_marker_stop_superseded  the live deployment or version moved;
  *   backlog_ops_marker_stop_flag        the flag is no longer exactly "true";
  *   backlog_ops_marker_stop_marker      a scoped marker is now absent or invalid;
- *   backlog_ops_marker_stop_changed     a scoped marker is a different object than at the before-read.
+ *   backlog_ops_marker_stop_changed     a scoped marker is a different object than at the before-read, or either read
+ *                                       lacks a non-empty S3 VersionId (identity cannot be shown).
  */
 export function checkMarkerStopHeld(before: { live: LiveMarkerStop; markers: ReadonlyMap<string, MarkerRead> },
   after: { live: LiveMarkerStop; markers: ReadonlyMap<string, MarkerRead> }, scopeOrgs: readonly string[]): void {
@@ -134,8 +135,12 @@ export function checkMarkerStopHeld(before: { live: LiveMarkerStop; markers: Rea
     const a = after.markers.get(org), b = before.markers.get(org);
     if (!a || !a.present || !a.valid) refuse("backlog_ops_marker_stop_marker");
     if (!b || !b.present) refuse("backlog_ops_marker_stop_scope");
-    // A store that reports neither a version nor an eTag cannot show the object is unchanged.
-    if ((a.version === null && a.eTag === null) || a.version !== b.version || a.eTag !== b.eTag ||
+    // Endpoint identity needs the S3 VersionId on BOTH reads, non-empty and equal: identical bytes rewritten within
+    // timestamp resolution can keep the eTag and writtenAtMs. The S3 adapter maps x-amz-version-id and drops the literal
+    // "null" an unversioned object answers (packages/object-store/src/s3.ts versionOf). This is endpoint identity only,
+    // never continuity between the reads (B1 E12).
+    if (typeof a.version !== "string" || a.version === "" || typeof b.version !== "string" || b.version === "" ||
+        a.version !== b.version || a.eTag !== b.eTag ||
         a.lastModifiedMs !== b.lastModifiedMs || a.writtenAtMs !== b.writtenAtMs)
       refuse("backlog_ops_marker_stop_changed");
   }
