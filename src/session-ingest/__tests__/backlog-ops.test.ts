@@ -2178,7 +2178,7 @@ function cloudflare(state: { deploymentId: string; versionId: string; stopped: s
 
 test("live stop: the bound deploy must still be live and must stop every scoped org; an idle org under a generic readback fails", async () => {
   const live = await readLiveStop(CF_TOKEN, cloudflare({ ...LIVE, stopped: `${ORG2},${ORG1}` }).fetcher);
-  expect(live).toEqual({ ...LIVE, stoppedOrgs: [ORG2, ORG1], fenceMirror: null });
+  expect(live).toEqual({ ...LIVE, stoppedOrgs: [ORG2, ORG1], fenceMirror: null, createdOn: null, stoppedByMarker: null });
   expect(codeSync(() => checkLiveStop(live, LIVE, [ORG1]))).toBeNull();
   expect(codeSync(() => checkLiveStop(live, LIVE, [ORG1, ORG2]))).toBeNull();
   // The lander's control: a valid readback of a deploy whose stop list does not name the (idle) org.

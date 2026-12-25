@@ -33,12 +33,22 @@ import { BACKLOG_OPS_STOP_WORKFLOW, backlogOpsStopRunName, refuseBacklogOps as r
 const ORG_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 export const STOPPED_ORGS_BINDING = "INGEST_HTTP_ADMISSION_STOPPED_ORGS";
 export const FENCE_MIRROR_BINDING = "INGEST_S3_FENCE_MIRROR";
+export const STOPPED_BY_MARKER_LIVE_BINDING = "INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER";
 
 /**
  * The live Worker's current deployment, version and stop list (null: the binding is absent), and its fence mirror
- * binding's text (null: absent, duplicated or not plain text; only "on" passes checkLiveMirror).
+ * binding's text (null: absent, duplicated or not plain text; only "on" passes checkLiveMirror). Also, for the
+ * marker-stop proof (marker-stop.ts), the deployment's createdOn (null: absent) and the INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER
+ * binding's text (null as for the mirror). Neither ever refuses here, so admission-quiet-dry's read is unchanged.
  */
-export interface LiveStop { deploymentId: string; versionId: string; stoppedOrgs: string[] | null; fenceMirror: string | null }
+export interface LiveStop { deploymentId: string; versionId: string; stoppedOrgs: string[] | null; fenceMirror: string | null;
+  createdOn: string | null; stoppedByMarker: string | null }
+
+/** One plain-text binding's text, or null when absent, duplicated or not plain text. Never refuses. */
+function plainText(bindings: Array<Record<string, unknown>>, name: string): string | null {
+  const rows = bindings.filter((b) => b?.name === name);
+  return rows.length === 1 && rows[0]!.type === "plain_text" && typeof rows[0]!.text === "string" ? rows[0]!.text as string : null;
+}
 
 /** One read-only Cloudflare GET of the ingest Worker (the readback's path), bounded; fixed codes only. */
 async function cloudflareGet(token: string, path: string, fetcher: typeof fetch): Promise<unknown> {
@@ -57,23 +67,23 @@ async function cloudflareGet(token: string, path: string, fetcher: typeof fetch)
 }
 
 export async function readLiveStop(token: string, fetcher: typeof fetch = fetch): Promise<LiveStop> {
-  let active: { deploymentId: string; versionId: string };
+  let active: { deploymentId: string; versionId: string; createdOn: string | null };
   try { active = privateIngestActiveVersion(await cloudflareGet(token, "/deployments", fetcher)); }
   catch (e) { const c = (e as { code?: string }).code; return refuse(c?.startsWith("backlog_ops_") ? c : "backlog_ops_stop_live_shape"); }
   const version = await cloudflareGet(token, `/versions/${active.versionId}`, fetcher) as { id?: unknown; resources?: { bindings?: unknown } };
   const bindings = version?.resources?.bindings;
   if (version?.id !== active.versionId || !Array.isArray(bindings)) refuse("backlog_ops_stop_live_shape");
-  const mirrorRows = (bindings as Array<Record<string, unknown>>).filter((b) => b?.name === FENCE_MIRROR_BINDING);
-  const fenceMirror = mirrorRows.length === 1 && mirrorRows[0]!.type === "plain_text" && typeof mirrorRows[0]!.text === "string"
-    ? mirrorRows[0]!.text as string : null;
+  const fenceMirror = plainText(bindings as Array<Record<string, unknown>>, FENCE_MIRROR_BINDING);
+  const stoppedByMarker = plainText(bindings as Array<Record<string, unknown>>, STOPPED_BY_MARKER_LIVE_BINDING);
+  const ident = { deploymentId: active.deploymentId, versionId: active.versionId, createdOn: active.createdOn };
   const rows = (bindings as Array<Record<string, unknown>>).filter((b) => b?.name === STOPPED_ORGS_BINDING);
   if (rows.length > 1) refuse("backlog_ops_stop_live_shape");
-  if (rows.length === 0) return { ...active, stoppedOrgs: null, fenceMirror };
+  if (rows.length === 0) return { ...ident, stoppedOrgs: null, fenceMirror, stoppedByMarker };
   const row = rows[0]!;
   if (row.type !== "plain_text" || typeof row.text !== "string") refuse("backlog_ops_stop_live_shape");
   const orgs = (row.text as string).split(",");
   if (!orgs.every((o) => ORG_UUID.test(o))) refuse("backlog_ops_stop_live_shape");
-  return { deploymentId: active.deploymentId, versionId: active.versionId, stoppedOrgs: orgs, fenceMirror };
+  return { ...ident, stoppedOrgs: orgs, fenceMirror, stoppedByMarker };
 }
 
 /** The live stop is the readback's deployment and version, and names every scoped org. */
