@@ -10,16 +10,22 @@
  * present and valid (validOrgFenceAuthority, orgId matching). An unreadable marker refuses too; an absent or invalid one
  * does NOT stop the org. The deployment-wide `.stop.json` plays no part in the HTTP stop.
  *
- * So the stop is in force for an org from the later of (a) the creation of the live deployment, its single version at
- * 100% carrying the flag "true", and (b) the moment the org's current marker became visible, for as long as both stay as
- * read. This module derives that time and checks that it held, from evidence read before and after the observation:
+ * What this module does NOT establish: WHEN the stop took effect. Enforcement timing is unproven. The live deployment's
+ * createdOn is not proof of its 100% activation time (edge propagation, gradual rollouts, earlier deployments that
+ * also carried the flag), and a marker's lastModified or writtenAtMs shows when that object version appeared, not when
+ * the Worker first refused the org.
  *
- *   stop_at = max(deployment createdOn, every scoped marker's S3 lastModified, every scoped marker's writtenAtMs)
- *
- * The latest of these is used because only from then on is the stop PROVEN for the whole scope: an earlier deployment
- * or marker version is not read here, so no earlier time is claimed. A later stop_at makes the observation stricter
- * about drainage, never looser: every batch claimed before it must still have committed by stop_at + settle
- * (admission-quiet.ts finisher_late), and nothing may be claimed after it.
+ * markerStopBoundary returns:
+ *   boundaryMs     = max(deployment createdOn, every scoped marker's S3 lastModified and writtenAtMs): at most a COMMON
+ *                    OBSERVATION BOUNDARY, the earliest time from which this evidence shows the stop condition present
+ *                    for the whole scope;
+ *   orgEvidenceMs  = per scoped org (scope order), max(deployment createdOn, that org's lastModified, writtenAtMs).
+ * Neither is an enforcement time. A stop_at LATER than the real enforcement time RELAXES admission-quiet's cutoffs
+ * (admission-quiet.ts L30-48): a claim between the two reads as pre-stop (escaping claim_after_stop), and a pre-stop
+ * batch committing between the two settle deadlines passes finisher_late. With a staggered scope, the shared max hides
+ * an earlier-stopped org's post-enforcement claim. admission-quiet.pglite.test.ts pins all three. So a quiet
+ * observation at boundaryMs is evidence of quiet from that boundary only; per-org coverage from effective enforcement
+ * (B1 evidence E7) stays a separate, open requirement.
  *
  * Held: the after-read must show the same deployment and version, the flag still "true", and every scoped marker
  * still valid with the same S3 version, eTag and lastModified. A changed marker version refuses even if valid: the
@@ -86,14 +92,15 @@ export async function readMarkerForStop(store: ObjectStore, keyRoot: string, org
 const ISO_TIME = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$/u;
 
 /**
- * stop_at for the scope (header), or a fixed refusal:
+ * The common observation boundary and per-org evidence times (header: neither is an enforcement time), or a fixed refusal:
  *   backlog_ops_marker_stop_flag      the live version's flag is not exactly "true";
  *   backlog_ops_marker_stop_created   the deployment's createdOn is missing, misshapen, or in the future;
  *   backlog_ops_marker_stop_scope     the scope is empty, or the reads do not cover it exactly;
  *   backlog_ops_marker_stop_marker    a scoped org's marker is absent or invalid (the Worker would admit it);
  *   backlog_ops_marker_stop_future    a marker's time is in the future.
  */
-export function markerStopAt(live: LiveMarkerStop, markers: ReadonlyMap<string, MarkerRead>, scopeOrgs: readonly string[], now: number): number {
+export interface MarkerStopBoundary { boundaryMs: number; orgEvidenceMs: number[] }
+export function markerStopBoundary(live: LiveMarkerStop, markers: ReadonlyMap<string, MarkerRead>, scopeOrgs: readonly string[], now: number): MarkerStopBoundary {
   if (live.stoppedByMarker !== "true") refuse("backlog_ops_marker_stop_flag");
   if (typeof live.createdOn !== "string" || !ISO_TIME.test(live.createdOn)) refuse("backlog_ops_marker_stop_created");
   const createdMs = Date.parse(live.createdOn);
@@ -101,14 +108,14 @@ export function markerStopAt(live: LiveMarkerStop, markers: ReadonlyMap<string, 
   if (scopeOrgs.length === 0 || new Set(scopeOrgs).size !== scopeOrgs.length || markers.size !== scopeOrgs.length ||
       !scopeOrgs.every((o) => markers.has(o)))
     refuse("backlog_ops_marker_stop_scope");
-  let stopAt = createdMs;
+  const orgEvidenceMs: number[] = [];
   for (const org of scopeOrgs) {
     const m = markers.get(org)!;
     if (!m.present || !m.valid || m.writtenAtMs === null) refuse("backlog_ops_marker_stop_marker");
     if (m.lastModifiedMs > now + MARKER_STOP_FUTURE_SKEW_MS || m.writtenAtMs > now + MARKER_STOP_FUTURE_SKEW_MS) refuse("backlog_ops_marker_stop_future");
-    stopAt = Math.max(stopAt, m.lastModifiedMs, m.writtenAtMs);
+    orgEvidenceMs.push(Math.max(createdMs, m.lastModifiedMs, m.writtenAtMs));
   }
-  return stopAt;
+  return { boundaryMs: Math.max(...orgEvidenceMs), orgEvidenceMs };
 }
 
 /**

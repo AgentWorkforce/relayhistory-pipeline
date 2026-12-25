@@ -131,9 +131,9 @@ const fakeClock = () => { let t = Date.now(); return { now: () => t, sleep: asyn
  * answers each LIST (list 0 or 1); by default the real admissionQuietInbox over the fixture's scratch store.
  */
 async function quiet(f: Fixture, orgs: string[], between: () => Promise<unknown> = async () => {},
-  inbox?: (org: string, list: number) => Promise<number>, beforeRead3: () => Promise<unknown> = async () => {}) {
+  inbox?: (org: string, list: number) => Promise<number>, beforeRead3: () => Promise<unknown> = async () => {}, stop: number = stopAt()) {
   let reads = 0, lists = 0;
-  const out = await admissionQuietMain(["--dry-run", "--bucket", "test-locker-bucket", "--region", "us-east-1", "--stop-at-ms", String(stopAt()),
+  const out = await admissionQuietMain(["--dry-run", "--bucket", "test-locker-bucket", "--region", "us-east-1", "--stop-at-ms", String(stop),
     "--quiet-seconds", "300", "--statement-timeout-ms", "60000", ...orgs.flatMap((o) => ["--org", o])], JSON.stringify({ dbUrl: "postgresql://unused" }),
   { ...fakeClock(), connect: async () => { ++reads; if (reads === 2) await between(); if (reads === 3) await beforeRead3(); return f.sql; },
     inbox: async (_args, org) => { const list = Math.floor(lists++ / orgs.length); return inbox ? inbox(org, list) : admissionQuietInbox(f.store, org); } });
@@ -423,4 +423,48 @@ test("backlogOpsRun end to end: an idle org under a generic readback is refused;
     for (const r of results) expect(r.receipt).not.toContain(value);
     for (const l of lines.filter((l) => !l.startsWith("::add-mask::"))) expect(l).not.toContain(value);
   }
+});
+
+// ---- marker-stop.ts: why a later stop_at is NOT safe (Skip's review of the marker-stop core) ----
+// A stop_at later than the real enforcement time relaxes both cutoffs (L30-48): it is at most a common observation
+// boundary, never a proof of enforcement. These tests pin the relaxation so no caller can rely on the opposite.
+
+/** A batch of `org` with its outbox row and stage intent, all at `ageS` seconds before now (claimed and committed). */
+async function trace(f: Fixture, org: string, id: string, claimedAgoS: number, committedAgoS: number) {
+  await f.batch(org, id, claimedAgoS, committedAgoS);
+  await f.outbox(org, id); await f.stage(org, id); await f.attempt(org, id);
+  await f.raw("UPDATE sessions.ingest_buffer_outbox SET created_at = now() - make_interval(secs => $1::int) WHERE batch_id = $2", [committedAgoS, id]);
+  await f.raw("UPDATE sessions.ingest_stage_intents SET created_at = now() - make_interval(secs => $1::int) WHERE batch_id = $2", [committedAgoS, id]);
+}
+const LATER_S = 600; // a later boundary: 10 min ago, against the real stop 1 h ago
+
+test("counterexample 1: a claim between the real stop and a later stop_at reads as pre-stop and passes", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  await trace(f, ORG, "after-real-stop", 1800, 1800); // claimed and committed 30 min ago: after the real stop
+  const real = await quiet(f, [ORG]);
+  expect([real.code, real.s.org_results.org_1.reason]).toEqual([1, "claim_after_stop"]);
+  const later = await quiet(f, [ORG], undefined, undefined, undefined, Date.now() - LATER_S * 1000);
+  expect([later.code, later.s.verdict]).toEqual([0, "pass"]);
+});
+
+test("counterexample 2: a pre-stop batch committing between the two settle deadlines passes under the later stop_at", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  await trace(f, ORG, "late-finisher", 2 * H, LATER_S - 30); // claimed 2 h ago, committed 30 s after the later boundary
+  const real = await quiet(f, [ORG]);
+  expect([real.code, real.s.org_results.org_1.reason]).toEqual([1, "finisher_late"]);
+  const later = await quiet(f, [ORG], undefined, undefined, undefined, Date.now() - LATER_S * 1000);
+  expect([later.code, later.s.verdict, later.s.org_results.org_1.inflight_finishers]).toEqual([0, "pass", 1]);
+});
+
+test("staggered two-org scope: the shared max hides an org's post-enforcement claim; only its own time catches it", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  // ORG was stopped 1 h ago, OTHER_ORG only 10 min ago; ORG has a claim 30 min ago, after its own stop.
+  await trace(f, ORG, "staggered", 1800, 1800);
+  const shared = await quiet(f, [ORG, OTHER_ORG], undefined, undefined, undefined, Date.now() - LATER_S * 1000);
+  expect([shared.code, shared.s.verdict]).toEqual([0, "pass"]);
+  const own = await quiet(f, [ORG]);
+  expect([own.code, own.s.org_results.org_1.reason]).toEqual([1, "claim_after_stop"]);
 });

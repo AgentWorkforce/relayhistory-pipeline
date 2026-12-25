@@ -5,7 +5,7 @@ import { objectKey, type ObjectStore } from "../../shared/vendor.ts";
 import { orgMarkerDoc } from "../fence-authority-marker.ts";
 import { fenceAuthorityKey, orgFenceAuthorityKey } from "../ledger-s3.ts";
 import { httpAdmissionStoppedByMarker } from "../http-admission-stop.ts";
-import { checkMarkerStopHeld, MARKER_STOP_FUTURE_SKEW_MS, MARKER_STOP_MAX_BYTES, markerStopAt, readMarkerForStop,
+import { checkMarkerStopHeld, MARKER_STOP_FUTURE_SKEW_MS, MARKER_STOP_MAX_BYTES, markerStopBoundary, readMarkerForStop,
   type LiveMarkerStop, type MarkerRead } from "../marker-stop.ts";
 import { readLiveStop } from "../admission-stop.ts";
 import { scratchStore } from "./support.ts";
@@ -66,41 +66,42 @@ describe("readMarkerForStop: the Worker's own read, plus the S3 identity", () =>
   });
 });
 
-describe("markerStopAt", () => {
+describe("markerStopBoundary", () => {
   const scope = [A, B];
   const both = (a = m(), b = m()) => new Map<string, MarkerRead>([[A, a], [B, b]]);
 
-  test("the latest of deployment createdOn, every marker's lastModified and writtenAtMs", () => {
-    expect(markerStopAt(LIVE, both(), scope, NOW)).toBe(CREATED);
-    expect(markerStopAt(LIVE, both(m({ lastModifiedMs: CREATED + 7000 })), scope, NOW)).toBe(CREATED + 7000);
-    expect(markerStopAt(LIVE, both(m(), m({ writtenAtMs: CREATED + 9000, lastModifiedMs: CREATED + 8000 })), scope, NOW)).toBe(CREATED + 9000);
+  test("boundary = the latest evidence time over the scope; per-org evidence kept separately, in scope order", () => {
+    expect(markerStopBoundary(LIVE, both(), scope, NOW)).toEqual({ boundaryMs: CREATED, orgEvidenceMs: [CREATED, CREATED] });
+    expect(markerStopBoundary(LIVE, both(m({ lastModifiedMs: CREATED + 7000 })), scope, NOW)).toEqual({ boundaryMs: CREATED + 7000, orgEvidenceMs: [CREATED + 7000, CREATED] });
+    expect(markerStopBoundary(LIVE, both(m(), m({ writtenAtMs: CREATED + 9000, lastModifiedMs: CREATED + 8000 })), scope, NOW))
+      .toEqual({ boundaryMs: CREATED + 9000, orgEvidenceMs: [CREATED, CREATED + 9000] });
   });
 
   test("the flag must be exactly \"true\" on the live version", () => {
-    for (const f of [null, "", "false", "TRUE", "true "]) expect(code(() => markerStopAt({ ...LIVE, stoppedByMarker: f }, both(), scope, NOW))).toBe("backlog_ops_marker_stop_flag");
+    for (const f of [null, "", "false", "TRUE", "true "]) expect(code(() => markerStopBoundary({ ...LIVE, stoppedByMarker: f }, both(), scope, NOW))).toBe("backlog_ops_marker_stop_flag");
   });
 
   test("the deployment's createdOn must be present, well formed and not in the future", () => {
-    for (const c of [null, "", "yesterday", "2026-12-24"]) expect(code(() => markerStopAt({ ...LIVE, createdOn: c }, both(), scope, NOW))).toBe("backlog_ops_marker_stop_created");
+    for (const c of [null, "", "yesterday", "2026-12-24"]) expect(code(() => markerStopBoundary({ ...LIVE, createdOn: c }, both(), scope, NOW))).toBe("backlog_ops_marker_stop_created");
     const future = new Date(NOW + MARKER_STOP_FUTURE_SKEW_MS + 1).toISOString();
-    expect(code(() => markerStopAt({ ...LIVE, createdOn: future }, both(), scope, NOW))).toBe("backlog_ops_marker_stop_created");
+    expect(code(() => markerStopBoundary({ ...LIVE, createdOn: future }, both(), scope, NOW))).toBe("backlog_ops_marker_stop_created");
   });
 
   test("the reads must cover the scope exactly", () => {
-    expect(code(() => markerStopAt(LIVE, both(), [], NOW))).toBe("backlog_ops_marker_stop_scope");
-    expect(code(() => markerStopAt(LIVE, both(), [A, A], NOW))).toBe("backlog_ops_marker_stop_scope");
-    expect(code(() => markerStopAt(LIVE, new Map([[A, m()]]), scope, NOW))).toBe("backlog_ops_marker_stop_scope");
-    expect(code(() => markerStopAt(LIVE, both(), [A], NOW))).toBe("backlog_ops_marker_stop_scope");
+    expect(code(() => markerStopBoundary(LIVE, both(), [], NOW))).toBe("backlog_ops_marker_stop_scope");
+    expect(code(() => markerStopBoundary(LIVE, both(), [A, A], NOW))).toBe("backlog_ops_marker_stop_scope");
+    expect(code(() => markerStopBoundary(LIVE, new Map([[A, m()]]), scope, NOW))).toBe("backlog_ops_marker_stop_scope");
+    expect(code(() => markerStopBoundary(LIVE, both(), [A], NOW))).toBe("backlog_ops_marker_stop_scope");
   });
 
   test("an absent or invalid marker refuses: the Worker would admit that org", () => {
-    expect(code(() => markerStopAt(LIVE, both({ present: false }), scope, NOW))).toBe("backlog_ops_marker_stop_marker");
-    expect(code(() => markerStopAt(LIVE, both(m({ valid: false, writtenAtMs: null })), scope, NOW))).toBe("backlog_ops_marker_stop_marker");
+    expect(code(() => markerStopBoundary(LIVE, both({ present: false }), scope, NOW))).toBe("backlog_ops_marker_stop_marker");
+    expect(code(() => markerStopBoundary(LIVE, both(m({ valid: false, writtenAtMs: null })), scope, NOW))).toBe("backlog_ops_marker_stop_marker");
   });
 
   test("a marker time in the future refuses", () => {
-    expect(code(() => markerStopAt(LIVE, both(m({ lastModifiedMs: NOW + MARKER_STOP_FUTURE_SKEW_MS + 1 })), scope, NOW))).toBe("backlog_ops_marker_stop_future");
-    expect(code(() => markerStopAt(LIVE, both(m({ writtenAtMs: NOW + MARKER_STOP_FUTURE_SKEW_MS + 1 })), scope, NOW))).toBe("backlog_ops_marker_stop_future");
+    expect(code(() => markerStopBoundary(LIVE, both(m({ lastModifiedMs: NOW + MARKER_STOP_FUTURE_SKEW_MS + 1 })), scope, NOW))).toBe("backlog_ops_marker_stop_future");
+    expect(code(() => markerStopBoundary(LIVE, both(m({ writtenAtMs: NOW + MARKER_STOP_FUTURE_SKEW_MS + 1 })), scope, NOW))).toBe("backlog_ops_marker_stop_future");
   });
 });
 
