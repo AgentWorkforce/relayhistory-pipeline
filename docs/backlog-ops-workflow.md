@@ -1034,8 +1034,10 @@ failure as well, so no top-level field of a refused receipt reads as a pass. As 
 that can refuse (dispatch, scope, targets), the run writes a
 failing placeholder receipt (`refused: backlog_ops_marker_quiet_incomplete`), replaced only by the final one after POST;
 a receipt already in the upload path is overwritten with a failing one (`backlog_ops_receipt_exists`) before the run
-refuses. So a PRE refusal, an exception or a leftover file can only ever be published as a failure. (The job also runs
-on a fresh GitHub-hosted runner whose `runner.temp` belongs to the job.)
+refuses. So, once that placeholder write has succeeded, a PRE refusal, an exception or a leftover file can only ever be
+published as a failure. Qualification: if the placeholder write or rename itself fails, a prior file can remain intact
+(the run fails, but the always-run upload could still publish that file); only workflow-level isolation covers that
+case: the job runs on a fresh GitHub-hosted runner whose `runner.temp` belongs to the job.
 
 A deploy attempt's end is the later of its `updated_at` and the `completed_at` of every one of its jobs (all jobs must be
 completed). The run object carries no completion time of its own: it is updated when it moves to `completed`, and each

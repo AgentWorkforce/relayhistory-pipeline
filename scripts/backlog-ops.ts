@@ -488,6 +488,10 @@ export async function backlogOpsRun(
  * otherwise), written before any validation that can refuse. Only the final receipt after POST replaces it. Its fields
  * are fixed or shape-checked here (an invalid sha or run id is recorded as a placeholder), never other input. Returns
  * whether a file was already present (the run then refuses backlog_ops_receipt_exists). No RUNNER_TEMP: no upload path.
+ * QUALIFICATION: this holds only once the placeholder write succeeds. If the write or the rename fails (a full disk, a
+ * permission error), the prior file can remain intact; the run then fails (the error propagates, nothing else runs),
+ * but an always-run upload could still publish that prior file. Workflow-level isolation (a fresh GitHub-hosted runner
+ * per job, runner.temp owned by the job) is what covers that case, not this function.
  */
 export function markerQuietClaimUploadPath(env: Record<string, string | undefined>): boolean {
   const temp = env.RUNNER_TEMP ?? "";
