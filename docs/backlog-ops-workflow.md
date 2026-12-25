@@ -1030,8 +1030,11 @@ the tool's output is printed or written before POST.
 
 A refused POST rewrites the receipt's published summary to `verdict: "fail"` with the refusal code; the tool's own
 summary is kept only nested under `subordinate_tool_summary`, as diagnostic evidence. The receipt artifact is uploaded on
-failure as well, so no top-level field of a refused receipt reads as a pass. A PRE refusal, or the tool itself failing
-to run, writes no receipt at all.
+failure as well, so no top-level field of a refused receipt reads as a pass. Before any credential the run writes a
+failing placeholder receipt (`refused: backlog_ops_marker_quiet_incomplete`), replaced only by the final one after POST;
+a receipt already in the upload path is overwritten with a failing one (`backlog_ops_receipt_exists`) before the run
+refuses. So a PRE refusal, an exception or a leftover file can only ever be published as a failure. (The job also runs
+on a fresh GitHub-hosted runner whose `runner.temp` belongs to the job.)
 
 A deploy attempt's end is the later of its `updated_at` and the `completed_at` of every one of its jobs (all jobs must be
 completed). The run object carries no completion time of its own: it is updated when it moves to `completed`, and each

@@ -516,10 +516,12 @@ test("backlogOpsRun admission-quiet-marker-dry: PRE refusals spawn nothing; over
   const temps: string[] = [];
   let deployEnds: number[] = [];
   const runOnce = async (o: { flag?: string | null; deployEnd?: number; orgs?: string; duringTool?: () => Promise<unknown> | unknown; toolThrows?: boolean;
-    cloudflareAfterTool?: typeof fetch } = {}) => {
+    cloudflareAfterTool?: typeof fetch; preseed?: string } = {}) => {
     deployEnds = [o.deployEnd ?? now - 3 * 86_400_000];
     let toolDone = false;
     const temp = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "marker-quiet-")); temps.push(temp);
+    // A prior passing receipt already in the upload path (as if left by something earlier in the job).
+    if (o.preseed !== undefined) { mkdirSync(join(temp, "backlog-ops-out"), { recursive: true }); writeFileSync(join(temp, "backlog-ops-out", "backlog-ops-receipt.json"), o.preseed); }
     const env: Record<string, string> = {
       BACKLOG_OPS_MODE: "admission-quiet-marker-dry", BACKLOG_OPS_SHA: sha, BACKLOG_OPS_QUIET_SECONDS: "300",
       BACKLOG_OPS_ORGS: o.orgs ?? `${OTHER_ORG},${ORG}`, GITHUB_SHA: sha, GITHUB_RUN_ID: "78", RUNNER_TEMP: temp, PATH: "/usr/bin",
@@ -566,16 +568,26 @@ test("backlogOpsRun admission-quiet-marker-dry: PRE refusals spawn nothing; over
     r.push(await runOnce({ duringTool: () => { deployEnds = [...deployEnds, Date.now()]; } })); // 6 a deploy rerun during the tool
     r.push(await runOnce({ cloudflareAfterTool: (async () => { throw new Error("network down"); }) as unknown as typeof fetch })); // 7 POST read fails
     r.push(await runOnce({ toolThrows: true }));                                // 8 the tool itself throws
+    const priorPass = r[0]!.receipt;
+    r.push(await runOnce({ preseed: priorPass, flag: null }));                  // 9 a prior pass present, PRE would refuse
+    r.push(await runOnce({ preseed: priorPass, toolThrows: true }));            // 10 a prior pass present, the tool would fail
   } finally {
     Object.assign(console, { log: saved.log, error: saved.error, warn: saved.warn, info: saved.info });
     process.stdout.write = saved.write; process.stderr.write = saved.ewrite;
     for (const t of temps) rmSync(t, { recursive: true, force: true });
   }
   expect(r.map((x) => x.result)).toEqual([{ c: 0 }, { c: 0 }, { refused: "backlog_ops_marker_stop_flag" }, { refused: "backlog_ops_marker_stop_marker" }, { c: 1 },
-    { refused: "backlog_ops_marker_runs_overlap_pre" }, { c: 1 }, { c: 1 }, { refused: "?" }]);
-  // No receipt file of any kind after a PRE refusal or an exception: nothing stale for the failure upload to publish.
-  for (const i of [2, 3, 5, 8]) expect([r[i]!.receipt, r[i]!.outFiles, r[i]!.printed]).toEqual(["", [], []]);
-  for (const i of [2, 3, 5]) expect(r[i]!.spawned).toBeNull();
+    { refused: "backlog_ops_marker_runs_overlap_pre" }, { c: 1 }, { c: 1 }, { refused: "?" }, { refused: "backlog_ops_receipt_exists" }, { refused: "backlog_ops_receipt_exists" }]);
+  // The upload path (if: always()) only ever holds a FAILING receipt after a PRE refusal, an exception, or a prior file:
+  // the placeholder written before any credential, or the prior file overwritten. Never a pass, and no receipt line.
+  for (const [i, code] of [[2, "backlog_ops_marker_quiet_incomplete"], [3, "backlog_ops_marker_quiet_incomplete"], [5, "backlog_ops_marker_quiet_incomplete"],
+    [8, "backlog_ops_marker_quiet_incomplete"], [9, "backlog_ops_receipt_exists"], [10, "backlog_ops_receipt_exists"]] as const) {
+    const f = JSON.parse(r[i]!.receipt);
+    expect([r[i]!.outFiles, r[i]!.printed, f.mode, f.gate, f.exitCode, f.summary.verdict, f.summary.refused, "marker_stop" in f])
+      .toEqual([["backlog-ops-receipt.json"], [], "admission-quiet-marker-dry", "marker_quiet_observation", 1, "fail", code, false]);
+    expect(r[i]!.receipt).not.toContain('"pass"');
+  }
+  for (const i of [2, 3, 5, 9, 10]) expect(r[i]!.spawned).toBeNull();
   // Marker drift (4), deploy drift (6) and a failed POST read (7): the serialized artifact AND the printed line fail at
   // the top; the tool's pass survives only nested under subordinate_tool_summary.
   for (const [i, code] of [[4, "backlog_ops_marker_stop_changed"], [6, "backlog_ops_marker_runs_changed"], [7, "backlog_ops_stop_live_read"]] as const) {

@@ -446,7 +446,15 @@ export async function backlogOpsRun(
   const boundQuiet = backlogOpsMarkerQuiet(env, d, stop, undefined, clock());
   const nhpId = nhp?.id ?? BACKLOG_OPS_NO_HEAD_PARITY_NONE;
   const paths = backlogOpsPaths(env);
-  if (existsSync(paths.receipt)) refuse("backlog_ops_receipt_exists");
+  // admission-quiet-marker-dry: the receipt artifact is uploaded on failure too (if: always()), so this mode never leaves
+  // a file that could read as a pass. A receipt already present (it cannot be this run's) is overwritten with a failing
+  // one before the refusal; otherwise a failing placeholder is written now, before any credential, and replaced only by
+  // the final receipt after POST. A PRE refusal or an exception therefore leaves a failing receipt, never a stale pass.
+  if (existsSync(paths.receipt)) {
+    if (markerQuiet) writePrivate(paths.receipt, markerQuietFailing(d, env.GITHUB_RUN_ID!, scope.id, ledger, nhpId, "backlog_ops_receipt_exists"));
+    refuse("backlog_ops_receipt_exists");
+  }
+  if (markerQuiet) writePrivate(paths.receipt, markerQuietFailing(d, env.GITHUB_RUN_ID!, scope.id, ledger, nhpId, "backlog_ops_marker_quiet_incomplete"));
   // Credentials from here on: the database URL (backfill, export, presence) and the role session.
   const dbUrl = spec.needsDb ? toolDbUrl(env.SUPABASE_MIGRATION_OWNER_URL) : null;
   const aws = await assumeRole(env, backlogOpsRole(d, t), t.region, backlogOpsSessionName(d.mode, env.GITHUB_RUN_ID!), deps.fetcher);
@@ -472,6 +480,11 @@ export async function backlogOpsRun(
   writePrivate(paths.receipt, receipt);
   console.log("backlog_ops_receipt " + JSON.stringify(receipt));
   return receipt.exitCode === 0 && code === 0 ? 0 : 1;
+}
+
+/** A failing admission-quiet-marker-dry receipt (no tool result): verdict fail with a fixed refusal code, exit 1. */
+function markerQuietFailing(d: ReturnType<typeof backlogOpsDispatch>, run: string, scopeId: string, ledger: string, nhpId: string, code: string) {
+  return backlogOpsReceipt(d, run, 1, JSON.stringify({ verdict: "fail", gate: "marker_quiet_observation", refused: code }), scopeId, ledger, nhpId);
 }
 
 /**
