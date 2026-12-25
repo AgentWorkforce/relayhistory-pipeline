@@ -14,8 +14,17 @@
  *              nothing and are skipped.
  *   Attempts   for a deploy run, EVERY attempt 1..run_attempt is read (`.../runs/<id>/attempts/<n>`): a rerun of an old
  *              run is its own attempt with its own times. Each attempt must be `completed` with a parseable
- *              run_started_at and updated_at (its end; an upper bound on the real end, so a later reading only makes
- *              overlap more likely); otherwise refuse (in flight or ambiguous).
+ *              run_started_at and updated_at; otherwise refuse (in flight or ambiguous).
+ *   End time   the attempt's end is max(updated_at, every job's completed_at) over ALL its jobs
+ *              (`.../runs/<id>/attempts/<n>/jobs`, complete listing; every job `completed` with a parseable completed_at,
+ *              else refuse). Basis: the workflow-run object has no completion field.
+ *                - updated_at changes when the run moves to `completed`, so it is at or after that moment; any later
+ *                  update only moves it later.
+ *                - A job's completed_at is GitHub's own recorded completion time for that job.
+ *              An attempt's work cannot outlast its last job, and its completion is recorded at or before updated_at, so
+ *              the max of both is at or after the real end. Reporting a later end than the real one can only make
+ *              overlap (and so the later PRE start) more likely, never less. This rests on GitHub's API behaviour as
+ *              described, not on a documented guarantee.
  *
  * The result, against the evidence boundary and the PRE observation time (both epoch ms):
  *   every deploy attempt must have ended strictly before preObservedMs - PAD, or refuse (deploy_overlap_pre);
@@ -85,9 +94,19 @@ export async function readDeployAttempts(get: Get, repository: string): Promise<
       const a = await get(`/repos/${repository}/actions/runs/${d.id}/attempts/${n}`);
       if (String(a?.id) !== d.id || a?.run_attempt !== n) refuse("backlog_ops_marker_runs_ambiguous");
       if (a.status !== "completed") refuse("backlog_ops_marker_runs_in_flight");
-      const startedMs = time(a.run_started_at), endedMs = time(a.updated_at);
-      if (startedMs === null || endedMs === null || endedMs < startedMs) refuse("backlog_ops_marker_runs_ambiguous");
-      attempts.push({ runId: d.id, attempt: n, startedMs: startedMs!, endedMs: endedMs! });
+      const startedMs = time(a.run_started_at), updatedMs = time(a.updated_at);
+      if (startedMs === null || updatedMs === null || updatedMs < startedMs) refuse("backlog_ops_marker_runs_ambiguous");
+      const jobs = await get(`/repos/${repository}/actions/runs/${d.id}/attempts/${n}/jobs?per_page=100`);
+      const list = jobs?.jobs;
+      if (!Array.isArray(list) || typeof jobs.total_count !== "number" || jobs.total_count !== list.length) refuse("backlog_ops_marker_runs_jobs");
+      let endedMs = updatedMs!;
+      for (const j of list as Array<Record<string, unknown>>) {
+        if (j?.status !== "completed") refuse("backlog_ops_marker_runs_in_flight");
+        const done = time(j.completed_at);
+        if (done === null) refuse("backlog_ops_marker_runs_jobs");
+        endedMs = Math.max(endedMs, done!);
+      }
+      attempts.push({ runId: d.id, attempt: n, startedMs: startedMs!, endedMs });
     }
   }
   return { totalCount: total!, attempts };

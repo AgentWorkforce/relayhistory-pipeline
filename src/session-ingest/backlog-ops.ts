@@ -927,8 +927,11 @@ export function backlogOpsWithStopInForce(r: BacklogOpsReceipt, refusal: string 
  *   enforcement_timing "unproven"   boundary_ms and org_evidence are evidence times, never when the stop took effect;
  *   continuity "endpoints_only"     marker identity at PRE and POST, not continuity between them (B1 E12);
  *   visibility "deploy_workflow_only"  only deploy-private-ingest-worker runs are seen (marker-stop-runs.ts).
- * held false (with refused, a fixed code) makes the run fail whatever the tool reported; null evidence means PRE refused
- * before the tool ran (no receipt is then written at all: see scripts/backlog-ops.ts).
+ * held false (with refused, a fixed code) makes the run fail whatever the tool reported, and the published summary
+ * itself fails: summary becomes { verdict "fail", gate, refused, subordinate_tool_summary }, the tool's own summary kept
+ * only nested under subordinate_tool_summary as diagnostic evidence (the receipt artifact is uploaded on failure too,
+ * so no top-level field of a refused receipt may read as a pass). A PRE refusal writes no receipt at all
+ * (scripts/backlog-ops.ts).
  */
 export interface BacklogOpsMarkerStop {
   enforcement_timing: "unproven"; continuity: "endpoints_only"; visibility: "deploy_workflow_only";
@@ -942,7 +945,9 @@ export function backlogOpsWithMarkerStop(r: BacklogOpsReceipt, e: { boundaryMs: 
   const nums = [e.boundaryMs, e.quietStopAtMs, e.deployRunsSeen, ...e.orgEvidenceMs];
   if (!nums.every((n) => Number.isSafeInteger(n) && n >= 0) || e.quietStopAtMs < e.boundaryMs || e.orgEvidenceMs.length < 1) refuse("backlog_ops_marker_stop_shape");
   const org_evidence = Object.fromEntries(e.orgEvidenceMs.map((ms, i) => [`org_${i + 1}`, ms]));
-  return { ...r, marker_stop: { enforcement_timing: "unproven", continuity: "endpoints_only", visibility: "deploy_workflow_only",
+  const summary = refusal === null ? r.summary
+    : { verdict: "fail", gate: BACKLOG_OPS_MARKER_QUIET_GATE, refused: refusal, subordinate_tool_summary: r.summary };
+  return { ...r, summary, marker_stop: { enforcement_timing: "unproven", continuity: "endpoints_only", visibility: "deploy_workflow_only",
     boundary_ms: e.boundaryMs, quiet_stop_at_ms: e.quietStopAtMs, overlap: e.overlap, deploy_runs_seen: e.deployRunsSeen, org_evidence,
     held: refusal === null, ...(refusal === null ? {} : { refused: refusal }) },
   exitCode: refusal === null ? r.exitCode : (r.exitCode || 1) };

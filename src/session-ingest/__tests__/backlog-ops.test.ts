@@ -2702,6 +2702,9 @@ test("admission-quiet-marker-dry receipt: its own gate, unproven enforcement, en
   expect(countsOnly(held.marker_stop)).toEqual(held.marker_stop);
   const failed = backlogOpsWithMarkerStop(r, e, "backlog_ops_marker_stop_changed");
   expect([failed.exitCode, failed.marker_stop!.held, failed.marker_stop!.refused]).toEqual([1, false, "backlog_ops_marker_stop_changed"]);
+  // The published summary fails; the tool's pass survives only nested as subordinate diagnostic evidence.
+  expect(failed.summary).toEqual({ verdict: "fail", gate: BACKLOG_OPS_MARKER_QUIET_GATE, refused: "backlog_ops_marker_stop_changed", subordinate_tool_summary: r.summary });
+  expect(held.summary).toEqual(r.summary);
   expect(backlogOpsWithMarkerStop(r, e, "Error: host x").marker_stop!.refused).toBe("backlog_ops_marker_stop_failed");
   expect(codeSync(() => backlogOpsWithMarkerStop(r, { ...e, quietStopAtMs: 999 }, null))).toBe("backlog_ops_marker_stop_shape");
   expect(codeSync(() => backlogOpsWithMarkerStop(backlogOpsReceipt(backlogOpsDispatch(dispatchEnv("admission-quiet-dry")), "9", 0, "{}"), e, null))).toBe("backlog_ops_marker_stop_unexpected");

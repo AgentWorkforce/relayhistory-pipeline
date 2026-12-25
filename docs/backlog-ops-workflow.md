@@ -1028,6 +1028,16 @@ POST repeats the reads. The run fails, whatever the tool reported, unless the de
 marker's VersionId, eTag, `lastModified` and `writtenAtMs`, and the set of deploy attempts are all unchanged. Nothing of
 the tool's output is printed or written before POST.
 
+A refused POST rewrites the receipt's published summary to `verdict: "fail"` with the refusal code; the tool's own
+summary is kept only nested under `subordinate_tool_summary`, as diagnostic evidence. The receipt artifact is uploaded on
+failure as well, so no top-level field of a refused receipt reads as a pass. A PRE refusal, or the tool itself failing
+to run, writes no receipt at all.
+
+A deploy attempt's end is the later of its `updated_at` and the `completed_at` of every one of its jobs (all jobs must be
+completed). The run object carries no completion time of its own: it is updated when it moves to `completed`, and each
+job records its own completion, so the later of the two is at or after the real end. A later reported end only makes an
+overlap, and so the later PRE start, more likely. That rests on GitHub's API behaviour, not a documented guarantee.
+
 ## Session presence (presence-dry)
 
 **Purpose.** Support diagnosis of ONE session whose dashboard shows "No conversation recorded yet": it counts how

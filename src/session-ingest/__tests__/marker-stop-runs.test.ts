@@ -7,7 +7,7 @@ const REPO = "o/r", SHA = "a".repeat(40);
 const BOUNDARY = Date.parse("2026-12-24T10:00:00Z"), PRE = BOUNDARY + 3_600_000;
 const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/u, "Z");
 
-interface Att { start: number; end: number; status?: string }
+interface Att { start: number; end: number; status?: string; jobEnd?: number; jobStatus?: string; jobs?: unknown }
 interface Run { id: number; title?: string; attempts?: Att[] }
 /** A deploy whose attempts all ended long before the boundary. */
 const oldDeploy = (id: number): Run => ({ id, attempts: [{ start: BOUNDARY - 90_000_000 - id * 1000, end: BOUNDARY - 89_000_000 - id * 1000 }] });
@@ -25,6 +25,13 @@ function github(runs: Run[], o: { totalOverride?: number; driftOnPage?: number; 
       if (o.duplicateOnPage === n) rows = [...rows.slice(0, -1), runs[0]!];
       const total = o.driftOnPage === n ? runs.length + 1 : o.totalOverride ?? runs.length;
       return { total_count: total, workflow_runs: rows.map((r) => ({ id: r.id, display_title: r.title ?? `private-ingest deploy ${SHA}`, run_attempt: r.attempts?.length ?? 1 })) };
+    }
+    const jm = /\/runs\/(\d+)\/attempts\/(\d+)\/jobs\?per_page=100$/u.exec(path);
+    if (jm) {
+      const run = runs.find((r) => r.id === Number(jm[1]))!, a = run.attempts![Number(jm[2]) - 1]!;
+      if (a.jobs !== undefined) return a.jobs;
+      return { total_count: 2, jobs: [{ status: "completed", completed_at: iso(a.end - 5000) },
+        { status: a.jobStatus ?? "completed", completed_at: iso(a.jobEnd ?? a.end) }] };
     }
     const m = /\/runs\/(\d+)\/attempts\/(\d+)$/u.exec(path);
     if (m) {
@@ -121,6 +128,20 @@ describe("attempts and overlap", () => {
 
   test("PRE before the boundary refuses", async () => {
     expect(await code(() => markerQuietStopAt({ totalCount: 0, attempts: [] }, BOUNDARY, BOUNDARY - 1))).toBe("backlog_ops_marker_runs_times");
+  });
+});
+
+describe("end time: max(updated_at, every job's completed_at)", () => {
+  test("a job completing after the attempt's updated_at moves the end later (and so into overlap)", async () => {
+    const runs = await readDeployAttempts(github([{ id: 11, attempts: [{ start: BOUNDARY - 60_000, end: BOUNDARY - 30_000, jobEnd: BOUNDARY + 2000 }] }]).get, REPO);
+    expect(runs.attempts[0]!.endedMs).toBe(BOUNDARY + 2000);
+    expect(markerQuietStopAt(runs, BOUNDARY, PRE).overlap).toBe(true);
+  });
+  test("a job not completed refuses; a job without completed_at or an incomplete jobs listing refuses", async () => {
+    expect(await code(() => readDeployAttempts(github([{ id: 12, attempts: [{ start: 1e12, end: 1e12 + 1000, jobStatus: "in_progress" }] }]).get, REPO)))
+      .toBe("backlog_ops_marker_runs_in_flight");
+    for (const jobs of [{ total_count: 1, jobs: [{ status: "completed" }] }, { total_count: 3, jobs: [{ status: "completed", completed_at: iso(1e12) }] }, { jobs: [] }, null])
+      expect(await code(() => readDeployAttempts(github([{ id: 13, attempts: [{ start: 1e12, end: 1e12 + 1000, jobs }] }]).get, REPO))).toBe("backlog_ops_marker_runs_jobs");
   });
 });
 

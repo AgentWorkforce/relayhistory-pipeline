@@ -490,11 +490,14 @@ test("backlogOpsRun admission-quiet-marker-dry: PRE refusals spawn nothing; over
       flag === null ? [] : [{ name: "INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER", type: "plain_text", text: flag }] } } }));
   }) as unknown as typeof fetch;
   const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/u, "Z");
-  /** The deploy workflow's history: one deploy whose single attempt ended at `deployEnd`, and a plan. */
-  const github = (deployEnd: number) => async (path: string) => {
+  /** The deploy workflow's history: one deploy whose attempts ended at `ends()` (read on every call), and a plan. */
+  const github = (ends: () => number[]) => async (path: string) => {
+    const e = ends();
     if (path.includes("/workflows/")) return { total_count: 2, workflow_runs: [{ id: 501, display_title: `private-ingest plan ${"5".repeat(40)}`, run_attempt: 1 },
-      { id: 500, display_title: `private-ingest deploy ${"5".repeat(40)}`, run_attempt: 1 }] };
-    return { id: 500, run_attempt: 1, status: "completed", run_started_at: iso(deployEnd - 120_000), updated_at: iso(deployEnd) };
+      { id: 500, display_title: `private-ingest deploy ${"5".repeat(40)}`, run_attempt: e.length }] };
+    const n = Number(/\/attempts\/(\d+)/u.exec(path)![1]), end = e[n - 1]!;
+    if (path.includes("/jobs")) return { total_count: 1, jobs: [{ status: "completed", completed_at: iso(end) }] };
+    return { id: 500, run_attempt: n, status: "completed", run_started_at: iso(end - 120_000), updated_at: iso(end) };
   };
   // Markers in a scratch store, read through a wrapper that reports an S3 VersionId and lastModified (the fs store has neither).
   const versions = new Map<string, string>();
@@ -511,7 +514,11 @@ test("backlogOpsRun admission-quiet-marker-dry: PRE refusals spawn nothing; over
   const saved = { log: console.log, error: console.error, warn: console.warn, info: console.info, write: process.stdout.write, ewrite: process.stderr.write };
   const capture = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
   const temps: string[] = [];
-  const runOnce = async (o: { flag?: string | null; deployEnd?: number; orgs?: string; duringTool?: () => Promise<unknown> | unknown } = {}) => {
+  let deployEnds: number[] = [];
+  const runOnce = async (o: { flag?: string | null; deployEnd?: number; orgs?: string; duringTool?: () => Promise<unknown> | unknown; toolThrows?: boolean;
+    cloudflareAfterTool?: typeof fetch } = {}) => {
+    deployEnds = [o.deployEnd ?? now - 3 * 86_400_000];
+    let toolDone = false;
     const temp = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "marker-quiet-")); temps.push(temp);
     const env: Record<string, string> = {
       BACKLOG_OPS_MODE: "admission-quiet-marker-dry", BACKLOG_OPS_SHA: sha, BACKLOG_OPS_QUIET_SECONDS: "300",
@@ -530,15 +537,19 @@ test("backlogOpsRun admission-quiet-marker-dry: PRE refusals spawn nothing; over
       spawned = c;
       const out = await admissionQuietMain(c.args.slice(1), c.input ?? "", { connect: async () => f.sql, inbox: async () => 0, ...fakeClock() });
       await o.duringTool?.();
+      if (o.toolThrows) throw new Error("tool crashed");
+      toolDone = true;
       linesAtSpawnEnd = lines.length;
       // The real runner pipes the child's stdout into memory (runChild): nothing is printed here.
       return { code: out.code, stdout: out.line + "\n" };
     };
-    const result = await backlogOpsRun(env, { fetcher, cloudflare: cloudflare(o.flag === undefined ? "true" : o.flag), github: github(o.deployEnd ?? now - 3 * 86_400_000),
-      runChild: inProcess, markerStore }).then((c) => ({ c }), (e) => ({ refused: (e as { code?: string }).code ?? "?" }));
-    let receipt = "";
-    try { receipt = readFileSync(join(temp, "backlog-ops-out", readdirSync(join(temp, "backlog-ops-out"))[0]!), "utf8"); } catch { /* refused before a receipt */ }
-    return { result, receipt, spawned: spawned as ChildSpec | null, linesAtSpawnEnd, linesAtStart };
+    const cf = cloudflare(o.flag === undefined ? "true" : o.flag);
+    const cfSwitch = (async (url: string, init?: RequestInit) => (toolDone && o.cloudflareAfterTool ? o.cloudflareAfterTool : cf)(url, init)) as typeof fetch;
+    const result = await backlogOpsRun(env, { fetcher, cloudflare: cfSwitch, github: github(() => deployEnds), runChild: inProcess, markerStore }).then((c) => ({ c }), (e) => ({ refused: (e as { code?: string }).code ?? "?" }));
+    let receipt = "", outFiles: string[] = [];
+    try { outFiles = readdirSync(join(temp, "backlog-ops-out")); receipt = readFileSync(join(temp, "backlog-ops-out", outFiles[0]!), "utf8"); } catch { /* refused before a receipt */ }
+    const printed = lines.slice(linesAtStart).filter((l) => l.startsWith("backlog_ops_receipt "));
+    return { result, receipt, outFiles, printed, spawned: spawned as ChildSpec | null, linesAtSpawnEnd, linesAtStart };
   };
   console.log = capture; console.error = capture; console.warn = capture; console.info = capture;
   process.stdout.write = ((chunk: unknown) => { lines.push(String(chunk)); return true; }) as typeof process.stdout.write;
@@ -552,14 +563,29 @@ test("backlogOpsRun admission-quiet-marker-dry: PRE refusals spawn nothing; over
     r.push(await runOnce({ duringTool: () => versions.set(orgFenceAuthorityKey("96bulls", ORG), "v2") })); // 4 rewritten during the tool
     versions.clear();
     r.push(await runOnce({ deployEnd: Date.now() + 60_000 }));                  // 5 a deploy ending at/after PRE: refuses
+    r.push(await runOnce({ duringTool: () => { deployEnds = [...deployEnds, Date.now()]; } })); // 6 a deploy rerun during the tool
+    r.push(await runOnce({ cloudflareAfterTool: (async () => { throw new Error("network down"); }) as unknown as typeof fetch })); // 7 POST read fails
+    r.push(await runOnce({ toolThrows: true }));                                // 8 the tool itself throws
   } finally {
     Object.assign(console, { log: saved.log, error: saved.error, warn: saved.warn, info: saved.info });
     process.stdout.write = saved.write; process.stderr.write = saved.ewrite;
     for (const t of temps) rmSync(t, { recursive: true, force: true });
   }
   expect(r.map((x) => x.result)).toEqual([{ c: 0 }, { c: 0 }, { refused: "backlog_ops_marker_stop_flag" }, { refused: "backlog_ops_marker_stop_marker" }, { c: 1 },
-    { refused: "backlog_ops_marker_runs_overlap_pre" }]);
-  for (const i of [2, 3, 5]) expect([r[i]!.spawned, r[i]!.receipt]).toEqual([null, ""]);
+    { refused: "backlog_ops_marker_runs_overlap_pre" }, { c: 1 }, { c: 1 }, { refused: "?" }]);
+  // No receipt file of any kind after a PRE refusal or an exception: nothing stale for the failure upload to publish.
+  for (const i of [2, 3, 5, 8]) expect([r[i]!.receipt, r[i]!.outFiles, r[i]!.printed]).toEqual(["", [], []]);
+  for (const i of [2, 3, 5]) expect(r[i]!.spawned).toBeNull();
+  // Marker drift (4), deploy drift (6) and a failed POST read (7): the serialized artifact AND the printed line fail at
+  // the top; the tool's pass survives only nested under subordinate_tool_summary.
+  for (const [i, code] of [[4, "backlog_ops_marker_stop_changed"], [6, "backlog_ops_marker_runs_changed"], [7, "backlog_ops_stop_live_read"]] as const) {
+    const fromFile = JSON.parse(r[i]!.receipt), fromLog = JSON.parse(r[i]!.printed.at(-1)!.slice("backlog_ops_receipt ".length));
+    expect(fromLog).toEqual(fromFile);
+    expect([fromFile.exitCode, fromFile.summary.verdict, fromFile.summary.refused, fromFile.summary.subordinate_tool_summary.verdict, fromFile.marker_stop.held, fromFile.marker_stop.refused])
+      .toEqual([1, "fail", code, "pass", false, code]);
+    expect(Object.entries(fromFile).filter(([k, v]) => k !== "summary" && JSON.stringify(v).includes('"pass"'))).toEqual([]);
+    expect(r[i]!.outFiles.length).toBe(1);
+  }
   const ok = JSON.parse(r[0]!.receipt);
   expect([ok.mode, ok.exitCode, ok.gate, ok.summary.verdict, ok.summary.stop_at, "stop_deploy_run" in ok, "stop_in_force" in ok])
     .toEqual(["admission-quiet-marker-dry", 0, "marker_quiet_observation", "pass", lastMod, false, false]);
@@ -568,8 +594,7 @@ test("backlogOpsRun admission-quiet-marker-dry: PRE refusals spawn nothing; over
   expect(r[0]!.spawned!.args).toContain(String(lastMod));
   const ov = JSON.parse(r[1]!.receipt);
   expect([ov.marker_stop.overlap, ov.marker_stop.boundary_ms, ov.marker_stop.quiet_stop_at_ms > lastMod, ov.summary.stop_at]).toEqual([true, lastMod, true, ov.marker_stop.quiet_stop_at_ms]);
-  const changed = JSON.parse(r[4]!.receipt);
-  expect([changed.exitCode, changed.summary.verdict, changed.marker_stop.held, changed.marker_stop.refused]).toEqual([1, "pass", false, "backlog_ops_marker_stop_changed"]);
+
   // Nothing of the tool reached the log before POST: no line before the receipt carries its verdict or gate.
   for (const x of [r[0]!, r[4]!]) {
     expect(x.linesAtSpawnEnd).toBeGreaterThanOrEqual(x.linesAtStart);
