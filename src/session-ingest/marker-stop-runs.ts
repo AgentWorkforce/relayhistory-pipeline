@@ -16,8 +16,8 @@
  *              run is its own attempt with its own times. Each attempt must be `completed` with a parseable
  *              run_started_at and updated_at; otherwise refuse (in flight or ambiguous).
  *   End time   the attempt's end is max(updated_at, every job's completed_at) over ALL its jobs
- *              (`.../runs/<id>/attempts/<n>/jobs`, complete listing; every job `completed` with a parseable completed_at,
- *              else refuse). Basis: the workflow-run object has no completion field.
+ *              (`.../runs/<id>/attempts/<n>/jobs`: one page, 1-99 jobs, count matching the rows, distinct job ids, each
+ *              job of attempt n, `completed` with a parseable completed_at; else refuse). Basis: the workflow-run object has no completion field.
  *                - updated_at changes when the run moves to `completed`, so it is at or after that moment; any later
  *                  update only moves it later.
  *                - A job's completed_at is GitHub's own recorded completion time for that job.
@@ -98,9 +98,17 @@ export async function readDeployAttempts(get: Get, repository: string): Promise<
       if (startedMs === null || updatedMs === null || updatedMs < startedMs) refuse("backlog_ops_marker_runs_ambiguous");
       const jobs = await get(`/repos/${repository}/actions/runs/${d.id}/attempts/${n}/jobs?per_page=100`);
       const list = jobs?.jobs;
-      if (!Array.isArray(list) || typeof jobs.total_count !== "number" || jobs.total_count !== list.length) refuse("backlog_ops_marker_runs_jobs");
+      // One page of this attempt's own jobs (the path names the attempt). An empty listing, more jobs than one page holds,
+      // a count that disagrees with the rows, or a duplicate job id is ambiguous and refuses.
+      if (!Array.isArray(list) || typeof jobs.total_count !== "number" || list.length === 0 || jobs.total_count !== list.length || list.length >= 100)
+        refuse("backlog_ops_marker_runs_jobs");
+      const jobIds = new Set<string>();
       let endedMs = updatedMs!;
       for (const j of list as Array<Record<string, unknown>>) {
+        const jid = typeof j?.id === "number" || typeof j?.id === "string" ? String(j.id) : "";
+        if (!/^[0-9]{1,20}$/u.test(jid) || jobIds.has(jid)) refuse("backlog_ops_marker_runs_jobs");
+        jobIds.add(jid);
+        if (j.run_attempt !== undefined && j.run_attempt !== n) refuse("backlog_ops_marker_runs_jobs");
         if (j?.status !== "completed") refuse("backlog_ops_marker_runs_in_flight");
         const done = time(j.completed_at);
         if (done === null) refuse("backlog_ops_marker_runs_jobs");

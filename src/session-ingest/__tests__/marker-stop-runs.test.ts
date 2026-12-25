@@ -30,8 +30,8 @@ function github(runs: Run[], o: { totalOverride?: number; driftOnPage?: number; 
     if (jm) {
       const run = runs.find((r) => r.id === Number(jm[1]))!, a = run.attempts![Number(jm[2]) - 1]!;
       if (a.jobs !== undefined) return a.jobs;
-      return { total_count: 2, jobs: [{ status: "completed", completed_at: iso(a.end - 5000) },
-        { status: a.jobStatus ?? "completed", completed_at: iso(a.jobEnd ?? a.end) }] };
+      return { total_count: 2, jobs: [{ id: 1, run_attempt: Number(jm[2]), status: "completed", completed_at: iso(a.end - 5000) },
+        { id: 2, run_attempt: Number(jm[2]), status: a.jobStatus ?? "completed", completed_at: iso(a.jobEnd ?? a.end) }] };
     }
     const m = /\/runs\/(\d+)\/attempts\/(\d+)$/u.exec(path);
     if (m) {
@@ -140,7 +140,13 @@ describe("end time: max(updated_at, every job's completed_at)", () => {
   test("a job not completed refuses; a job without completed_at or an incomplete jobs listing refuses", async () => {
     expect(await code(() => readDeployAttempts(github([{ id: 12, attempts: [{ start: 1e12, end: 1e12 + 1000, jobStatus: "in_progress" }] }]).get, REPO)))
       .toBe("backlog_ops_marker_runs_in_flight");
-    for (const jobs of [{ total_count: 1, jobs: [{ status: "completed" }] }, { total_count: 3, jobs: [{ status: "completed", completed_at: iso(1e12) }] }, { jobs: [] }, null])
+    const job = (id: unknown, extra: Record<string, unknown> = {}) => ({ id, status: "completed", completed_at: iso(1e12), ...extra });
+    for (const jobs of [{ total_count: 1, jobs: [{ id: 1, status: "completed" }] }, { total_count: 3, jobs: [job(1)] }, { jobs: [] }, null,
+      { total_count: 0, jobs: [] },                                   // empty: an attempt with no jobs is ambiguous
+      { total_count: 2, jobs: [job(1), job(1)] },                     // duplicate job id
+      { total_count: 1, jobs: [job(undefined)] },                     // no job id
+      { total_count: 1, jobs: [job(1, { run_attempt: 2 })] },          // a job of another attempt
+      { total_count: 100, jobs: Array.from({ length: 100 }, (_, i) => job(i + 1)) }]) // a full page: more may exist
       expect(await code(() => readDeployAttempts(github([{ id: 13, attempts: [{ start: 1e12, end: 1e12 + 1000, jobs }] }]).get, REPO))).toBe("backlog_ops_marker_runs_jobs");
   });
 });

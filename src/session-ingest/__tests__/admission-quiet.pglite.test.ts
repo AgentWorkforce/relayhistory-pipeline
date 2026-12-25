@@ -496,7 +496,7 @@ test("backlogOpsRun admission-quiet-marker-dry: PRE refusals spawn nothing; over
     if (path.includes("/workflows/")) return { total_count: 2, workflow_runs: [{ id: 501, display_title: `private-ingest plan ${"5".repeat(40)}`, run_attempt: 1 },
       { id: 500, display_title: `private-ingest deploy ${"5".repeat(40)}`, run_attempt: e.length }] };
     const n = Number(/\/attempts\/(\d+)/u.exec(path)![1]), end = e[n - 1]!;
-    if (path.includes("/jobs")) return { total_count: 1, jobs: [{ status: "completed", completed_at: iso(end) }] };
+    if (path.includes("/jobs")) return { total_count: 1, jobs: [{ id: 9000 + n, run_attempt: n, status: "completed", completed_at: iso(end) }] };
     return { id: 500, run_attempt: n, status: "completed", run_started_at: iso(end - 120_000), updated_at: iso(end) };
   };
   // Markers in a scratch store, read through a wrapper that reports an S3 VersionId and lastModified (the fs store has neither).
