@@ -121,14 +121,18 @@ export async function readDeployAttempts(get: Get, repository: string): Promise<
 }
 
 /**
- * PRE: the quiet window's start (header). Refuses deploy_overlap_pre when any deploy attempt ended at or after
- * preObservedMs - PAD (it may still have been taking effect when PRE read the Worker).
+ * PRE: the quiet window's start (header). preStartedMs is the clock read BEFORE PRE's first live read; preObservedMs is
+ * read after PRE's last read. Refuses overlap_pre when any deploy attempt ended at or after preStartedMs - PAD: it ended
+ * while (or after) PRE was reading the Worker and markers, so it may still have been taking effect then, and POST could
+ * not see it because the deploy history is read last and so already contains it. The quiet window still starts at
+ * preObservedMs on a boundary overlap.
  */
-export function markerQuietStopAt(runs: DeployRuns, boundaryMs: number, preObservedMs: number): { quietStopAtMs: number; overlap: boolean } {
-  if (!Number.isSafeInteger(boundaryMs) || !Number.isSafeInteger(preObservedMs) || preObservedMs < boundaryMs) refuse("backlog_ops_marker_runs_times");
+export function markerQuietStopAt(runs: DeployRuns, boundaryMs: number, preObservedMs: number, preStartedMs: number): { quietStopAtMs: number; overlap: boolean } {
+  if (!Number.isSafeInteger(boundaryMs) || !Number.isSafeInteger(preObservedMs) || !Number.isSafeInteger(preStartedMs) ||
+    preObservedMs < boundaryMs || preStartedMs > preObservedMs) refuse("backlog_ops_marker_runs_times");
   let overlap = false;
   for (const a of runs.attempts) {
-    if (a.endedMs >= preObservedMs - MARKER_STOP_RUNS_PAD_MS) refuse("backlog_ops_marker_runs_overlap_pre");
+    if (a.endedMs >= preStartedMs - MARKER_STOP_RUNS_PAD_MS) refuse("backlog_ops_marker_runs_overlap_pre");
     if (a.endedMs >= boundaryMs - MARKER_STOP_RUNS_PAD_MS) overlap = true;
   }
   return { quietStopAtMs: overlap ? preObservedMs : boundaryMs, overlap };

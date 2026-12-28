@@ -69,7 +69,6 @@ import {
   backlogOpsWithMarkerStop,
   BACKLOG_OPS_MARKER_QUIET_GATE,
   isMarkerQuiet,
-  checkBoundReceipt,
   checkRefreshFingerprint,
   checkStsExpiration,
   BACKLOG_OPS_MARKER_QUIET_MAX_AGE_MS,

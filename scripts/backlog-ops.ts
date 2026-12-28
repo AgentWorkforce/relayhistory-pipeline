@@ -507,9 +507,9 @@ export function markerQuietClaimUploadPath(env: Record<string, string | undefine
 
 /**
  * admission-quiet-marker-dry, after the role session (Skip's review of the wiring design):
- *   PRE   live Worker + every scoped marker + the complete deploy history; markerStopBoundary; the PRE time recorded after
- *         those reads; markerQuietStopAt (a deploy attempt ending within the pad of PRE refuses; an overlap with the
- *         boundary moves the quiet start to PRE). Any refusal throws: no tool, no receipt, no evidence.
+ *   PRE   a clock read before the first live read; live Worker + every scoped marker + the complete deploy history;
+ *         markerStopBoundary; the PRE time recorded after those reads; markerQuietStopAt (a deploy attempt ending at or
+ *         after the pad before PRE's first read refuses; an overlap with the boundary moves the quiet start to PRE). Any refusal throws: no tool, no receipt, no evidence.
  *   TOOL  the unchanged admission-quiet tool with --stop-at-ms quiet_stop_at_ms. Its stdout stays in memory: nothing of
  *         it is printed or written before POST.
  *   POST  the same reads; checkMarkerStopHeld and checkDeployAttemptsUnchanged. A refusal is bound into the receipt
@@ -524,10 +524,11 @@ async function markerQuietRun(env: Record<string, string | undefined>, d: Return
   const io = { cloudflare: deps.cloudflare ?? fetch, github: deps.github ?? stopGithub(env.GITHUB_TOKEN) };
   const store = deps.markerStore ?? createS3Store({ bucket: c.bucket, region: c.region,
     credentials: { accessKeyId: c.aws.accessKeyId, secretAccessKey: c.aws.secretAccessKey, sessionToken: c.aws.sessionToken } }) as ObjectStore;
+  const preStartedMs = c.clock(); // before PRE's first live read (the Worker): an attempt ending after it overlaps PRE
   const pre = await readMarkerStopSnapshot(c.orgs, c.cfToken, store, io);
   const boundary = markerStopBoundary(pre.live, pre.markers, c.orgs, c.clock());
   const preObservedMs = c.clock();
-  const { quietStopAtMs, overlap } = markerQuietStopAt(pre.runs, boundary.boundaryMs, preObservedMs);
+  const { quietStopAtMs, overlap } = markerQuietStopAt(pre.runs, boundary.boundaryMs, preObservedMs, preStartedMs);
   const child = backlogOpsChildSpawn(env, d, c.aws, c.dbUrl, c.session, c.marker, quietStopAtMs);
   const { code, stdout } = await (deps.runChild ?? runChild)(child);
   let refusal: string | null = null;
