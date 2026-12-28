@@ -30,6 +30,7 @@ import {
   relayfactsPluginEnabled,
   relayfactsPluginRuntime,
 } from "./pipeline-plugins.ts";
+import { linearPluginEnabled } from "../linear-plugin/completion.ts";
 import { analysisConfig, type analysisTick } from "./worker.ts";
 
 export type AnalysisTickDeps = Parameters<typeof analysisTick>[0];
@@ -120,6 +121,7 @@ export function analysisTickDeps(inputs: AnalysisRuntimeInputs): AnalysisTickDep
     },
     transport,
     ...(overlap ? { overlap } : {}),
+    ...(linearPluginEnabled(env) ? { linearPlugin: true } : {}),
     // SUMMARY_DECISION_RECORDS_ENABLED is the outer gate (decisions, unchanged); SESSION_INTEL_CLAIMS_ENABLED
     // inside it adds the claims port (claims.ts) next to it.
     ...(decisionRecordsEnabled(env)

@@ -1,0 +1,12 @@
+{
+  "pluginId": "linear-auto-update",
+  "manifestVersion": 1,
+  "config": {
+    "enabled": false,
+    "dryRun": true,
+    "suggestions": true,
+    "optedOutUsers": [],
+    "optedOutTeams": [],
+    "optedOutIssues": []
+  }
+}

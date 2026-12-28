@@ -32,6 +32,7 @@ import { namespaceCheckedPointers } from "../session-read-api/pointer-namespace.
 import type { AzureStorageNamespace } from "../shared/storage-namespace.ts";
 import type { AnalysisModelTransport } from "./engine/model.ts";
 import type { AnalysisEvidenceDeps } from "./evidence.ts";
+import { linearCompletionHook } from "../linear-plugin/completion.ts";
 import { type ClaimsPort, claimsHook } from "./claims.ts";
 import type { OverlapAlerts } from "../session-intel/pr-overlap/config.ts";
 import { type DecisionRecordsSink, decisionRecordsHook } from "./decision-records.ts";
@@ -205,6 +206,8 @@ export function analysisTick(deps: {
    * deliveries; when absent the legacy decisionRecords/claims path above remains unchanged.
    */
   relayfactsPlugin?: RelayfactsPluginRuntime;
+  /** Queue the Linear plugin only for completed jobs. */
+  linearPlugin?: true;
   /**
    * The scheduled-job gate (claims-scheduler.ts scheduledJobGate), wired whenever analysis runs (runtime-deps.ts,
    * whatever the claims flags say): a job the claims scheduler enqueued is failed as `claims_control_off` instead of
@@ -251,9 +254,13 @@ export function analysisTick(deps: {
     // One overlap deadline for the whole tick (hook.ts TICK_BUDGET_MS), shared by every job's hook.
     const overlapTick = deps.overlap?.forTick(counts) ?? null;
     const overlap = overlapTick ? (job: AnalysisJob, output: AnalysisJobOutput) => overlapTick.session(job, output) : null;
-    const onCompleted = relayfacts && overlap
-      ? async (job: AnalysisJob, output: AnalysisJobOutput) => { await relayfacts(job, output); await overlap(job, output); }
-      : relayfacts ?? overlap;
+    const linear = deps.linearPlugin ? linearCompletionHook(deps.db, counts) : null;
+    const completionHooks = [relayfacts, overlap, linear].filter((hook) => hook !== null);
+    const onCompleted = completionHooks.length
+      ? async (job: AnalysisJob, output: AnalysisJobOutput) => {
+          for (const hook of completionHooks) await hook(job, output);
+        }
+      : null;
     for (let i = 0; i < deps.config.batch; i += 1) {
       if (deps.stopping?.()) break;
       const outcome = await runAnalysisJob(

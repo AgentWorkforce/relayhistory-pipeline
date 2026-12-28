@@ -1,0 +1,18 @@
+{
+  "apiVersion": "pipeline.relayhistory.dev/v1alpha1",
+  "kind": "PipelinePlugin",
+  "metadata": {
+    "id": "linear-auto-update",
+    "publisher": "pipeline-team",
+    "manifestVersion": 1
+  },
+  "spec": {
+    "trigger": "completed-session-analysis",
+    "workspaceBinding": "job",
+    "execution": "bundled-managed-adapter",
+    "modelExecution": "none",
+    "offByDefault": true,
+    "externalGrant": "relay-control-linear-comments-v1",
+    "customerAuthoredPrompts": false
+  }
+}
