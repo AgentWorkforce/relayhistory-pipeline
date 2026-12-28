@@ -21,6 +21,7 @@ import {
   RUNTIME_APPLICATION_POLICY,
   RUNTIME_APPLICATION_REVOKED_TABLES,
   runtimeApplicationAclCatalog,
+  runtimeApplicationFunctions,
   runtimeRoleViolations,
   sequencePreflight,
   adoptableIndexBuildPreflight,
@@ -1103,10 +1104,11 @@ async function installRuntimeApplicationAcl(
   // lacks), before any function grant, fail-closed. Relations and sequences are
   // granted first, unchanged.
   const heldCreates = createdSessionsFunctions(heldSql);
+  const functions = await runtimeApplicationFunctions(client);
   const absent = (
     await client.query<{ fn: string }>(
       "SELECT x AS fn FROM unnest($1::text[]) x WHERE to_regprocedure(x) IS NULL",
-      [[...catalog.functions]],
+      [functions],
     )
   ).rows.map((r) => r.fn);
   const missing = absent.filter((fn) => !heldCreates.has(fn));
@@ -1116,7 +1118,7 @@ async function installRuntimeApplicationAcl(
       `runtime application functions missing from the schema: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? `; and ${missing.length - 5} more` : ""}`,
     );
   const skip = new Set(absent);
-  for (const fn of catalog.functions) {
+  for (const fn of functions) {
     if (skip.has(fn)) continue;
     const grant = await client.query<{ sql: string }>(
       "SELECT format('GRANT EXECUTE ON FUNCTION %s TO %I', $1::regprocedure, $2::text) AS sql",

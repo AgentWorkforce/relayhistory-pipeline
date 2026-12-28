@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import {
   CONSUMER_RUNTIME_FUNCTIONS,
   CONSUMER_RUNTIME_FUNCTIONS_ROLE,
+  OPTIONAL_SESSIONS_FUNCTION_ACLS,
   migrationChecksumMatches,
   resolveRenamedLedger,
   RUNTIME_APPLICATION_FUNCTIONS,
@@ -170,11 +171,11 @@ export interface SchemaVerifierSql {searchWorker:string;tokenVerifier:string;ing
 // signature in `absentOk` (created by a held release-target step that is not ledgered,
 // see ExpectedSchema.held) uses to_regprocedure, and its NULL is removed from the array.
 // With no such signature the text is the plain strict ARRAY[...]::oid[] form.
+const aclLiteral = (value: string) => `'${value.replaceAll("'", "''")}'`;
 const regprocedures = (fns: readonly string[], absentOk: ReadonlySet<string>) => {
-  const lit = (fn: string) => `'${fn.replaceAll("'", "''")}'`;
-  if (!fns.some((fn) => absentOk.has(fn))) return `ARRAY[${fns.map((fn) => `${lit(fn)}::regprocedure`).join(", ")}]::oid[]`;
+  if (!fns.some((fn) => absentOk.has(fn))) return `ARRAY[${fns.map((fn) => `${aclLiteral(fn)}::regprocedure`).join(", ")}]::oid[]`;
   return `array_remove(ARRAY[${fns
-    .map((fn) => (absentOk.has(fn) ? `to_regprocedure(${lit(fn)})::oid` : `${lit(fn)}::regprocedure::oid`))
+    .map((fn) => (absentOk.has(fn) ? `to_regprocedure(${aclLiteral(fn)})::oid` : `${aclLiteral(fn)}::regprocedure::oid`))
     .join(", ")}]::oid[], NULL)`;
 };
 
@@ -189,6 +190,12 @@ export function sessionsFunctionGateSql(
     consumer: CONSUMER_RUNTIME_FUNCTIONS,
   },
 ): string {
+  const optionalRuntime = Object.entries(OPTIONAL_SESSIONS_FUNCTION_ACLS).flatMap(([marker, group]) =>
+    (group.runtimeFunctions ?? []).map((fn) =>
+      `              AND NOT (to_regclass(${aclLiteral(marker)}) IS NOT NULL
+                       AND p.oid = coalesce(to_regprocedure(${aclLiteral(fn)})::oid, 0::oid))
+`),
+  ).join("");
   return `DO $sessions_fn_gate$
 DECLARE v text;
 BEGIN
@@ -201,7 +208,7 @@ BEGIN
               AND p.proowner <> (SELECT oid FROM pg_roles WHERE rolname = current_user)
               AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
               AND p.oid <> ALL (${regprocedures(allow.runtime, absentOk)})
-              AND NOT (current_user = '${CONSUMER_RUNTIME_FUNCTIONS_ROLE}'
+${optionalRuntime}              AND NOT (current_user = '${CONSUMER_RUNTIME_FUNCTIONS_ROLE}'
                        AND p.oid = ANY (${regprocedures(allow.consumer, absentOk)}))));
   IF v IS NOT NULL THEN
     RAISE EXCEPTION USING ERRCODE = '55000',

@@ -2251,6 +2251,9 @@
           "bulls96_plugin_runner:EXECUTE"
         ]
       },
+      "runtimeFunctions": [
+        "sessions.linear_plugin_enqueue_v1(uuid,text[],text[])"
+      ],
       "securityDefiners": [
         "sessions.linear_plugin_context_v1(text,text,text,text)",
         "sessions.linear_plugin_enqueue_v1(uuid,text[],text[])",

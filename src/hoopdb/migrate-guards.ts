@@ -17,6 +17,7 @@ import {
   RETAINED_BY_ROLLBACK,
 } from "./migration-sentinels.ts";
 import { transcriptRelevance } from "./transcript-relevance-catalog.ts";
+import functionAcl from "./sessions-function-acl.json" with { type: "json" };
 
 export interface GuardClient {
   query<R = Record<string, unknown>>(
@@ -405,13 +406,8 @@ export const RUNTIME_APPLICATION_RLS_TABLES = [
 ] as const;
 
 /**
- * The runtime application relations and functions, read through one function by the ACL
- * install (migrate.ts installRuntimeApplicationAcl), runtimeRoleViolations and the function
- * ACL drift check/preview. Always exactly the three constants above plus
- * RUNTIME_APPLICATION_FUNCTIONS below: every listed relation and function is granted and
- * verified, fail-closed. The indirection exists only so a test can model a previous
- * release's binary (which could not list a relation or function a later migration creates)
- * the way it spies sessionsFunctionAclManifest.
+ * The mandatory runtime application relations and functions. Tests can substitute this catalog
+ * to model a previous release. runtimeApplicationFunctions adds installed opt-in functions.
  */
 export function runtimeApplicationAclCatalog(): {
   tables: Readonly<Record<string, readonly string[]>>;
@@ -814,6 +810,7 @@ export async function runtimeRoleViolations(
   }
 
   const catalog = runtimeApplicationAclCatalog();
+  const functions = await runtimeApplicationFunctions(client);
   const applicationTables = Object.keys(catalog.tables);
   const ids = (
     await client.query<{
@@ -836,7 +833,7 @@ export async function runtimeRoleViolations(
         tables.ledger,
         tables.marker,
         [...applicationTables, ...catalog.sequences],
-        [...catalog.functions],
+        functions,
         RUNTIME_APPLICATION_POLICY,
         [...catalog.rlsTables],
       ],
@@ -1095,7 +1092,7 @@ export async function runtimeRoleViolations(
     )
   ).rows;
   for (const fnr of effectiveFunctions)
-    if (!catalog.functions.includes(fnr.fn))
+    if (!functions.includes(fnr.fn))
       out.push(`EXECUTE on ${fnr.fn}`);
   if (phase === "post") {
     // Release-target prefix scope (as in sessionsFunctionAclDrift): a listed function may
@@ -1106,12 +1103,12 @@ export async function runtimeRoleViolations(
         ? (
             await client.query<{ fn: string }>(
               "SELECT x AS fn FROM unnest($1::text[]) x WHERE to_regprocedure(x) IS NULL",
-              [catalog.functions.filter((fn) => heldCreates.has(fn))],
+              [functions.filter((fn) => heldCreates.has(fn))],
             )
           ).rows.map((r) => r.fn)
         : [],
     );
-    for (const fn of catalog.functions)
+    for (const fn of functions)
       if (!heldAbsent.has(fn) && !effectiveFunctions.some((row) => row.fn === fn))
         out.push(`missing EXECUTE on ${fn}`);
   }
@@ -1781,7 +1778,7 @@ export const SESSIONS_FUNCTION_EVENT_TRIGGER_TAGS: readonly string[] =
  * `__RUNTIME_ROLE__`: exactly the reviewed body in the bootstrap file.
  */
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROSRC_SHA256 =
-  "9b74b95497567d0c810b8461bc0d93cf90906870302a00b83bec62d682345e5f";
+  "97306cd89e3ee2d435bd9292534490a49858721da5415f826ef1ee3b904dff32";
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROCONFIG: readonly string[] =
   Object.freeze(["search_path=pg_catalog, pg_temp"]);
 const RUNTIME_LITERAL = /v_runtime text := '([a-z_][a-z0-9_]{0,62})';/g;
@@ -2264,18 +2261,33 @@ export async function eventTriggerEvidence(
   return { ...e, verified };
 }
 
-/** The committed ACL manifest. An opt-in schema contributes its exact ACL only once its table exists. */
-export async function sessionsFunctionAclManifest(client?: GuardClient): Promise<Record<string, string[]>> {
-  const manifest = JSON.parse(
-    await readFile(new URL("./sessions-function-acl.json", import.meta.url), "utf8"),
-  ) as { functions: Record<string, string[]>; optional: Record<string, { functions: Record<string, string[]> }> };
-  if (!client) return manifest.functions;
+interface OptionalFunctionAcl {
+  functions: Record<string, string[]>;
+  runtimeFunctions?: readonly string[];
+}
+
+export const OPTIONAL_SESSIONS_FUNCTION_ACLS: Readonly<Record<string, OptionalFunctionAcl>> = functionAcl.optional;
+
+async function installedOptionalFunctionAcls(client: GuardClient): Promise<OptionalFunctionAcl[]> {
   const { rows } = await client.query<{ marker: string }>(
     "SELECT marker FROM unnest($1::text[]) AS marker WHERE to_regclass(marker) IS NOT NULL",
-    [Object.keys(manifest.optional)],
+    [Object.keys(OPTIONAL_SESSIONS_FUNCTION_ACLS)],
   );
-  for (const { marker } of rows) Object.assign(manifest.functions, manifest.optional[marker]!.functions);
-  return manifest.functions;
+  return rows.map(({ marker }) => OPTIONAL_SESSIONS_FUNCTION_ACLS[marker]!);
+}
+
+export async function runtimeApplicationFunctions(client: GuardClient): Promise<string[]> {
+  const optional = await installedOptionalFunctionAcls(client);
+  return [...runtimeApplicationAclCatalog().functions, ...optional.flatMap((group) => group.runtimeFunctions ?? [])];
+}
+
+/** The committed ACL manifest. An opt-in schema contributes its exact ACL only once its table exists. */
+export async function sessionsFunctionAclManifest(client?: GuardClient): Promise<Record<string, string[]>> {
+  const { functions } = JSON.parse(
+    await readFile(new URL("./sessions-function-acl.json", import.meta.url), "utf8"),
+  ) as { functions: Record<string, string[]> };
+  if (client) for (const group of await installedOptionalFunctionAcls(client)) Object.assign(functions, group.functions);
+  return functions;
 }
 
 /**
@@ -2292,7 +2304,7 @@ export async function sessionsFunctionAclDrift(
   heldSql: readonly string[] = [],
 ): Promise<string[]> {
   const manifest = await sessionsFunctionAclManifest(client);
-  const runtimeFunctions = runtimeApplicationAclCatalog().functions;
+  const runtimeFunctions = await runtimeApplicationFunctions(client);
   const actual = await sessionsFunctionAcl(client);
   // Release-target prefix scope (heldSql = the SQL of the held steps, empty for a full
   // tree): a manifest function is not expected only when it is ABSENT from the catalog
@@ -2491,7 +2503,7 @@ export async function sessionsFunctionAclPreview(
   const pending = Array.isArray(pendingMigrations) ? pendingMigrations.length > 0 : pendingMigrations === true;
   const pendingGrants = Array.isArray(pendingMigrations) ? pendingExecuteGrants(pendingMigrations) : new Set<string>();
   const manifest = await sessionsFunctionAclManifest(client);
-  const runtimeFunctions = runtimeApplicationAclCatalog().functions;
+  const runtimeFunctions = await runtimeApplicationFunctions(client);
   const actual = await sessionsFunctionAcl(client);
   const extra: string[] = [];
   const missing: string[] = [];

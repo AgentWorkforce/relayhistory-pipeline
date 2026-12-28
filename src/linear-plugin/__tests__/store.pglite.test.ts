@@ -7,6 +7,7 @@ import { btree_gin } from "../../../packages/pipeline/node_modules/@electric-sql
 import { pg_trgm } from "../../../packages/pipeline/node_modules/@electric-sql/pglite/dist/contrib/pg_trgm.js";
 import { runMigrations, type MigrationProfile } from "../../hoopdb/migrate.ts";
 import { sessionsFunctionAclPreview } from "../../hoopdb/migrate-guards.ts";
+import { SESSIONS_FUNCTION_GATE_SQL } from "../../shared/db.ts";
 import { erasureRewriteRule, renderComment, sha256, type Aggregate, type Operation, type Output } from "../contract.ts";
 import { ERASE_REWRITE_REQUIRES_DELETE, linearControl } from "../control.ts";
 import { reconcile } from "../runner.ts";
@@ -56,7 +57,7 @@ const store = linearStore(scope, runner);
 
 const profile: MigrationProfile = {
   mode: "selfhosted", shim: true, bootstrap: true, verify: true,
-  runtimeRole: "linear_proof_runtime", runtimeLogin: false, functionBoundary: "global-default-revoke",
+  runtimeRole: "bulls96_runtime", runtimeLogin: true, functionBoundary: "global-default-revoke",
 };
 const client = {
   async query<R>(text: string, params?: unknown[]) {
@@ -68,7 +69,7 @@ const client = {
 const migrate = () => runMigrations(client, { profile });
 
 beforeAll(async () => {
-  await db.exec(`CREATE ROLE linear_proof_runtime NOLOGIN NOINHERIT;
+  await db.exec(`CREATE ROLE bulls96_runtime LOGIN NOINHERIT;
     ALTER DEFAULT PRIVILEGES FOR ROLE postgres REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
     DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database()); END $$;`);
   await migrate();
@@ -78,19 +79,44 @@ beforeAll(async () => {
 });
 afterAll(async () => { await db.close(); });
 
-async function add(session: string, target = tenant, ticket = issue) {
+async function add(session: string, target = tenant, ticket = issue, role = "service_role") {
   const { rows } = await db.query<{ id: string }>(`
     INSERT INTO sessions.session_analysis_jobs_v2
       (org_id, workspace_id, session_id, harness, status, analysis_version, schema_version, model_version,
        result_s3_key, result_sha256, result_bytes, completed_at)
     VALUES ($1, $2, $3, 'claude', 'completed', 'v1', 1, 'test', 'fake/result', repeat('a', 64), 1, now())
     RETURNING id`, [...target, session]);
-  const enqueue = () => as("service_role", (tx) => tx.query<{ queued: boolean }>(
+  const enqueue = () => as(role, (tx) => tx.query<{ queued: boolean }>(
     "SELECT sessions.linear_plugin_enqueue_v1($1, $2, $3) AS queued", [rows[0]!.id, [ticket.key], []],
   ));
   expect((await enqueue()).rows[0]?.queued).toBe(true);
   return enqueue;
 }
+
+test("B5 migrate grants the installed enqueue function to bulls96_runtime and preserves it", async () => {
+  const preview = await sessionsFunctionAclPreview(client, profile.runtimeRole);
+  expect(preview.function_acl_missing).toContain("sessions.linear_plugin_enqueue_v1(uuid,text[],text[]): bulls96_runtime:EXECUTE");
+  expect(preview.function_acl_missing_refused).toEqual([]);
+  expect(await migrate()).toMatchObject({ applied: 0 });
+  const target = ["org-runtime", "workspace-runtime"];
+  const replay = await add("runtime-session", target, issue, profile.runtimeRole);
+  await as(profile.runtimeRole, (tx) => tx.exec(SESSIONS_FUNCTION_GATE_SQL));
+  const grants = await db.query<{ function_name: string; allowed: boolean }>(`
+    SELECT signature AS function_name, has_function_privilege($1, signature, 'EXECUTE') AS allowed
+    FROM unnest(ARRAY[
+      'sessions.linear_plugin_enqueue_v1(uuid,text[],text[])',
+      'sessions.linear_plugin_context_v1(text,text,text,text)',
+      'sessions.linear_plugin_fence_v1()',
+      'sessions.linear_plugin_lock_v1(text,text)'
+    ]) AS signature ORDER BY signature`, [profile.runtimeRole]);
+  expect(grants.rows.filter(({ allowed }) => allowed).map(({ function_name }) => function_name))
+    .toEqual(["sessions.linear_plugin_enqueue_v1(uuid,text[],text[])"]);
+  await expect(as(profile.runtimeRole, (tx) => tx.query("SELECT * FROM sessions.linear_plugin_outbox"))).rejects.toMatchObject({ code: "42501" });
+
+  expect(await migrate()).toMatchObject({ applied: 0 });
+  expect((await replay()).rows[0]?.queued).toBe(false);
+  await add("runtime-session-second-pass", target, issue, profile.runtimeRole);
+});
 
 test("migrate succeeds after opt-in install and refuses an extra grant or routine", async () => {
   expect(await migrate()).toMatchObject({ applied: 0 });
