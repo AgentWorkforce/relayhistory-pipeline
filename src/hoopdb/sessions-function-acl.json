@@ -2231,5 +2231,31 @@
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
     ]
+  },
+  "optional": {
+    "sessions.linear_plugin_comments": {
+      "functions": {
+        "sessions.linear_plugin_context_v1(text,text,text,text)": [
+          "<owner>:EXECUTE",
+          "bulls96_plugin_runner:EXECUTE"
+        ],
+        "sessions.linear_plugin_enqueue_v1(uuid,text[],text[])": [
+          "<owner>:EXECUTE",
+          "service_role:EXECUTE"
+        ],
+        "sessions.linear_plugin_fence_v1()": [
+          "<owner>:EXECUTE"
+        ],
+        "sessions.linear_plugin_lock_v1(text,text)": [
+          "<owner>:EXECUTE",
+          "bulls96_plugin_runner:EXECUTE"
+        ]
+      },
+      "securityDefiners": [
+        "sessions.linear_plugin_context_v1(text,text,text,text)",
+        "sessions.linear_plugin_enqueue_v1(uuid,text[],text[])",
+        "sessions.linear_plugin_fence_v1()"
+      ]
+    }
   }
 }

@@ -1781,7 +1781,7 @@ export const SESSIONS_FUNCTION_EVENT_TRIGGER_TAGS: readonly string[] =
  * `__RUNTIME_ROLE__`: exactly the reviewed body in the bootstrap file.
  */
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROSRC_SHA256 =
-  "f883d259bfe6f4fa9e9896743975ae81de37a805694d7d63c02859d7070d3888";
+  "9b74b95497567d0c810b8461bc0d93cf90906870302a00b83bec62d682345e5f";
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROCONFIG: readonly string[] =
   Object.freeze(["search_path=pg_catalog, pg_temp"]);
 const RUNTIME_LITERAL = /v_runtime text := '([a-z_][a-z0-9_]{0,62})';/g;
@@ -2264,15 +2264,18 @@ export async function eventTriggerEvidence(
   return { ...e, verified };
 }
 
-/** The committed ACL manifest (src/hoopdb/sessions-function-acl.json). */
-export async function sessionsFunctionAclManifest(): Promise<
-  Record<string, string[]>
-> {
-  return (
-    JSON.parse(
-      await readFile(new URL("./sessions-function-acl.json", import.meta.url), "utf8"),
-    ) as { functions: Record<string, string[]> }
-  ).functions;
+/** The committed ACL manifest. An opt-in schema contributes its exact ACL only once its table exists. */
+export async function sessionsFunctionAclManifest(client?: GuardClient): Promise<Record<string, string[]>> {
+  const manifest = JSON.parse(
+    await readFile(new URL("./sessions-function-acl.json", import.meta.url), "utf8"),
+  ) as { functions: Record<string, string[]>; optional: Record<string, { functions: Record<string, string[]> }> };
+  if (!client) return manifest.functions;
+  const { rows } = await client.query<{ marker: string }>(
+    "SELECT marker FROM unnest($1::text[]) AS marker WHERE to_regclass(marker) IS NOT NULL",
+    [Object.keys(manifest.optional)],
+  );
+  for (const { marker } of rows) Object.assign(manifest.functions, manifest.optional[marker]!.functions);
+  return manifest.functions;
 }
 
 /**
@@ -2288,7 +2291,7 @@ export async function sessionsFunctionAclDrift(
   runtimeRole: string,
   heldSql: readonly string[] = [],
 ): Promise<string[]> {
-  const manifest = await sessionsFunctionAclManifest();
+  const manifest = await sessionsFunctionAclManifest(client);
   const runtimeFunctions = runtimeApplicationAclCatalog().functions;
   const actual = await sessionsFunctionAcl(client);
   // Release-target prefix scope (heldSql = the SQL of the held steps, empty for a full
@@ -2487,7 +2490,7 @@ export async function sessionsFunctionAclPreview(
   // its literal EXECUTE grants are credited. `true` only tolerates absent functions.
   const pending = Array.isArray(pendingMigrations) ? pendingMigrations.length > 0 : pendingMigrations === true;
   const pendingGrants = Array.isArray(pendingMigrations) ? pendingExecuteGrants(pendingMigrations) : new Set<string>();
-  const manifest = await sessionsFunctionAclManifest();
+  const manifest = await sessionsFunctionAclManifest(client);
   const runtimeFunctions = runtimeApplicationAclCatalog().functions;
   const actual = await sessionsFunctionAcl(client);
   const extra: string[] = [];

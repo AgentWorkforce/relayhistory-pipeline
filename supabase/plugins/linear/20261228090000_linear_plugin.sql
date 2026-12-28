@@ -62,6 +62,7 @@ CREATE TABLE sessions.linear_plugin_contributions (
   issue_id uuid NOT NULL,
   owner_id text NOT NULL,
   first_revision integer NOT NULL,
+  published boolean NOT NULL DEFAULT false,
   completed_at timestamptz NOT NULL,
   PRIMARY KEY (org_id, workspace_id, source, session_id, issue_id),
   FOREIGN KEY (org_id, workspace_id, group_id, issue_id)

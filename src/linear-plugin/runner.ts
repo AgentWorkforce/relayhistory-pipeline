@@ -1,4 +1,4 @@
-import type { LinearControl } from "./control.ts";
+import { ERASE_REWRITE_REQUIRES_DELETE, LinearControlHttpError, type LinearControl } from "./control.ts";
 import { renderComment, sha256, type LinearIssue, type PluginSettings, type Tenant } from "./contract.ts";
 import { explicitMatches, ticketKeys, titleSuggestion } from "./matcher.ts";
 import type { Comment, LinearStore } from "./store.ts";
@@ -10,20 +10,27 @@ export async function reconcile(control: LinearControl, comment: Comment): Promi
   const key = { issueId: comment.issue_id, commentId: comment.comment_id };
   const prior = await control.call("findComment", key);
   if (!comment.erasure && comment.sessions === 0) return prior.present ? "rewritten" : "absent";
-  if (comment.sessions === 0 || (comment.erasure && !prior.present)) {
+  const erase = async () => {
     // Retire the ID in Control even if it looks absent. A delayed completion retry must never recreate it.
     await control.call("deleteComment", { ...key, erasure: true });
     const verified = await control.call("findComment", key);
     if (verified.present) throw new Error("linear_plugin_delete_unverified");
-    return "absent";
-  }
+    return "absent" as const;
+  };
+  if (comment.sessions === 0 || (comment.erasure && !prior.present)) return erase();
 
   if (!comment.last_completed_on) throw new Error("linear_plugin_missing_completion_date");
   const aggregate = { sessions: comment.sessions, lastCompletedOn: comment.last_completed_on };
   const expected = sha256(renderComment(aggregate));
   if (prior.present && prior.digest === expected) return "rewritten";
-  if (prior.present) await control.call("updateComment", { ...key, aggregate, erasure: comment.erasure });
-  else await control.call("createComment", { ...key, aggregate });
+  try {
+    if (prior.present) await control.call("updateComment", { ...key, aggregate, erasure: comment.erasure });
+    else await control.call("createComment", { ...key, aggregate });
+  } catch (error) {
+    if (comment.erasure && error instanceof LinearControlHttpError && error.status === 409 &&
+        error.code === ERASE_REWRITE_REQUIRES_DELETE) return erase();
+    throw error;
+  }
 
   const verified = await control.call("findComment", key);
   if (!verified.present || verified.digest !== expected) throw new Error("linear_plugin_comment_unverified");

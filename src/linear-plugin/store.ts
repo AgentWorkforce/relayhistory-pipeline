@@ -25,6 +25,10 @@ export interface Comment {
   sessions: number;
   last_completed_on: string | null;
 }
+interface LeasedComment extends Comment {
+  optedOutUsers: string[];
+}
+
 export function linearStore(scope: Tenant, transaction: Transaction) {
   const tenant = [scope.orgId, scope.workspaceId];
   const session = (item: Completion) => [...tenant, item.source, item.session_id];
@@ -96,7 +100,7 @@ export function linearStore(scope: Tenant, transaction: Transaction) {
         [...tenant, JSON.stringify(issues)]);
       });
     },
-    async takeComment(live: boolean, optedOutUsers: string[]): Promise<Comment | undefined> {
+    async takeComment(live: boolean, optedOutUsers: string[]): Promise<LeasedComment | undefined> {
       return scoped(async (tx) => {
         // Charges one external reconciliation attempt per tenant every ten seconds, including retries.
         const permit = await tx.query(`
@@ -105,7 +109,7 @@ export function linearStore(scope: Tenant, transaction: Transaction) {
           ON CONFLICT (org_id, workspace_id) DO UPDATE SET next_attempt_at = excluded.next_attempt_at
             WHERE b.next_attempt_at <= now() RETURNING 1`, tenant);
         if (!permit.rows.length) return undefined;
-        return (await tx.query<Comment>(`
+        const { rows } = await tx.query<Comment>(`
           WITH due AS (
             SELECT c.*, EXISTS (
               SELECT FROM sessions.linear_plugin_erase_receipts AS r
@@ -129,21 +133,41 @@ export function linearStore(scope: Tenant, transaction: Transaction) {
                      to_char(max(c.completed_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS last_completed_on
                 FROM sessions.linear_plugin_contributions AS c
                WHERE (c.org_id, c.workspace_id, c.group_id, c.issue_id) = (m.org_id, m.workspace_id, m.group_id, m.issue_id)
-                 AND (NOT m.erasure OR c.first_revision <= m.verified_revision)
+                 AND (NOT m.erasure OR c.published)
                  AND NOT (c.owner_id = ANY($4::text[]))
-            ) AS stats`, [...tenant, live, optedOutUsers])).rows[0];
+            ) AS stats`, [...tenant, live, optedOutUsers]);
+        return rows[0] && { ...rows[0], optedOutUsers: [...optedOutUsers] };
       });
     },
-    async settle(item: Comment, result: "absent" | "rewritten"): Promise<void> {
+    async settle(item: LeasedComment, result: "absent" | "rewritten"): Promise<void> {
       await scoped(async (tx) => {
         await lockState(tx);
         const key = comment(item);
         const settled = await tx.query(`
-          UPDATE sessions.linear_plugin_comments SET verified_revision = $5,
-            comment_id = CASE WHEN $6 = 'absent' THEN gen_random_uuid() ELSE comment_id END
-           WHERE org_id = $1 AND workspace_id = $2 AND group_id = $3 AND issue_id = $4 AND revision = $5 AND comment_id = $7
-          RETURNING 1`, [...key, item.revision, result, item.comment_id]);
+          WITH pending AS (
+            SELECT $8::boolean AND EXISTS (
+              SELECT FROM sessions.linear_plugin_contributions AS c
+               WHERE (c.org_id, c.workspace_id, c.group_id, c.issue_id) = ($1, $2, $3, $4)
+                 AND ($6 = 'absent' OR NOT c.published)
+            ) AS remains
+          )
+          UPDATE sessions.linear_plugin_comments AS m
+             SET verified_revision = CASE WHEN p.remains THEN m.verified_revision ELSE $5 END,
+                 next_attempt_at = CASE WHEN p.remains THEN now() ELSE m.next_attempt_at END,
+                 comment_id = CASE WHEN $6 = 'absent' THEN gen_random_uuid() ELSE m.comment_id END
+            FROM pending AS p
+           WHERE m.org_id = $1 AND m.workspace_id = $2 AND m.group_id = $3 AND m.issue_id = $4
+             AND m.revision = $5 AND m.comment_id = $7
+          RETURNING 1`, [...key, item.revision, result, item.comment_id, item.erasure]);
         if (!settled.rows.length) return;
+        if (!item.erasure && result === "rewritten") {
+          // Only a verified live write publishes the contributions it actually included.
+          await tx.query(`
+            UPDATE sessions.linear_plugin_contributions SET published = true
+             WHERE org_id = $1 AND workspace_id = $2 AND group_id = $3 AND issue_id = $4
+               AND first_revision <= $5 AND NOT (owner_id = ANY($6::text[])) AND NOT published`,
+          [...key, item.revision, item.optedOutUsers]);
+        }
         await tx.query(`
           UPDATE sessions.linear_plugin_erase_receipts SET verified_at = now(), result = $6
            WHERE org_id = $1 AND workspace_id = $2 AND group_id = $3 AND issue_id = $4 AND revision <= $5 AND verified_at IS NULL`,

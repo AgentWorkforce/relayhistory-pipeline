@@ -120,7 +120,7 @@ export async function generate(read: Reader, lanes: readonly LaneManifest[], ver
 
   // ACL manifest: lane-owned entries are regenerated; every other entry (hand-maintained or owned
   // by an older single-purpose generator) is kept as is.
-  const acl = JSON.parse((await read(ACL_PATH)) ?? fail(`${ACL_PATH} missing`)) as { functions: Record<string, string[]> };
+  const acl = JSON.parse((await read(ACL_PATH)) ?? fail(`${ACL_PATH} missing`)) as { functions: Record<string, string[]>; optional?: Record<string, unknown> };
   for (const key of Object.keys(acl.functions)) if (ownedOrPrefixed(key)) delete acl.functions[key];
   for (const l of lanes)
     for (const [sig, f] of Object.entries(l.functions)) acl.functions[sig] = ["<owner>:EXECUTE", ...f.grants.map((r) => r + ":EXECUTE")];
@@ -151,6 +151,8 @@ export async function generate(read: Reader, lanes: readonly LaneManifest[], ver
   let wrapper = (await read(WRAPPER_PATH)) ?? fail(`${WRAPPER_PATH} missing`);
   wrapper = wrapper.replace(/v_manifest jsonb := \$manifest\$[\s\S]*?\$manifest\$::jsonb;/,
     () => "v_manifest jsonb := $manifest$" + JSON.stringify(acl.functions) + "$manifest$::jsonb;");
+  wrapper = wrapper.replace(/v_optional_manifest jsonb := \$optional_manifest\$[\s\S]*?\$optional_manifest\$::jsonb;/,
+    () => "v_optional_manifest jsonb := $optional_manifest$" + JSON.stringify(acl.optional ?? {}) + "$optional_manifest$::jsonb;");
   const secdefBlock = listBlock(wrapper, /v_secdef text\[\] := ARRAY\[([\s\S]*?)\]::text\[\];/, "boundary SECDEF");
   const secdefs = quotedItems(secdefBlock[1]!, "'").filter((k) => !ownedOrPrefixed(k) && !laneDefined(k));
   for (const l of lanes) {

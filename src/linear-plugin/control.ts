@@ -1,5 +1,12 @@
 import { LINEAR_PLUGIN_PATH, controlBearer, protocol, tenant, type Input, type Operation, type Output, type Tenant } from "./contract.ts";
 
+import { z } from "zod";
+
+export const ERASE_REWRITE_REQUIRES_DELETE = "linear_plugin_erase_rewrite_requires_delete";
+export class LinearControlHttpError extends Error {
+  constructor(readonly status: number, readonly code?: string) { super(`linear_control_http_${status}`); }
+}
+
 export interface LinearControl {
   call<K extends Operation>(operation: K, input: Input<K>): Promise<Output<K>>;
 }
@@ -25,9 +32,9 @@ export function linearControl(opts: {
         method: "POST", headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
         body: JSON.stringify({ scope, input: payload }), redirect: "error", signal,
       });
-      if (!response.ok) {
+      if (!response.ok && response.status !== 409) {
         await response.body?.cancel();
-        throw new Error(`linear_control_http_${response.status}`);
+        throw new LinearControlHttpError(response.status);
       }
       if (!response.body) throw new Error("linear_control_empty_response");
       const reader = response.body.getReader();
@@ -45,6 +52,12 @@ export function linearControl(opts: {
         body += decoder.decode();
       } finally {
         await reader.cancel();
+      }
+      if (!response.ok) {
+        let code: string | undefined;
+        try { code = z.object({ error: z.literal(ERASE_REWRITE_REQUIRES_DELETE) }).parse(JSON.parse(body)).error; }
+        catch { /* Other failures retain only their HTTP status. */ }
+        throw new LinearControlHttpError(response.status, code);
       }
       return definition.output.parse(JSON.parse(body)) as Output<K>;
     },
