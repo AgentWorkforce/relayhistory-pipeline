@@ -10,6 +10,14 @@ The analysis hook reads `PIPELINE_PLUGIN_LINEAR_ENABLED`. The dedicated process 
 
 The optional schema migration in `supabase/plugins/linear` is applied after the normal HoopDb chain when an operator provisions the integration. It creates the dedicated role without login credentials. `LINEAR_PLUGIN_DATABASE_URL` must connect as `bulls96_plugin_runner` with the normal pinned database TLS configuration. Run the normal HoopDb migrator again after installing the opt-in schema. It grants `linear_plugin_enqueue_v1` to the configured HoopDb runtime role, which can then enqueue completed jobs. The runtime role has no plugin table grants. The runner takes its Control endpoint from `LINEAR_PLUGIN_CONTROL_ORIGIN` (HTTPS) and an opaque tenant-scoped service bearer from `LINEAR_PLUGIN_CONTROL_BEARER`. The Linear provider credential is owned by Control.
 
+### Rollout and rollback
+
+Upgrade every service that runs the startup function gate to an image with Linear enqueue support before installing the plugin schema and running the post-install HoopDb migration. Once that migration grants `EXECUTE` on `sessions.linear_plugin_enqueue_v1(uuid,text[],text[])` to the runtime role, older images fail the startup gate with SQLSTATE `55000`.
+
+For Supabase databases, apply the [updated function boundary bootstrap](../supabase/bootstrap/hoopdb_sessions_function_boundary_supabase.sql) before the post-install HoopDb migration. The older boundary rejects the enqueue grant with SQLSTATE `42501`.
+
+Before rolling back to an older image, run the [Linear plugin down migration](../supabase/plugins/linear/20261228090000_linear_plugin.down.sql) or revoke that function's `EXECUTE` grant from the configured HoopDb runtime role.
+
 ## Control contract
 
 Every request is a POST to `/internal/v1/pipeline-plugins/linear/{operation}` with a bearer and JSON envelope `{scope: {orgId, workspaceId}, input: {...}}`. Successful responses are JSON and use the shapes below.
