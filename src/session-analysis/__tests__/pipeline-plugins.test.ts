@@ -360,3 +360,67 @@ describe("policy answers are exact booleans", () => {
       });
   });
 });
+
+describe("the job's tenant is fixed for the whole delivery", () => {
+  const tenant = { orgId: "org-a", workspaceId: "workspace-a" };
+  /** Redirects the scope it was given to another tenant, as a faulty policy or port could. */
+  const redirect = (scope: unknown) => { Object.assign(scope as object, { orgId: "org-b", workspaceId: "workspace-b" }); };
+
+  test("a policy that mutates its scope changes neither a later admission nor either writer", async () => {
+    const seen: Record<string, unknown>[] = [];
+    const see = (at: string, scope: object) => { seen.push({ at, ...scope }); };
+    const counts: Record<string, number> = {};
+    await relayfactsPluginHook(relayfactsPluginRuntime({
+      decisions: async (scope) => { see("decisions", scope); return null; },
+      claims: claimsPort({
+        enabled: async (scope) => { see("claims-control", scope); return true; },
+        insert: async (scope) => { see("claims", scope); return null; },
+        current: async (scope) => { see("claims-current", scope); return []; },
+      }),
+      policy: {
+        enabled: async (scope) => { see("enabled", scope); redirect(scope); return true; },
+        admit: async (input) => {
+          see(`admit:${input.delivery}`, input.scope);
+          redirect(input.scope);
+          Object.assign(input, { scope: { orgId: "org-c", workspaceId: "workspace-c" } });
+          return true;
+        },
+      },
+    }), counts)(job, output);
+    expect(seen).toEqual(
+      ["enabled", "admit:decisions", "decisions", "admit:claims", "claims-control", "claims", "claims-current"].map((at) => ({ at, ...tenant })),
+    );
+    expect(counts).toEqual({ decision_records: 1, claim_records: 1 });
+    expect(job).toMatchObject(tenant);
+  });
+
+  test("a scope kept by the policy and mutated later, while a writer waits, changes nothing", async () => {
+    const kept: object[] = [];
+    const wrote: object[] = [];
+    await relayfactsPluginHook(relayfactsPluginRuntime({
+      decisions: async (scope) => { kept.forEach(redirect); await Promise.resolve(); wrote.push({ ...scope }); return null; },
+      claims: claimsPort({ insert: async (scope) => { kept.forEach(redirect); await Promise.resolve(); wrote.push({ ...scope }); return null; } }),
+      policy: {
+        enabled: async (scope) => { kept.push(scope); return true; },
+        admit: async ({ scope }) => { kept.push(scope); return true; },
+      },
+    }), {})(job, output);
+    expect(kept).toHaveLength(3);
+    expect(wrote).toEqual([tenant, tenant]);
+  });
+
+  test("a writer cannot redirect the scope either: the attempt fails and nothing reaches another tenant", async () => {
+    const wrote: object[] = [];
+    const counts: Record<string, number> = {};
+    await relayfactsPluginHook(relayfactsPluginRuntime({
+      decisions: async (scope) => { redirect(scope); wrote.push({ ...scope }); return null; },
+      claims: claimsPort({
+        enabled: async (scope) => { redirect(scope); return true; },
+        insert: async (scope) => { wrote.push({ ...scope }); return null; },
+      }),
+      policy: allowPolicy(),
+    }), counts)(job, output);
+    expect(wrote).toEqual([]);
+    expect(counts).toEqual({ decision_records_failed: 1, claim_records_control_off: 1 });
+  });
+});

@@ -281,7 +281,8 @@ export async function supersedeDroppedClaims(
 
 /** One claim batch, extracted and stamped once: the records later delivered are exactly these. */
 export interface PreparedClaims {
-  scope: { orgId: string; workspaceId: string };
+  /** The job's own tenant, frozen: the control check, the insert and the supersession all use this one. */
+  scope: Readonly<{ orgId: string; workspaceId: string }>;
   snapshot: SessionAnalysisSnapshot;
   records: ClaimRecordInput[];
 }
@@ -311,7 +312,7 @@ export function prepareClaims(
       counts.claim_records_bad_time = (counts.claim_records_bad_time ?? 0) + extracted.badTime;
       log.warn("claim records dropped", { stage: "claims", reason: "observed_at_out_of_range", count: extracted.badTime });
     }
-    return { scope: { orgId: job.orgId, workspaceId: job.workspaceId }, snapshot, records };
+    return { scope: Object.freeze({ orgId: job.orgId, workspaceId: job.workspaceId }), snapshot, records };
   } catch (e) {
     countClaimsError(e, counts);
     return null;

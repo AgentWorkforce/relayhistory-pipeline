@@ -113,8 +113,8 @@ export function relayfactsPluginEnabled(env: NodeJS.ProcessEnv = process.env): b
 
 export type RelayfactsDelivery = "decisions" | "claims";
 export interface PipelinePluginScope {
-  orgId: string;
-  workspaceId: string;
+  readonly orgId: string;
+  readonly workspaceId: string;
 }
 
 /**
@@ -160,11 +160,12 @@ export function relayfactsPluginRuntime(input: {
   };
 }
 
+/** The policy gets its own copy of the scope: whatever it does to it never reaches a later call or a writer. */
 async function admitted(
   policy: PipelinePluginPolicy,
   input: Parameters<PipelinePluginPolicy["admit"]>[0],
 ): Promise<boolean> {
-  try { return (await policy.admit(input)) === true; }
+  try { return (await policy.admit({ ...input, scope: { ...input.scope } })) === true; }
   catch { return false; }
 }
 
@@ -177,6 +178,9 @@ async function admitted(
  * exactly those. Extraction reads the clock (claimObservedAt), so extracting again after a slow
  * admission could write more records than were admitted. RH016 and the claims control hold as in
  * the legacy hooks.
+ *
+ * The tenant is read from the job once and frozen: both admissions and both writers use it, and a
+ * policy callback only ever sees a copy.
  */
 export function relayfactsPluginHook(
   runtime: RelayfactsPluginRuntime,
@@ -208,14 +212,14 @@ export function relayfactsPluginHook(
     if (await admitted(runtime.policy, {
       scope, pluginId: RELAYFACTS_PLUGIN_ID, delivery: "claims", records: prepared.records.length, modelTokens: 0,
     }))
-      await deliverClaims(port, prepared, counts);
+      await deliverClaims(port, { ...prepared, scope }, counts);
     else bump("plugin_relayfacts_claims_quota_off");
   };
 
   return async (job, output) => {
-    const scope = { orgId: job.orgId, workspaceId: job.workspaceId };
+    const scope: PipelinePluginScope = Object.freeze({ orgId: job.orgId, workspaceId: job.workspaceId });
     let enabled = false;
-    try { enabled = (await runtime.policy.enabled(scope, RELAYFACTS_PLUGIN_ID)) === true; }
+    try { enabled = (await runtime.policy.enabled({ ...scope }, RELAYFACTS_PLUGIN_ID)) === true; }
     catch { enabled = false; }
     if (!enabled) {
       bump("plugin_relayfacts_control_off");
