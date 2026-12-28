@@ -27,7 +27,8 @@ export function linearControl(opts: {
       const definition = protocol[operation];
       const payload = definition.input.parse(input);
       const bearer = controlBearer.parse(opts.bearer());
-      const signal = AbortSignal.timeout(10_000);
+      const verifiesUpstream = operation === "publishSuggestion" || operation === "createComment" || operation === "deleteComment";
+      const signal = AbortSignal.timeout(verifiesUpstream ? 30_000 : 10_000);
       const response = await send(new URL(`${LINEAR_PLUGIN_PATH}/${operation}`, origin), {
         method: "POST", headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
         body: JSON.stringify({ scope, input: payload }), redirect: "error", signal,

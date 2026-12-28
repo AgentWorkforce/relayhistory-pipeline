@@ -134,7 +134,7 @@ export function linearStore(scope: Tenant, transaction: Transaction) {
                 FROM sessions.linear_plugin_contributions AS c
                WHERE (c.org_id, c.workspace_id, c.group_id, c.issue_id) = (m.org_id, m.workspace_id, m.group_id, m.issue_id)
                  AND (NOT m.erasure OR c.published)
-                 AND NOT (c.owner_id = ANY($4::text[]))
+                 AND NOT (lower(c.owner_id) = ANY($4::text[]))
             ) AS stats`, [...tenant, live, optedOutUsers]);
         return rows[0] && { ...rows[0], optedOutUsers: [...optedOutUsers] };
       });
@@ -165,7 +165,7 @@ export function linearStore(scope: Tenant, transaction: Transaction) {
           await tx.query(`
             UPDATE sessions.linear_plugin_contributions SET published = true
              WHERE org_id = $1 AND workspace_id = $2 AND group_id = $3 AND issue_id = $4
-               AND first_revision <= $5 AND NOT (owner_id = ANY($6::text[])) AND NOT published`,
+               AND first_revision <= $5 AND NOT (lower(owner_id) = ANY($6::text[])) AND NOT published`,
           [...key, item.revision, item.optedOutUsers]);
         }
         await tx.query(`

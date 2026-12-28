@@ -86,7 +86,8 @@ export function linearRunner(opts: {
     }
     const context = await store.context(item);
     if (!context) return; // Wait for an unambiguous owner.
-    if (settings.optedOutUsers.includes(context.owner_id)) {
+    const ownerId = context.owner_id.toLowerCase();
+    if (settings.optedOutUsers.includes(ownerId)) {
       await store.finish(item);
       report("refused");
       return;
@@ -103,7 +104,7 @@ export function linearRunner(opts: {
     const matches = explicitMatches({ branch, explicit: item.explicit_keys, linked }, tickets, settings);
     if (matches.length) {
       if (!context.group_id) return; // Wait for a confirmed work group before an automatic comment.
-      if (live) await store.finish(item, context.group_id, context.owner_id, matches);
+      if (live) await store.finish(item, context.group_id, ownerId, matches);
       else await store.finish(item);
       report(live ? "matched" : "dry_run");
       return;
@@ -114,8 +115,10 @@ export function linearRunner(opts: {
     const suggestion = titleSuggestion(context.title, indexed, settings);
     if (suggestion && live) {
       await control.call("publishSuggestion", {
-        ownerId: context.owner_id, issueId: suggestion.ticket.id, score: suggestion.score,
-        dedupeKey: sha256(JSON.stringify([scope.orgId, scope.workspaceId, item.source, item.session_id, suggestion.ticket.id])),
+        ownerId, sessionId: item.session_id, source: item.source,
+        issueId: suggestion.ticket.id, score: suggestion.score,
+        dedupeKey: sha256(JSON.stringify([scope.orgId.toLowerCase(), scope.workspaceId.toLowerCase(),
+          item.source, item.session_id, suggestion.ticket.id])),
       });
       report("suggested");
     } else if (suggestion) report("dry_run");
@@ -123,7 +126,8 @@ export function linearRunner(opts: {
   }
 
   return async () => {
-    const settings = await control.call("getConfig", {});
+    const config = await control.call("getConfig", {});
+    const settings = { ...config, optedOutUsers: config.optedOutUsers.map((id) => id.toLowerCase()) };
     const live = opts.live && settings.enabled && !settings.dryRun;
     try {
       const comment = await store.takeComment(live, settings.optedOutUsers);

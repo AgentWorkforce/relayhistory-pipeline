@@ -28,3 +28,8 @@ Every request is a POST to `/internal/v1/pipeline-plugins/linear/{operation}` wi
 An aggregate is `{sessions: number, lastCompletedOn: "YYYY-MM-DD"}`. The comment carries the completion count and date. Its provider digest is SHA-256 of the actual UTF-8 comment body. A caller-supplied comment UUID is allocated once per ticket and work group and reused through retries. Control binds every read and mutation to its authorized tenant and issue, limits mutations to the integration’s own comments, and accepts cleanup for registered comments after an install is disabled.
 
 Erasing a session queues asynchronous external cleanup through an existing erase fence. The plugin records each receipt after confirming the comment is absent or verifying the rewritten digest. An erase rewrite can change the completion date at the same count. Cleanup retires a comment if rewriting would increase the count, and queued contributions stay eligible for a later live update. Run cleanup until the pending receipts drain before retiring an install or revoking its provider credential. The base session-erasure receipt covers the pipeline’s existing artifacts. The plugin’s external receipt is recorded separately in the plugin database.
+
+Control verifies a suggestion's source session belongs to its inbox recipient
+using the owner-scoped Pipeline read. Erasure retracts the plugin's comment
+body so Linear replies survive. Control treats a verified retraction as absent
+for the pipeline's cleanup receipt.

@@ -79,9 +79,12 @@ test("title-only, dry-run, and owner opt-out cannot plan a comment", async () =>
   let cfg = config;
   const plans: unknown[][] = [];
   const operations: Operation[] = [];
+  const suggestions: Input<"publishSuggestion">[] = [];
+  const ownerId = randomUUID();
   const control: LinearControl = {
-    async call<K extends Operation>(operation: K): Promise<Output<K>> {
+    async call<K extends Operation>(operation: K, input: Input<K>): Promise<Output<K>> {
       operations.push(operation);
+      if (operation === "publishSuggestion") suggestions.push(input as Input<"publishSuggestion">);
       if (operation === "getConfig") return cfg as Output<K>;
       if (operation === "listIssues") return { issues: [], cursor: null } as Output<K>;
       if (operation === "getIssue") return { issues: [issue] } as Output<K>;
@@ -90,7 +93,7 @@ test("title-only, dry-run, and owner opt-out cannot plan a comment", async () =>
   };
   const store: LinearStore = {
     takeCompletion: async () => event,
-    context: async () => ({ owner_id: "owner-a", group_id: "group-a", branch: null, title: issue.title }),
+    context: async () => ({ owner_id: ownerId.toUpperCase(), group_id: "group-a", branch: null, title: issue.title }),
     tickets: async () => [issue],
     finish: async (...args) => { plans.push(args); },
     saveIndex: async () => {},
@@ -102,10 +105,13 @@ test("title-only, dry-run, and owner opt-out cannot plan a comment", async () =>
   event.explicit_keys = [issue.key];
   cfg = { ...config, dryRun: true };
   await run();
-  cfg = { ...config, optedOutUsers: ["owner-a"] };
+  cfg = { ...config, optedOutUsers: [ownerId] };
   await run();
   expect(plans).toEqual([[event], [event], [event]]);
-  expect(operations.filter((operation) => operation === "publishSuggestion")).toHaveLength(1);
+  expect(suggestions).toEqual([{
+    ownerId, sessionId: event.session_id, source: event.source, issueId: issue.id, score: expect.any(Number),
+    dedupeKey: sha256(JSON.stringify([scope.orgId, scope.workspaceId, event.source, event.session_id, issue.id])),
+  }]);
   expect(operations).not.toContain("createComment");
 });
 
