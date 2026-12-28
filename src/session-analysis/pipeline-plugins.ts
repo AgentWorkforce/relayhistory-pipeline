@@ -6,11 +6,12 @@
  * It deliberately does not invent generic record history: the tables are current views, their UUIDs
  * are row identities rather than revisions, and erase/fencing remains owned by 062090/062100.
  */
-import { extractClaims, type ClaimsPort, claimsHook } from "./claims.ts";
+import { type ClaimsPort, deliverClaims, prepareClaims } from "./claims.ts";
 import {
+  type DecisionRecordInput,
   type DecisionRecordsSink,
-  decisionRecordsHook,
   extractDecisionRecords,
+  stampEvidenceCoverage,
 } from "./decision-records.ts";
 import type { AnalysisJob, AnalysisJobOutput } from "./processor.ts";
 
@@ -119,7 +120,7 @@ export interface PipelinePluginScope {
 /**
  * The operator-owned policy boundary for a plugin in one workspace. Implementations provide the
  * rollout control and quota/model-spend decision; numeric limits intentionally do not live here.
- * Any false result or error is a fail-closed refusal for this plugin delivery only.
+ * Only an exact boolean true allows: any other result, or an error, is a fail-closed refusal for this plugin delivery only.
  */
 export interface PipelinePluginPolicy {
   enabled(scope: PipelinePluginScope, pluginId: typeof RELAYFACTS_PLUGIN_ID): Promise<boolean>;
@@ -163,47 +164,64 @@ async function admitted(
   policy: PipelinePluginPolicy,
   input: Parameters<PipelinePluginPolicy["admit"]>[0],
 ): Promise<boolean> {
-  try { return await policy.admit(input); }
+  try { return (await policy.admit(input)) === true; }
   catch { return false; }
 }
 
 /**
  * One completion hook, two independent writer deliveries. The analysis is already committed before
- * this hook runs. Decisions are attempted first; a refused or failed claim delivery cannot roll back
- * them. Existing hooks retain their exact extraction, idempotency, RH016, and claims-control rules.
+ * this hook runs. Decisions are attempted first; a refused or failed delivery, extraction included,
+ * is counted under the writer's existing keys and never skips the other delivery or a later hook.
+ *
+ * Each delivery extracts its records once, asks for admission of that many records, and writes
+ * exactly those. Extraction reads the clock (claimObservedAt), so extracting again after a slow
+ * admission could write more records than were admitted. RH016 and the claims control hold as in
+ * the legacy hooks.
  */
 export function relayfactsPluginHook(
   runtime: RelayfactsPluginRuntime,
   counts: Record<string, number>,
 ): (job: AnalysisJob, output: AnalysisJobOutput) => Promise<void> {
-  const writeDecisions = decisionRecordsHook(runtime.decisions, counts);
-  const writeClaims = runtime.claims ? claimsHook(runtime.claims, counts) : undefined;
+  const bump = (key: string, n = 1) => { counts[key] = (counts[key] ?? 0) + n; };
+
+  const deliverDecisions = async (scope: PipelinePluginScope, job: AnalysisJob, output: AnalysisJobOutput) => {
+    try {
+      const snapshot = output.result.analysis;
+      const records: DecisionRecordInput[] = stampEvidenceCoverage(extractDecisionRecords(snapshot), snapshot, job.sourceRevision);
+      if (records.length === 0) return;
+      if (!(await admitted(runtime.policy, {
+        scope, pluginId: RELAYFACTS_PLUGIN_ID, delivery: "decisions", records: records.length, modelTokens: 0,
+      }))) {
+        bump("plugin_relayfacts_decisions_quota_off");
+        return;
+      }
+      await runtime.decisions(scope, records);
+      bump("decision_records", records.length);
+    } catch (e) {
+      bump((e as { code?: unknown } | null)?.code === "RH016" ? "decision_records_fenced" : "decision_records_failed");
+    }
+  };
+
+  const deliverAdmittedClaims = async (port: ClaimsPort, scope: PipelinePluginScope, job: AnalysisJob, output: AnalysisJobOutput) => {
+    const prepared = prepareClaims(job, output, counts);
+    if (!prepared || prepared.records.length === 0) return;
+    if (await admitted(runtime.policy, {
+      scope, pluginId: RELAYFACTS_PLUGIN_ID, delivery: "claims", records: prepared.records.length, modelTokens: 0,
+    }))
+      await deliverClaims(port, prepared, counts);
+    else bump("plugin_relayfacts_claims_quota_off");
+  };
+
   return async (job, output) => {
     const scope = { orgId: job.orgId, workspaceId: job.workspaceId };
     let enabled = false;
-    try { enabled = await runtime.policy.enabled(scope, RELAYFACTS_PLUGIN_ID); }
+    try { enabled = (await runtime.policy.enabled(scope, RELAYFACTS_PLUGIN_ID)) === true; }
     catch { enabled = false; }
     if (!enabled) {
-      counts.plugin_relayfacts_control_off = (counts.plugin_relayfacts_control_off ?? 0) + 1;
+      bump("plugin_relayfacts_control_off");
       return;
     }
-
-    const decisionCount = extractDecisionRecords(output.result.analysis).length;
-    if (decisionCount > 0) {
-      if (await admitted(runtime.policy, {
-        scope, pluginId: RELAYFACTS_PLUGIN_ID, delivery: "decisions", records: decisionCount, modelTokens: 0,
-      }))
-        await writeDecisions(job, output);
-      else counts.plugin_relayfacts_decisions_quota_off = (counts.plugin_relayfacts_decisions_quota_off ?? 0) + 1;
-    }
-
-    if (!writeClaims) return;
-    const claimCount = extractClaims(output.result.analysis).records.length;
-    if (claimCount === 0) return;
-    if (await admitted(runtime.policy, {
-      scope, pluginId: RELAYFACTS_PLUGIN_ID, delivery: "claims", records: claimCount, modelTokens: 0,
-    }))
-      await writeClaims(job, output);
-    else counts.plugin_relayfacts_claims_quota_off = (counts.plugin_relayfacts_claims_quota_off ?? 0) + 1;
+    await deliverDecisions(scope, job, output);
+    if (runtime.claims) await deliverAdmittedClaims(runtime.claims, scope, job, output);
   };
 }

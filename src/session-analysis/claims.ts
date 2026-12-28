@@ -279,6 +279,75 @@ export async function supersedeDroppedClaims(
   return superseded;
 }
 
+/** One claim batch, extracted and stamped once: the records later delivered are exactly these. */
+export interface PreparedClaims {
+  scope: { orgId: string; workspaceId: string };
+  snapshot: SessionAnalysisSnapshot;
+  records: ClaimRecordInput[];
+}
+
+/** RH016 is an erased (fenced) session; anything else is a failure. */
+function countClaimsError(e: unknown, counts: Record<string, number>): void {
+  const key = (e as { code?: unknown } | null)?.code === "RH016" ? "claim_records_fenced" : "claim_records_failed";
+  counts[key] = (counts[key] ?? 0) + 1;
+}
+
+/**
+ * Extracts and stamps one completed job's claims. A claim whose earliest cited time is out of range is dropped
+ * alone (`claim_records_bad_time`, one warning line with the count). That range depends on the clock, so a caller
+ * that decides on the batch (its size, a quota) must deliver this batch and never extract again. An error is
+ * counted (`claim_records_failed`) and gives null; never throws.
+ */
+export function prepareClaims(
+  job: AnalysisJob,
+  output: AnalysisJobOutput,
+  counts: Record<string, number>,
+): PreparedClaims | null {
+  try {
+    const snapshot = output.result.analysis;
+    const extracted = extractClaims(snapshot);
+    const records = stampEvidenceCoverage(extracted.records, snapshot, job.sourceRevision);
+    if (extracted.badTime > 0) {
+      counts.claim_records_bad_time = (counts.claim_records_bad_time ?? 0) + extracted.badTime;
+      log.warn("claim records dropped", { stage: "claims", reason: "observed_at_out_of_range", count: extracted.badTime });
+    }
+    return { scope: { orgId: job.orgId, workspaceId: job.workspaceId }, snapshot, records };
+  } catch (e) {
+    countClaimsError(e, counts);
+    return null;
+  }
+}
+
+/** Control check, insert and supersession of one prepared batch; counts as claimsHook says, never throws. */
+export async function deliverClaims(
+  port: ClaimsPort,
+  prepared: PreparedClaims,
+  counts: Record<string, number>,
+): Promise<void> {
+  const { scope, snapshot, records } = prepared;
+  if (records.length === 0) return;
+  try {
+    let enabled = false;
+    // Exactly true: a truthy value that is not a boolean is doubt, and doubt writes nothing.
+    try { enabled = (await port.enabled(scope)) === true; } catch { enabled = false; }
+    if (!enabled) {
+      counts.claim_records_control_off = (counts.claim_records_control_off ?? 0) + 1;
+      return;
+    }
+    await port.insert(scope, records);
+    counts.claim_records = (counts.claim_records ?? 0) + records.length;
+  } catch (e) {
+    countClaimsError(e, counts);
+    return;
+  }
+  try {
+    const n = await supersedeDroppedClaims(port, scope, snapshot, records);
+    if (n > 0) counts.claim_records_superseded = (counts.claim_records_superseded ?? 0) + n;
+  } catch {
+    counts.claim_supersede_failed = (counts.claim_supersede_failed ?? 0) + 1;
+  }
+}
+
 /**
  * The claims part of the analysis tick's completion hook with SESSION_INTEL_CLAIMS_ENABLED (the worker runs
  * it after decisionRecordsHook, which is unchanged): writes the job's claims in the job's own workspace,
@@ -293,35 +362,7 @@ export function claimsHook(
   counts: Record<string, number>,
 ): (job: AnalysisJob, output: AnalysisJobOutput) => Promise<void> {
   return async (job, output) => {
-    const scope = { orgId: job.orgId, workspaceId: job.workspaceId };
-    const snapshot = output.result.analysis;
-    let records: ClaimRecordInput[];
-    try {
-      const extracted = extractClaims(snapshot);
-      records = stampEvidenceCoverage(extracted.records, snapshot, job.sourceRevision);
-      if (extracted.badTime > 0) {
-        counts.claim_records_bad_time = (counts.claim_records_bad_time ?? 0) + extracted.badTime;
-        log.warn("claim records dropped", { stage: "claims", reason: "observed_at_out_of_range", count: extracted.badTime });
-      }
-      if (records.length === 0) return;
-      let enabled = false;
-      try { enabled = await port.enabled(scope); } catch { enabled = false; }
-      if (!enabled) {
-        counts.claim_records_control_off = (counts.claim_records_control_off ?? 0) + 1;
-        return;
-      }
-      await port.insert(scope, records);
-      counts.claim_records = (counts.claim_records ?? 0) + records.length;
-    } catch (e) {
-      const key = (e as { code?: unknown } | null)?.code === "RH016" ? "claim_records_fenced" : "claim_records_failed";
-      counts[key] = (counts[key] ?? 0) + 1;
-      return;
-    }
-    try {
-      const n = await supersedeDroppedClaims(port, scope, snapshot, records);
-      if (n > 0) counts.claim_records_superseded = (counts.claim_records_superseded ?? 0) + n;
-    } catch {
-      counts.claim_supersede_failed = (counts.claim_supersede_failed ?? 0) + 1;
-    }
+    const prepared = prepareClaims(job, output, counts);
+    if (prepared) await deliverClaims(port, prepared, counts);
   };
 }
