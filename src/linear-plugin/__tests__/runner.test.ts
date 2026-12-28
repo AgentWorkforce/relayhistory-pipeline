@@ -108,3 +108,18 @@ test("title-only, dry-run, and owner opt-out cannot plan a comment", async () =>
   expect(operations.filter((operation) => operation === "publishSuggestion")).toHaveLength(1);
   expect(operations).not.toContain("createComment");
 });
+
+test("an erased absent comment is retired in Control before its absence is accepted", async () => {
+  const calls: Operation[] = [];
+  const control: LinearControl = {
+    async call<K extends Operation>(operation: K) {
+      calls.push(operation);
+      return (operation === "findComment" ? { present: false } : { accepted: true }) as Output<K>;
+    },
+  };
+  expect(await reconcile(control, {
+    group_id: "group-a", issue_id: issue.id, comment_id: randomUUID(), revision: 2,
+    erasure: true, sessions: 1, last_completed_on: "2026-12-28",
+  })).toBe("absent");
+  expect(calls).toEqual(["findComment", "deleteComment", "findComment"]);
+});

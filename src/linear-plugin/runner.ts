@@ -11,8 +11,9 @@ export async function reconcile(control: LinearControl, comment: Comment): Promi
   const prior = await control.call("findComment", key);
   if (!comment.erasure && comment.sessions === 0) return prior.present ? "rewritten" : "absent";
   if (comment.sessions === 0 || (comment.erasure && !prior.present)) {
-    if (prior.present) await control.call("deleteComment", { ...key, erasure: true });
-    const verified = prior.present ? await control.call("findComment", key) : prior;
+    // Retire the ID in Control even if it looks absent. A delayed completion retry must never recreate it.
+    await control.call("deleteComment", { ...key, erasure: true });
+    const verified = await control.call("findComment", key);
     if (verified.present) throw new Error("linear_plugin_delete_unverified");
     return "absent";
   }
@@ -37,6 +38,7 @@ export function linearRunner(opts: {
   const { scope, store, control, report } = opts;
   const now = opts.now ?? Date.now;
   let refreshAfter = 0;
+  let indexReady = false;
   let cursor: string | null = null;
   const visited = new Set<string>();
   const index = new Map<string, LinearIssue>();
@@ -53,6 +55,7 @@ export function linearRunner(opts: {
         visited.add(cursor);
       } else {
         await store.saveIndex([...index.values()]);
+        indexReady = true;
         index.clear();
         visited.clear();
         refreshAfter = now() + 10 * 60_000;
@@ -99,7 +102,9 @@ export function linearRunner(opts: {
       return;
     }
     // The index never chooses a destination for an automatic comment.
-    const suggestion = settings.suggestions ? titleSuggestion(context.title, await store.tickets(), settings) : undefined;
+    const indexed = settings.suggestions ? await store.tickets() : [];
+    if (settings.suggestions && !indexed.length && !indexReady) return;
+    const suggestion = titleSuggestion(context.title, indexed, settings);
     if (suggestion && live) {
       await control.call("publishSuggestion", {
         ownerId: context.owner_id, issueId: suggestion.ticket.id, score: suggestion.score,
