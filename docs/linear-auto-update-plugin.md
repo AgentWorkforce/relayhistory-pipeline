@@ -12,7 +12,7 @@ The optional schema migration in `supabase/plugins/linear` is applied after the 
 
 ### Rollout and rollback
 
-Upgrade every service that runs the startup function gate to an image with Linear enqueue support before installing the plugin schema and running the post-install HoopDb migration. Once that migration grants `EXECUTE` on `sessions.linear_plugin_enqueue_v1(uuid,text[],text[])` to the runtime role, older images fail the startup gate with SQLSTATE `55000`.
+Upgrade every service that runs the startup function gate to an image whose gate accepts the Linear enqueue grant before installing the plugin schema and running the post-install HoopDb migration. Once that migration grants `EXECUTE` on `sessions.linear_plugin_enqueue_v1(uuid,text[],text[])` to the runtime role, older images fail the startup gate with SQLSTATE `55000`.
 
 For Supabase databases, apply the [updated function boundary bootstrap](../supabase/bootstrap/hoopdb_sessions_function_boundary_supabase.sql) before the post-install HoopDb migration. The older boundary rejects the enqueue grant with SQLSTATE `42501`.
 
