@@ -6,8 +6,8 @@
  * from inbox keys. End to end: three reader samples plus backlog reads feed sqlQuietMarkedSummary to sampled_quiet.
  */
 import { expect, test } from "bun:test";
-import { ADMISSION_QUIET_BATCHES_SQL, ADMISSION_QUIET_SETTLE_MS, type QuietSql } from "../admission-quiet.ts";
-import { inboxKeyReceivedAt, keyedStatement, sqlQuietMarkedSample, sqlQuietPreStopBacklog, SQL_QUIET_READ_ATTEMPTS_SQL,
+import { ADMISSION_QUIET_BATCHES_SQL, ADMISSION_QUIET_SETTLE_MS } from "../admission-quiet.ts";
+import { inboxKeyReceivedAt, keyedStatement, type SqlQuietReadClient, sqlQuietMarkedSample, sqlQuietPreStopBacklog, SQL_QUIET_READ_ATTEMPTS_SQL,
   SQL_QUIET_READ_BATCHES_SQL, SQL_QUIET_READ_OUTBOX_SQL, SQL_QUIET_READ_STAGES_SQL } from "../sql-quiet-marked-read.ts";
 import { sqlQuietMarkedSummary } from "../sql-quiet-marked.ts";
 import { ObjectStoreError, objectKey, type ObjectStore } from "../../shared/vendor.ts";
@@ -19,7 +19,10 @@ const err = (p: Promise<unknown>) => p.then(() => null, (e) => (e as Error).mess
 /** A mock client answering the four keyed per-org statements from `answer(text, params)`. */
 function mockClient(answer: (text: string, orgs: string[]) => Array<Record<string, unknown>>, ro = "on") {
   const log: string[] = [];
-  const sql: QuietSql = {
+  let ended = 0;
+  const sql: SqlQuietReadClient & { ended: () => number } = {
+    ended: () => ended,
+    end: async () => { ended++; },
     query: async (text, params) => {
       const wants = Math.max(0, ...[...text.matchAll(/\$([0-9]+)/gu)].map((m) => Number(m[1])));
       if ((params?.length ?? 0) !== wants) throw new Error(`bind ${params?.length ?? 0} != ${wants}`);
@@ -62,6 +65,55 @@ test("sample: one read-only transaction, the four keyed statements, always rolle
   const off = mockClient(keyedRows(), "off");
   expect(await err(sqlQuietMarkedSample(off.sql, [ORG_A], STOP, 60000))).toBe("sql_quiet_read_not_read_only");
   expect(off.log.at(-1)).toBe("ROLLBACK");
+});
+
+test("sample: returned only after a confirmed ROLLBACK; a failed ROLLBACK discards the connection and refuses; a read error wins", async () => {
+  let ended = 0;
+  const failRollback = (base: ReturnType<typeof mockClient>, endFails = false): SqlQuietReadClient => ({ query: async (text: string, params?: unknown[]) => {
+    if (text === "ROLLBACK") { await base.sql.query(text, params); throw new Error("connection reset"); }
+    return base.sql.query(text, params);
+  }, end: async () => { ended++; if (endFails) throw new Error("end failed"); } });
+  const ok = mockClient(keyedRows());
+  expect(await err(sqlQuietMarkedSample(failRollback(ok), [ORG_A], STOP, 60000))).toBe("sql_quiet_read_rollback_failed");
+  expect(ended).toBe(1);
+  expect(await err(sqlQuietMarkedSample(failRollback(ok, true), [ORG_A], STOP, 60000))).toBe("sql_quiet_read_disposal_failed");
+  expect(ended).toBe(2);
+  const bad = mockClient(keyedRows(() => ({ committed: "-1" })));
+  expect(await err(sqlQuietMarkedSample(failRollback(bad), [ORG_A], STOP, 60000))).toBe("sql_quiet_read_count_shape");
+  expect(ended).toBe(3);
+  // A successful ROLLBACK never disposes: the connection stays usable.
+  await sqlQuietMarkedSample(ok.sql, [ORG_A], STOP, 60000);
+  expect(ok.sql.ended()).toBe(0);
+});
+
+test("sample: a rejection with null, undefined or a string is still a failure, never an empty success", async () => {
+  for (const value of [null, undefined, "x"]) {
+    const base = mockClient(keyedRows());
+    const rejecting: SqlQuietReadClient = { end: base.sql.end, query: async (text: string, params?: unknown[]) => {
+      if (text.includes("ingest_claim_attempts AS x")) return Promise.reject(value);
+      return base.sql.query(text, params);
+    } };
+    expect(await err(sqlQuietMarkedSample(rejecting, [ORG_A], STOP, 60000))).toBe("sql_quiet_read_failed");
+    expect(base.log.at(-1)).toBe("ROLLBACK");
+  }
+});
+
+test("sample: a client without end() is refused before any statement (disposal must be guaranteed)", async () => {
+  const { sql, log } = mockClient(keyedRows());
+  const noEnd = { query: sql.query } as unknown as SqlQuietReadClient;
+  expect(await err(sqlQuietMarkedSample(noEnd, [ORG_A], STOP, 60000))).toBe("sql_quiet_read_no_disposal");
+  expect(await err(sqlQuietMarkedSample(null as unknown as SqlQuietReadClient, [ORG_A], STOP, 60000))).toBe("sql_quiet_read_no_disposal");
+  expect(log).toEqual([]);
+});
+
+test("sample: the bracketing clock is never clamped: a regression or a non-integer value refuses", async () => {
+  const { sql } = mockClient(keyedRows());
+  const seq = (...v: number[]) => { let i = 0; return () => v[i++]!; };
+  expect(await err(sqlQuietMarkedSample(sql, [ORG_A], STOP, 60000, seq(STOP + 5000, STOP + 4000)))).toBe("sql_quiet_read_clock_regressed");
+  expect(await err(sqlQuietMarkedSample(sql, [ORG_A], STOP, 60000, seq(Number.NaN)))).toBe("sql_quiet_read_clock_invalid");
+  expect(await err(sqlQuietMarkedSample(sql, [ORG_A], STOP, 60000, seq(STOP + 1000, STOP + 1000.5)))).toBe("sql_quiet_read_clock_invalid");
+  const same = await sqlQuietMarkedSample(sql, [ORG_A], STOP, 60000, seq(STOP + 7000, STOP + 7000));
+  expect([same.startMs, same.endMs]).toEqual([STOP + 7000, STOP + 7000]);
 });
 
 test("sample: a swapped source row is passed through with ITS key, so the evaluator refuses the sample instead of attributing it", async () => {

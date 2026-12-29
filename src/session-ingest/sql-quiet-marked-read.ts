@@ -13,9 +13,12 @@
  *                          change to admission-quiet.ts's perOrg() shape refuses (`sql_quiet_read_sql_shape`) instead of
  *                          silently reading without keys. Same transaction discipline as admissionQuietRead: one
  *                          REPEATABLE READ READ ONLY transaction, verified read-only, bounded statement and lock
- *                          timeouts, always rolled back. startMs/endMs are this process's clock bracketing the whole
- *                          transaction (start before BEGIN, end after ROLLBACK), so the evaluator's window and order
- *                          checks are conservative.
+ *                          timeouts, always rolled back, and a sample is returned only after a CONFIRMED ROLLBACK. The
+ *                          client must provide end() (refused up front otherwise): a failed ROLLBACK discards the
+ *                          connection and refuses. Failure is tracked by a flag, so a rejection with null or
+ *                          undefined can never become an empty success. startMs/endMs are this process's
+ *                          clock bracketing the whole transaction (start before BEGIN, end after ROLLBACK); a clock
+ *                          that goes backwards, or a non-integer clock value, refuses rather than being clamped.
  *
  *   sqlQuietPreStopBacklog per org, the still-pending admission-inbox attempts whose receivedAt is AT OR BEFORE the
  *                          boundary (sqlQuietPreStopCounted: inclusive, fail closed). receivedAt is the one embedded in
@@ -73,6 +76,14 @@ function checkScope(scope: readonly string[]): string[] {
   if (new Set(out).size !== out.length) fail("sql_quiet_read_scope");
   return out;
 }
+/** The bracketing clock must give positive safe-integer epoch ms; anything else refuses. */
+const readClock = (clock: () => number): number => {
+  const t = clock();
+  if (!Number.isSafeInteger(t) || t <= 0) fail("sql_quiet_read_clock_invalid");
+  return t;
+};
+/** A client the reader can DISPOSE of: `end` is required, so a failed ROLLBACK can always discard the connection. */
+export type SqlQuietReadClient = QuietSql & { end: () => Promise<unknown> };
 const checkBoundary = (b: number) => { if (!Number.isSafeInteger(b) || b <= 0) fail("sql_quiet_read_boundary"); };
 
 /**
@@ -80,17 +91,21 @@ const checkBoundary = (b: number) => { if (!Number.isSafeInteger(b) || b <= 0) f
  * whose stopAtMs differs from it). `clock` is injectable for tests; it must be the same clock the caller uses for the
  * PRE/POST snapshots and the backlog recheck.
  */
-export async function sqlQuietMarkedSample(sql: QuietSql, scope: readonly string[], boundaryMs: number, statementTimeoutMs: number,
+export async function sqlQuietMarkedSample(sql: SqlQuietReadClient, scope: readonly string[], boundaryMs: number, statementTimeoutMs: number,
   clock: () => number = Date.now): Promise<SqlQuietSample> {
+  // Disposal must be available before anything is sent: without it a failed ROLLBACK could not be resolved.
+  if (sql === null || typeof sql !== "object" || typeof sql.query !== "function" || typeof sql.end !== "function") fail("sql_quiet_read_no_disposal");
   const orgs = checkScope(scope);
   checkBoundary(boundaryMs);
   if (!Number.isSafeInteger(statementTimeoutMs) || statementTimeoutMs < ADMISSION_QUIET_MIN_TIMEOUT_MS || statementTimeoutMs > ADMISSION_QUIET_MAX_TIMEOUT_MS) fail("sql_quiet_read_timeout");
   const stop = new Date(boundaryMs).toISOString(), settle = new Date(boundaryMs + ADMISSION_QUIET_SETTLE_MS).toISOString(),
     stale = new Date(boundaryMs - ADMISSION_QUIET_STALE_MS).toISOString();
-  const startMs = clock();
-  let rows: SqlQuietRow[];
-  await sql.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  const startMs = readClock(clock);
+  let rows: SqlQuietRow[] = [];
+  // Failure is tracked by a FLAG, never by the thrown value: a rejection with null or undefined is still a failure.
+  let readFailed = false, readError: unknown;
   try {
+    await sql.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     const ro = await sql.query("SHOW transaction_read_only");
     if (ro.rows[0]?.transaction_read_only !== "on") fail("sql_quiet_read_not_read_only");
     await sql.query(`SET LOCAL statement_timeout = ${statementTimeoutMs}`);
@@ -124,11 +139,27 @@ export async function sqlQuietMarkedSample(sql: QuietSql, scope: readonly string
         last_activity_ms: times.length ? Math.max(...times) : null,
       };
     });
-  } finally {
-    await sql.query("ROLLBACK").catch(() => undefined);
+  } catch (e) {
+    readFailed = true;
+    readError = e;
   }
-  const endMs = clock();
-  return { scope: [...orgs], stopAtMs: boundaryMs, startMs, endMs: Math.max(endMs, startMs), rows };
+  // Disposal: a sample is returned only when its transaction is CONFIRMED rolled back. A failed ROLLBACK leaves the
+  // transaction unresolved, so the connection is discarded with end() (required) and the call refuses; if end() also
+  // fails, the refusal says disposal failed. A failed read always refuses: with its own error, or, when it rejected with
+  // a non-Error value (null, undefined, a string), with sql_quiet_read_failed. No path returns rows after a failure.
+  let rolledBack = true;
+  try { await sql.query("ROLLBACK"); } catch { rolledBack = false; }
+  let disposed = true;
+  if (!rolledBack) { try { await sql.end(); } catch { disposed = false; } }
+  if (readFailed) {
+    if (readError instanceof Error) throw readError;
+    fail("sql_quiet_read_failed");
+  }
+  if (!rolledBack) fail(disposed ? "sql_quiet_read_rollback_failed" : "sql_quiet_read_disposal_failed");
+  const endMs = readClock(clock);
+  // No clamping: a clock that went backwards cannot bracket the transaction, so the sample is refused.
+  if (endMs < startMs) fail("sql_quiet_read_clock_regressed");
+  return { scope: [...orgs], stopAtMs: boundaryMs, startMs, endMs, rows };
 }
 
 /** receivedAt embedded in an inbox attempt key (`.../a=<15 digits>-<16 hex>.ndjson.zst`); NaN when it cannot be read. */
