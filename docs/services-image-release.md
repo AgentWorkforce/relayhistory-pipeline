@@ -143,7 +143,7 @@ Repository visibility stays a separate owner decision; this path needs no change
 
 ## One-off release-branch source
 
-The publisher accepts exactly one source that is not on main. It is pinned in
+The publisher accepts exactly two sources that are not on main. They are pinned in
 `RELEASE_BRANCH_SOURCES` (scripts/check-image-release.mjs) and mirrored in
 scripts/copy-reviewed-image.py:
 
@@ -154,6 +154,17 @@ scripts/copy-reviewed-image.py:
 | tree   | `848a6b01edf117cbcb3972c648dfd100958c0fbb` |
 | base   | `947387dfb5021ac8fb1f71fae1e9eae878097bcd` (on main) |
 
+The second is a backport for the staging search indexer: `bda9ce71`, the source
+staging already runs, plus only `151f048b` (clear the listing cursor when a pass
+reaches the end of the listing). It changes no migration.
+
+| field  | value |
+| ------ | ----- |
+| ref    | `refs/heads/release/schema-indexer-discovery-298c9bdb` |
+| commit | `298c9bdbd52155ce769f6648ea478c679f7e144c` |
+| tree   | `873f629592d3fb1b07513cbee5a0be1a2af3d1cd` |
+| base   | `bda9ce714e9543930f3ca3942cf4a5da3fdf1b47` (on main) |
+
 Every other rule above is unchanged. The same `publish-image` workflow runs from
 main. It uses the same confirmation phrase and the image-publish environment.
 Khaliq must be both the dispatcher and the rerun initiator. To publish this
@@ -162,7 +173,7 @@ Any other pair refuses, including the pinned ref with another commit, the pinned
 commit with another ref, a schema slot anchor or a review branch. Leaving
 `source_ref` at its default keeps the normal main-only release.
 
-The ref is a dedicated anchor: it matches the existing ci.yml push trigger
+Each ref is a dedicated anchor: it matches the existing ci.yml push trigger
 `release/schema-*`, so pushing the branch runs push CI on that exact commit. It
 is not a schema slot name (`release/schema-<6 digits>` or
 `release/schema-96bulls-NNNN`), so schema-release tooling never resolves it as
@@ -202,7 +213,7 @@ path stays main-only and refuses this receipt.
 The registry copy writes the same digest to `selfhost-<source>`, not
 `sha-<source>`, in both repositories. No main release writes that namespace,
 so a later main publish cannot replace these tags. The receipt names the tag
-(`tag`), and the digest remains the deployment pin. For this source only, both
+(`tag`), and the digest remains the deployment pin. For these sources only, both
 destination tags are inspected before any write. A missing tag is copied. A tag already at the signed digest is kept,
 so a retry is safe. A tag at another digest, or a tag that cannot be inspected,
 refuses with nothing written. Release-branch publish jobs are serialized per

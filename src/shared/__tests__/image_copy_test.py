@@ -100,6 +100,8 @@ class ImageCopyTests(unittest.TestCase):
     # One-off release-branch source: preflight both destinations before any write.
     PIN_REF = "refs/heads/release/schema-cut1-36d1e3d4"
     PIN_SHA = "36d1e3d43c3be41a3074b5738122fc7cebcd72b9"
+    INDEXER_REF = "refs/heads/release/schema-indexer-discovery-298c9bdb"
+    INDEXER_SHA = "298c9bdbd52155ce769f6648ea478c679f7e144c"
 
     def branch_env(self):
         return {**self.env, "SOURCE_SHA": self.PIN_SHA, "SOURCE_REF": self.PIN_REF}
@@ -188,8 +190,23 @@ class ImageCopyTests(unittest.TestCase):
 
     def test_release_branch_pin_matches_the_release_checker(self):
         checker = (Path(__file__).parents[3] / "scripts/check-image-release.mjs").read_text()
-        self.assertEqual(module.RELEASE_BRANCH_SOURCES, {self.PIN_REF: self.PIN_SHA})
-        self.assertIn(f'ref: "{self.PIN_REF}",\n  sha: "{self.PIN_SHA}",', checker)
+        pins = {self.PIN_REF: self.PIN_SHA, self.INDEXER_REF: self.INDEXER_SHA}
+        self.assertEqual(module.RELEASE_BRANCH_SOURCES, pins)
+        for ref, sha in pins.items():
+            self.assertIn(f'ref: "{ref}",\n  sha: "{sha}",', checker)
+
+    def test_second_release_branch_writes_only_its_own_selfhost_tags(self):
+        calls, run = self.registry({})
+        module.copy_image({**self.env, "SOURCE_SHA": self.INDEXER_SHA, "SOURCE_REF": self.INDEXER_REF}, run, self.auth)
+        self.assertEqual({args[-1] for args, _ in calls}, {
+            f"docker://{repository}:selfhost-{self.INDEXER_SHA}" for repository in module.REPOSITORIES})
+
+    def test_a_pinned_ref_with_another_pins_commit_never_calls_registry(self):
+        def unexpected(*args, **kwargs):
+            self.fail("Registry reached before validation")
+        for ref, sha in ((self.PIN_REF, self.INDEXER_SHA), (self.INDEXER_REF, self.PIN_SHA)):
+            with self.assertRaises(RuntimeError):
+                module.copy_image({**self.env, "SOURCE_SHA": sha, "SOURCE_REF": ref}, unexpected, self.auth)
 
     def test_main_source_keeps_sha_tags_and_copy_then_readback_without_preflight(self):
         calls = []
