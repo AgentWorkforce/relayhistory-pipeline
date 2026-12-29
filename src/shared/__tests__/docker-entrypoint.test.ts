@@ -29,6 +29,7 @@ const EXPECTED: Record<string, string[]> = {
   "session-ingest": ["run", "/app/src/session-ingest/selfhost-server.ts"],
   "session-publication": ["run", "/app/src/session-ingest/publication-service.ts", "--continuous"],
   "session-analysis": ["run", "/app/src/session-analysis/runner.ts"],
+  "plugin-runner": ["run", "/app/src/linear-plugin/main.ts"],
   "overlap-alerts": ["run", "/app/src/session-intel/pr-overlap/service.ts"],
   "session-pipeline-consumer": ["run", "/app/src/session-pipeline/consumer-service.ts"],
   "session-pipeline-consumer-bootstrap": ["run", "/app/src/session-pipeline/consumer-bootstrap.ts"],

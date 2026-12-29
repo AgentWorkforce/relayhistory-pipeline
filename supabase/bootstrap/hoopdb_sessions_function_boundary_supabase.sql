@@ -578,8 +578,13 @@ BEGIN
   IF v_ns IS NULL THEN
     RETURN;
   END IF;
+  -- Use catalog entries so a DDL issuer without USAGE on sessions can still
+  -- work in its own schema.
   FOR v_optional IN SELECT key, value FROM pg_catalog.jsonb_each(v_optional_manifest) LOOP
-    IF pg_catalog.to_regclass(v_optional.key) IS NOT NULL THEN
+    IF EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class c
+       WHERE c.relnamespace = v_ns AND 'sessions.' || c.relname = v_optional.key
+    ) THEN
       v_manifest := v_manifest || (v_optional.value -> 'functions');
       v_secdef := v_secdef || ARRAY(SELECT pg_catalog.jsonb_array_elements_text(v_optional.value -> 'securityDefiners'));
       v_runtime_fns := v_runtime_fns || ARRAY(SELECT pg_catalog.jsonb_array_elements_text(v_optional.value -> 'runtimeFunctions'));
