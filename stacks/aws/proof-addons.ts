@@ -297,7 +297,7 @@ export function networkPolicyControllerConfigMap() {
  * internet-facing by default; `scheme: "internal"` keeps it inside the VPC. The
  * contract either way (docs/aws-stage.md "Ingest exposure"):
  *
- *   - HTTPS :443 only (TLS 1.3/1.2 policy, ACM certificate); no :80 listener, no redirect;
+ *   - HTTPS :443 only (hybrid TLS 1.3 with TLS 1.2 fallback, ACM certificate); no :80 listener, no redirect;
  *   - every route except health checks and the JWKS requires a RelayAuth JWT
  *     (src/alleyoop/routes.ts PUBLIC_INGEST_PATHS, tested);
  *   - a WAFv2 web ACL: AWS IP reputation, known bad inputs, the common rule set,
@@ -333,7 +333,7 @@ export function externalDnsImageValues() {
   return { repository: EXTERNAL_DNS_IMAGE.repository, tag: `${EXTERNAL_DNS_IMAGE.tag}@${EXTERNAL_DNS_IMAGE.digest}`, pullPolicy: "IfNotPresent" };
 }
 export const INGEST_LISTEN_PORTS = '[{"HTTPS":443}]';
-export const INGEST_SSL_POLICY = "ELBSecurityPolicy-TLS13-1-2-2021-06";
+export const INGEST_SSL_POLICY = "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09";
 
 export function ingressExposure(i: IngestExposureInput) {
   const scheme = i.scheme ?? "internet-facing";

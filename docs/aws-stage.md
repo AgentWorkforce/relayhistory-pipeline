@@ -561,8 +561,9 @@ Customers and their bots reach the ingest from the internet, so the ALB is
 **internet-facing** by default (`eks.ingress.scheme`, `"internal"` keeps it in
 the VPC). The public contract, enforced by the stack and by tests:
 
-- **TLS only.** One HTTPS :443 listener, `ELBSecurityPolicy-TLS13-1-2-2021-06`,
-  ACM certificate. No :80 listener and no redirect.
+- **TLS only.** One HTTPS :443 listener, `ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09`,
+  ACM certificate. TLS 1.3 clients can negotiate hybrid ML-KEM. TLS 1.2
+  clients must support ECDHE with AES-GCM. No :80 listener and no redirect.
 - **Authentication on every route except health.** Only `/health`, `/healthz`,
   `/readyz` and the public `/.well-known/jwks.json` answer without credentials
   (`src/alleyoop/routes.ts` `PUBLIC_INGEST_PATHS`). Every `/v1` route requires a

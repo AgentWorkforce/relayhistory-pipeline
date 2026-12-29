@@ -89,7 +89,7 @@ describe("public ingress", () => {
     expect(f).toHaveLength(2);
   });
   test("listeners: HTTPS 443 with ACM only; any HTTP listener or open :80 fails", () => {
-    const https = { Port: 443, Protocol: "HTTPS", SslPolicy: "ELBSecurityPolicy-TLS13-1-2-2021-06", Certificates: [{ CertificateArn: "arn:aws:acm:us-west-2:500268966557:certificate/x" }] };
+    const https = { Port: 443, Protocol: "HTTPS", SslPolicy: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09", Certificates: [{ CertificateArn: "arn:aws:acm:us-west-2:111122223333:certificate/x" }] };
     expect(evaluateListeners([https], "closed")).toEqual([]);
     expect(evaluateListeners([https, { Port: 80, Protocol: "HTTP", DefaultActions: [{ Type: "redirect" }] }], "closed")[0]).toMatch(/plaintext HTTP listener on :80 \(redirect only\)/);
     expect(evaluateListeners([https], "open")).toEqual(["TCP :80 on the public host accepted a connection"]);
@@ -98,7 +98,7 @@ describe("public ingress", () => {
   test("TLS: policy floor, legacy handshake, SAN and expiry", () => {
     const now = Date.parse("2026-10-30T00:00:00Z");
     const good = { legacyAccepted: false, modern: { ok: true, protocol: "TLSv1.3", validTo: "Jan  1 00:00:00 2027 GMT", subjectAltName: "DNS:sessions-dev.agentrelay.com" } };
-    const policy = { Name: "ELBSecurityPolicy-TLS13-1-2-2021-06", SslProtocols: ["TLSv1.2", "TLSv1.3"] };
+    const policy = { Name: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09", SslProtocols: ["TLSv1.2", "TLSv1.3"] };
     expect(evaluateTls(policy, good, "sessions-dev.agentrelay.com", now)).toEqual([]);
     expect(evaluateTls({ Name: "ELBSecurityPolicy-2016-08", SslProtocols: ["TLSv1", "TLSv1.1", "TLSv1.2"] }, good, "sessions-dev.agentrelay.com", now)[0]).toMatch(/allows TLSv1, TLSv1.1/);
     expect(evaluateTls(policy, { ...good, legacyAccepted: true }, "sessions-dev.agentrelay.com", now)).toEqual(["a TLS 1.0/1.1 handshake succeeded"]);

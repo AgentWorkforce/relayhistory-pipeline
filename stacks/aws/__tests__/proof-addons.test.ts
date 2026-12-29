@@ -231,11 +231,12 @@ describe("ingest exposure (public contract)", () => {
     expect(() => ingressExposure({ rateLimitPer5Min: 5 })).toThrow(/at least 10/);
   });
 
-  it("listens on HTTPS :443 only with the TLS 1.3 policy, and never opens :80", () => {
+  it("listens on HTTPS :443 only with the hybrid TLS policy, and never opens :80", () => {
     expect(JSON.parse(INGEST_LISTEN_PORTS)).toEqual([{ HTTPS: 443 }]);
-    expect(INGEST_SSL_POLICY).toBe("ELBSecurityPolicy-TLS13-1-2-2021-06");
+    expect(INGEST_SSL_POLICY).toBe("ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09");
     const src = readFileSync(fileURLToPath(new URL("../ingress.ts", import.meta.url)), "utf8");
     expect(src).not.toMatch(/alb\.ingress\.kubernetes\.io\/ssl-redirect"|"HTTP":\s*80/);
+    expect(src).toContain('"alb.ingress.kubernetes.io/ssl-policy": INGEST_SSL_POLICY');
     expect(src).toContain('"alb.ingress.kubernetes.io/wafv2-acl-arn": waf.webAclArn');
   });
 
