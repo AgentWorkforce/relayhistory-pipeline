@@ -66,11 +66,12 @@ export function approvalPreferencesRuntimeFromEnv(env: NodeJS.ProcessEnv, fetchI
  */
 export function approvalPreferencesPluginHook(runtime: ApprovalPreferencesRuntime, counts: Record<string, number>) {
   const seen = new Set<string>();
+  let attempts = 0;
   const bump = (key: string) => { counts[key] = (counts[key] ?? 0) + 1; };
   return async (job: Pick<AnalysisJob, "orgId" | "workspaceId">): Promise<void> => {
     const scope = Object.freeze({ orgId: job.orgId, workspaceId: job.workspaceId });
     const key = JSON.stringify([scope.orgId,scope.workspaceId]);
-    if (seen.has(key) || seen.size >= 4) return;
+    if (seen.has(key) || attempts >= 4) return;
     seen.add(key);
     try {
       if (await runtime.policy.enabled({ ...scope }, APPROVAL_PREFERENCES_PLUGIN_ID) !== true) {
@@ -80,6 +81,10 @@ export function approvalPreferencesPluginHook(runtime: ApprovalPreferencesRuntim
         delivery: "approval-shadow", records: APPROVAL_PREFERENCE_BATCH, modelTokens: 0 }) !== true) {
         bump("plugin_approval_preferences_quota_off"); return;
       }
+      // Refused tenants do not consume the four admitted-sweep budget. Check
+      // again after async policy callbacks so concurrent hook calls stay bounded.
+      if (attempts >= 4) return;
+      attempts++;
       await runtime.sweep(scope, APPROVAL_PREFERENCE_BATCH);
       bump("plugin_approval_preferences_swept");
     } catch { bump("plugin_approval_preferences_failed"); }

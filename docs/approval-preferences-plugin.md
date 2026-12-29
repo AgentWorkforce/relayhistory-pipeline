@@ -33,7 +33,8 @@ separate authorization.
 
 The hook uses the registry's policy/admission boundary, with zero model tokens
 and a fixed source-row budget. It sweeps once per tenant per analysis tick and
-at most four tenants per tick. HTTP has a five-second deadline and refuses
+at most four admitted tenants per tick. Disabled or quota-refused tenants do not
+consume that budget; failed HTTP attempts do. HTTP has a five-second deadline and refuses
 redirects. Errors increment `plugin_approval_preferences_failed` and do not
 invalidate completed analysis or skip overlap handling. Retry uses Control's
 transactional cursor and idempotent derived writes. Other counters distinguish

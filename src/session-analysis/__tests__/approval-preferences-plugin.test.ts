@@ -89,3 +89,24 @@ test("real analysis tick contains preference failure and still runs overlap",asy
     expect(counts).toMatchObject({completed:1,plugin_approval_preferences_failed:1});
   } finally {run.mockRestore();}
 });
+
+
+test("disabled or quota-refused scopes cannot starve an admitted canary",async()=>{
+  const written:string[]=[];
+  const hook=approvalPreferencesPluginHook({
+    policy:{enabled:async scope=>!scope.workspaceId.startsWith("disabled"),
+      admit:async ({scope})=>!scope.workspaceId.startsWith("quota")},
+    sweep:async scope=>{written.push(scope.workspaceId);},
+  },{});
+  for(const scope of ["disabled-1","disabled-2","disabled-3","disabled-4","quota-1","quota-2","quota-3","quota-4",workspace,workspace]) {
+    await hook({...job,workspaceId:scope});
+  }
+  expect(written).toEqual([workspace]);
+});
+
+test("concurrent admissions and failed requests still consume at most four attempts",async()=>{
+  let attempts=0;
+  const hook=approvalPreferencesPluginHook({policy:allow,sweep:async()=>{attempts++;throw new Error("unavailable");}},{});
+  await Promise.all(Array.from({length:10},(_,i)=>hook({...job,workspaceId:String(i)})));
+  expect(attempts).toBe(4);
+});
