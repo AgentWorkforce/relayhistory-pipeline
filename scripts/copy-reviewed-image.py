@@ -24,6 +24,7 @@ MAIN_REF = "refs/heads/main"
 # refuses with nothing written.
 RELEASE_BRANCH_SOURCES = {
     "refs/heads/release/schema-cut1-36d1e3d4": "36d1e3d43c3be41a3074b5738122fc7cebcd72b9",
+    "refs/heads/release/schema-indexer-discovery-298c9bdb": "298c9bdbd52155ce769f6648ea478c679f7e144c",
 }
 
 

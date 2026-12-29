@@ -10,10 +10,10 @@ const refuse = (reason) => { throw new Error(`Image release refused: ${reason}`)
 export const MAIN_REF = "refs/heads/main";
 const MAIN_SOURCE = Object.freeze({ ref: MAIN_REF, branch: "main", anchor: null });
 // One-off release-branch sources. Normal publication stays main-only; these are
-// the ONLY other sources: one exact branch under the CI push trigger
-// release/schema-*, one exact commit, its tree and its base on main. The branch
+// the ONLY other sources. Each is one exact branch under the CI push trigger
+// release/schema-*, one exact commit, its tree and its base on main. Each branch
 // is dedicated: not a schema slot name, so releaseAnchorBranch never resolves to
-// it. Its images are tagged selfhost-<sha>, a namespace no main release writes.
+// it. Their images are tagged selfhost-<sha>, a namespace no main release writes.
 // publish:false keeps an already-signed release verifiable after retirement
 // (docs/services-image-release.md, "One-off release-branch source").
 export const RELEASE_BRANCH_SOURCES = Object.freeze([Object.freeze({
@@ -21,6 +21,12 @@ export const RELEASE_BRANCH_SOURCES = Object.freeze([Object.freeze({
   sha: "36d1e3d43c3be41a3074b5738122fc7cebcd72b9",
   tree: "848a6b01edf117cbcb3972c648dfd100958c0fbb",
   base: "947387dfb5021ac8fb1f71fae1e9eae878097bcd",
+  publish: true,
+}), Object.freeze({
+  ref: "refs/heads/release/schema-indexer-discovery-298c9bdb",
+  sha: "298c9bdbd52155ce769f6648ea478c679f7e144c",
+  tree: "873f629592d3fb1b07513cbee5a0be1a2af3d1cd",
+  base: "bda9ce714e9543930f3ca3942cf4a5da3fdf1b47",
   publish: true,
 })]);
 

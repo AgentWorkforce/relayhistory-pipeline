@@ -139,19 +139,24 @@ const branchApi = (refs: any = [exactRef(), { ref: `${pin.ref}-other`, object: {
  const get = async (path: string) => { paths.push(path); return path.includes("/matching-refs/") ? refs : { name: branch, protected: false }; };
  return { get, paths };
 };
-test("pins exactly one dedicated release branch source: exact ref, commit, tree and main base", () => {
+test("pins exactly two dedicated release branch sources: exact ref, commit, tree and main base", () => {
  expect(RELEASE_BRANCH_SOURCES).toEqual([{ ref: "refs/heads/release/schema-cut1-36d1e3d4",
   sha: "36d1e3d43c3be41a3074b5738122fc7cebcd72b9", tree: "848a6b01edf117cbcb3972c648dfd100958c0fbb",
-  base: "947387dfb5021ac8fb1f71fae1e9eae878097bcd", publish: true }]);
- expect(Object.isFrozen(RELEASE_BRANCH_SOURCES) && Object.isFrozen(pin)).toBe(true);
+  base: "947387dfb5021ac8fb1f71fae1e9eae878097bcd", publish: true }, { ref: "refs/heads/release/schema-indexer-discovery-298c9bdb",
+  sha: "298c9bdbd52155ce769f6648ea478c679f7e144c", tree: "873f629592d3fb1b07513cbee5a0be1a2af3d1cd",
+  base: "bda9ce714e9543930f3ca3942cf4a5da3fdf1b47", publish: true }]);
+ expect(Object.isFrozen(RELEASE_BRANCH_SOURCES) && RELEASE_BRANCH_SOURCES.every(Object.isFrozen)).toBe(true);
  // Under the existing ci.yml push trigger, but never a schema-release slot anchor name.
  const ci = readFileSync(new URL("../../../.github/workflows/ci.yml", import.meta.url), "utf8");
  expect(ci).toContain("branches: [main, 'release/schema-*']");
- expect(branch.startsWith("release/schema-")).toBe(true);
- expect(/^release\/schema-(?:[0-9]{6}|96bulls-[0-9]{4})$/.test(branch)).toBe(false);
+ // The workflow receipt accepts only this shape.
+ for (const { ref } of RELEASE_BRANCH_SOURCES) {
+  expect(ref).toMatch(/^refs\/heads\/release\/schema-[a-z0-9][a-z0-9-]*$/);
+  expect(ref).not.toMatch(/^refs\/heads\/release\/schema-(?:[0-9]{6}|96bulls-[0-9]{4})$/);
+ }
  // The copy step carries the same pin.
  const copy = readFileSync(new URL("../../../scripts/copy-reviewed-image.py", import.meta.url), "utf8");
- expect(copy).toContain(`"${pin.ref}": "${pin.sha}",`);
+ for (const { ref, sha } of RELEASE_BRANCH_SOURCES) expect(copy).toContain(`"${ref}": "${sha}",`);
 });
 test("accepts the pinned release branch with its exact commit under the same owner/main identity", () => {
  expect(validateRequest(anchorEnv())).toEqual({ sourceSha: pin.sha, workflowSha: "b".repeat(40), note: "Approved in operator chat", sourceRef: pin.ref });
@@ -174,6 +179,18 @@ for (const [label, patch] of [
  ["trailing newline", { SOURCE_REF: `${pin.ref}\n` }],
  ["upper case main", { SOURCE_REF: "REFS/HEADS/MAIN" }],
 ] as const) test(`refuses wrong source: ${label}`, () => expect(() => validateRequest({ ...anchorEnv(), ...patch })).toThrow("exact pinned release branch source"));
+test("each pinned release branch accepts only its own commit, never another pin's", () => {
+ for (const a of RELEASE_BRANCH_SOURCES) for (const b of RELEASE_BRANCH_SOURCES) {
+  const request = () => validateRequest({ ...anchorEnv(), SOURCE_REF: a.ref, SOURCE_SHA: b.sha });
+  if (a === b) {
+   expect(request().sourceRef).toBe(a.ref);
+   expect(releaseSource(a.ref, a.sha).anchor).toBe(a);
+  } else {
+   expect(request).toThrow("exact pinned release branch source");
+   expect(() => releaseSource(a.ref, b.sha, { publishing: false })).toThrow("exact pinned release branch source");
+  }
+ }
+});
 test("the superseded c96fd08f source (failed CI) is ineligible under any ref", () => {
  const old = "c96fd08f8d08eb3dd2e6680373657218c0c934e2";
  for (const ref of ["refs/heads/release/schema-cut1-c96fd08f", pin.ref]) {
