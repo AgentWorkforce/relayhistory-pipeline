@@ -1,3 +1,4 @@
+import { type ApprovalPreferencesRuntime, approvalPreferencesPluginHook } from "./approval-preferences-plugin.ts";
 /**
  * The session-analysis tick: claim up to `batch` due analysis jobs and run each one
  * (relayhistory worker.ts runSessionAnalysisTick, kind "analysis"). Off unless
@@ -205,6 +206,7 @@ export function analysisTick(deps: {
    * deliveries; when absent the legacy decisionRecords/claims path above remains unchanged.
    */
   relayfactsPlugin?: RelayfactsPluginRuntime;
+  approvalPreferencesPlugin?: ApprovalPreferencesRuntime;
   /**
    * The scheduled-job gate (claims-scheduler.ts scheduledJobGate), wired whenever analysis runs (runtime-deps.ts,
    * whatever the claims flags say): a job the claims scheduler enqueued is failed as `claims_control_off` instead of
@@ -251,9 +253,15 @@ export function analysisTick(deps: {
     // One overlap deadline for the whole tick (hook.ts TICK_BUDGET_MS), shared by every job's hook.
     const overlapTick = deps.overlap?.forTick(counts) ?? null;
     const overlap = overlapTick ? (job: AnalysisJob, output: AnalysisJobOutput) => overlapTick.session(job, output) : null;
-    const onCompleted = relayfacts && overlap
-      ? async (job: AnalysisJob, output: AnalysisJobOutput) => { await relayfacts(job, output); await overlap(job, output); }
-      : relayfacts ?? overlap;
+    const preferences = deps.approvalPreferencesPlugin ? approvalPreferencesPluginHook(deps.approvalPreferencesPlugin, counts) : null;
+    const onCompleted = relayfacts || overlap || preferences
+      ? async (job: AnalysisJob, output: AnalysisJobOutput) => {
+          const preferenceScope = { orgId: job.orgId, workspaceId: job.workspaceId };
+          if (relayfacts) await relayfacts(job, output);
+          if (preferences) await preferences(preferenceScope);
+          if (overlap) await overlap(job, output);
+        }
+      : null;
     for (let i = 0; i < deps.config.batch; i += 1) {
       if (deps.stopping?.()) break;
       const outcome = await runAnalysisJob(

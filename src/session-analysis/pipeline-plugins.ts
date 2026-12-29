@@ -1,6 +1,7 @@
+import { APPROVAL_PREFERENCES_PLUGIN_MANIFEST } from "./approval-preferences-plugin.ts";
 /**
- * Pipeline plugin runtime v1. Manifests are pipeline-team source artifacts in this release: there
- * is no customer manifest loader, prompt/schema input, webhook, or worker execution path.
+ * Pipeline plugin runtime v1. Manifests are pipeline-team source artifacts in this release.
+ * There is no customer manifest loader, prompt/schema input or arbitrary worker execution.
  *
  * Relayfacts is an adapter over the existing 062080/062090 decision records and 062150 claims.
  * It deliberately does not invent generic record history: the tables are current views, their UUIDs
@@ -18,7 +19,7 @@ import type { AnalysisJob, AnalysisJobOutput } from "./processor.ts";
 export const PIPELINE_PLUGIN_API_VERSION = "pipeline.relayhistory.dev/v1alpha1" as const;
 export const RELAYFACTS_PLUGIN_ID = "relayfacts" as const;
 
-export interface PipelinePluginManifest {
+export interface RelayfactsPluginManifest {
   apiVersion: typeof PIPELINE_PLUGIN_API_VERSION;
   kind: "PipelinePlugin";
   metadata: {
@@ -57,7 +58,7 @@ export interface PipelinePluginManifest {
   };
 }
 
-/** The only v1 manifest. `satisfies` makes the source artifact the schema boundary. */
+/** The relayfacts v1 manifest. `satisfies` makes the source artifact the schema boundary. */
 export const RELAYFACTS_PLUGIN_MANIFEST = Object.freeze({
   apiVersion: PIPELINE_PLUGIN_API_VERSION,
   kind: "PipelinePlugin",
@@ -95,10 +96,14 @@ export const RELAYFACTS_PLUGIN_MANIFEST = Object.freeze({
       continuesWhenDisabled: true,
     },
   },
-} as const satisfies PipelinePluginManifest);
+} as const satisfies RelayfactsPluginManifest);
 
-const MANIFESTS: ReadonlyMap<string, PipelinePluginManifest> = new Map([
+export type PipelinePluginManifest = RelayfactsPluginManifest | typeof APPROVAL_PREFERENCES_PLUGIN_MANIFEST;
+export type PipelinePluginId = "relayfacts" | "approval-preferences";
+
+const MANIFESTS: ReadonlyMap<string, PipelinePluginManifest> = new Map<string, PipelinePluginManifest>([
   [RELAYFACTS_PLUGIN_ID, RELAYFACTS_PLUGIN_MANIFEST],
+  ["approval-preferences", APPROVAL_PREFERENCES_PLUGIN_MANIFEST],
 ]);
 
 /** Static registry only: unknown/customer-supplied manifests are not executable in v1. */
@@ -123,11 +128,11 @@ export interface PipelinePluginScope {
  * Only an exact boolean true allows: any other result, or an error, is a fail-closed refusal for this plugin delivery only.
  */
 export interface PipelinePluginPolicy {
-  enabled(scope: PipelinePluginScope, pluginId: typeof RELAYFACTS_PLUGIN_ID): Promise<boolean>;
+  enabled(scope: PipelinePluginScope, pluginId: PipelinePluginId): Promise<boolean>;
   admit(input: {
     scope: PipelinePluginScope;
-    pluginId: typeof RELAYFACTS_PLUGIN_ID;
-    delivery: RelayfactsDelivery;
+    pluginId: PipelinePluginId;
+    delivery: RelayfactsDelivery | "approval-shadow";
     records: number;
     /** Relayfacts reuses the completed analysis and runs no plugin model. */
     modelTokens: 0;

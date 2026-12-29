@@ -1,3 +1,4 @@
+import { approvalPreferencesRuntimeFromEnv } from "./approval-preferences-plugin.ts";
 /**
  * The one builder of analysisTick's dependencies (worker.ts), shared by every runtime that runs
  * the session-analysis job processor:
@@ -89,6 +90,7 @@ export function analysisTickDeps(inputs: AnalysisRuntimeInputs): AnalysisTickDep
   const env = inputs.env ?? process.env;
   const makeEraser = inputs.eraserFactory ?? createS3Eraser;
   const key = inputs.modelKey;
+  const approvalPreferencesPlugin = approvalPreferencesRuntimeFromEnv(env);
   const transport = key ? createAnalysisTransport({ apiKey: () => key }) : null;
   // OVERLAP_ALERTS_WORKSPACES unset = null (nothing read, nothing runs); set = every value checked now (config.ts).
   // A refused setting turns overlap alerts off with its code logged (never a value), never analysis or the runtime.
@@ -120,6 +122,7 @@ export function analysisTickDeps(inputs: AnalysisRuntimeInputs): AnalysisTickDep
     },
     transport,
     ...(overlap ? { overlap } : {}),
+    ...(approvalPreferencesPlugin ? { approvalPreferencesPlugin } : {}),
     // SUMMARY_DECISION_RECORDS_ENABLED is the outer gate (decisions, unchanged); SESSION_INTEL_CLAIMS_ENABLED
     // inside it adds the claims port (claims.ts) next to it.
     ...(decisionRecordsEnabled(env)
