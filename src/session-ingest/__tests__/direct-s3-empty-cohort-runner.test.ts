@@ -43,7 +43,8 @@ let dir = "", fake = "", state = "", cohort = "";
 let host = "";
 function shAt(stateRoot: string, ...a: string[]) {
   const r = Bun.spawnSync(["bash", SCRIPT, ...a], {
-    env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin:/opt/homebrew/bin`, FAKE: fake, HOME: dir,
+    // /usr/bin/core_perl: Arch Linux keeps the script's `shasum` there, outside /usr/bin.
+    env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin:/usr/bin/core_perl:/opt/homebrew/bin`, FAKE: fake, HOME: dir,
       DIRECT_S3_STATE: stateRoot, DIRECT_S3_POLL_SECONDS: "0", DIRECT_S3_EXECUTOR_HOST: host },
   });
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
