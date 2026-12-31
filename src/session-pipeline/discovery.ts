@@ -15,7 +15,7 @@
 import { normalizeEtag, RETENTION_BUCKET_HARNESS } from "@rhc/lib/pipeline/adapter.ts";
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
 import { objectKey, parseSessionKey, type ObjectMeta, type ObjectStore } from "../shared/vendor.ts";
-import { log } from "../shared/log.ts";
+import { errorFields, log } from "../shared/log.ts";
 import { listedManifest, livePointerEtags, reconcileRecent, type ListedManifest } from "./lambda.ts";
 
 export type FolderStore = Pick<ObjectStore, "head" | "list"> & Required<Pick<ObjectStore, "listFolder">>;
@@ -145,6 +145,8 @@ export interface PointerCheck {
   changed: ListedManifest[];
   gone: string[];
   checked: number;
+  /** Manifests the store did not answer for. Nothing is known about them: they are in neither list. */
+  errors: number;
   /** Where the round over all pointers continues; undefined: from the start. */
   after?: string;
 }
@@ -156,6 +158,9 @@ const LIVE = `deleted_at IS NULL AND manifest_key LIKE $1 ESCAPE '\\' AND manife
  * indexed again after each update, and the next `ROUND_POINTERS` in key order, so an old session that gets a message
  * after a long pause, or loses its manifest, is noticed within one round. A manifest that is new altogether has no
  * pointer: recentSessions and the sweep find it.
+ *
+ * A manifest the store fails on is counted and passed over, so one that always fails cannot stop the others from being
+ * checked; the next round tries it again. When nothing could be checked the store is down, and the round stays put.
  */
 export async function checkPointers(deps: {
   store: FolderStore; db: SqlExecutor; keyPrefix: string; deadline: number; now: () => number; after?: string; hot?: number; round?: number;
@@ -170,11 +175,11 @@ export async function checkPointers(deps: {
   const round = (await db.query<Row>(
     `SELECT manifest_key, manifest_etag FROM sessions.session_index WHERE ${LIVE} AND ($3::text IS NULL OR manifest_key > $3) ORDER BY manifest_key LIMIT $2::int`,
     [under, roundSize, deps.after ?? null])).rows;
-  const out: PointerCheck = { changed: [], gone: [], checked: 0 };
+  const out: PointerCheck = { changed: [], gone: [], checked: 0, errors: 0 };
+  let failure: unknown;
   const stop = () => deps.now() >= deps.deadline;
-  const check = async (row: Row) => {
+  const read = async (row: Row) => {
     const head = await store.head(objectKey(row.manifest_key));
-    out.checked += 1;
     if (!head) out.gone.push(row.manifest_key);
     else if (!row.manifest_etag || normalizeEtag(head.version.eTag) !== row.manifest_etag) {
       // The queue compares revisions as listings report them, and a HEAD can differ (S3 adds a version id, GCS has
@@ -182,7 +187,12 @@ export async function checkPointers(deps: {
       const page = await store.listFolder(objectKey(row.manifest_key.slice(0, row.manifest_key.lastIndexOf("/"))));
       out.changed.push(...page.items.flatMap((item) => listedManifest(item) ?? []));
     }
+    out.checked += 1;
   };
+  const check = (row: Row) => read(row).catch((error) => {
+    out.errors += 1;
+    failure = error;
+  });
   await each(hot, stop, check);
   const seen = new Set(hot.map((row) => row.manifest_key));
   // In slices, so the round continues after the last one that was checked whole.
@@ -194,8 +204,10 @@ export async function checkPointers(deps: {
     reached += slice.length;
     after = slice.at(-1)!.manifest_key;
   }
-  const wrapped = reached === round.length && round.length < roundSize;
-  if (!wrapped && after !== undefined) out.after = after;
+  if (out.errors) log.warn("pipeline consumer pointer check: manifests not read; a later tick tries them again", { ...errorFields(failure), failed: out.errors, count: out.checked });
+  if (out.errors && !out.checked) after = deps.after;
+  else if (reached === round.length && round.length < roundSize) after = undefined;
+  if (after !== undefined) out.after = after;
   if (reached < round.length) log.warn("pipeline consumer pointer check stopped at its bound; the next tick continues", { count: out.checked });
   return out;
 }

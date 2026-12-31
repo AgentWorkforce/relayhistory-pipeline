@@ -129,7 +129,8 @@ first uploaded more than 7 days after it started is found by the sweep, not by t
 
 A scan writes every pointer it found first, then runs search passes only until the next scan is due
 (`CONSUMER_RECONCILE_EVERY_MINUTES`; at least half that time, and at least one pass). The sessions left wait in
-`sessions.search_consumer_pending` with 0 attempts. They run oldest first, and get at least half of the search time.
+`sessions.search_consumer_pending` with 0 attempts. They run oldest first, in every scan. When the passes over what the
+scan found run past its end, the waiting sessions still get as long as those took, at most half the scan interval.
 Waiting is not a failure and never leads to a dead letter. Removals of deleted sessions do not wait. A pass that has
 started is never cut off, so a new session can still wait for the longest single pass.
 
