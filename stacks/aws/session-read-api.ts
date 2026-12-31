@@ -77,6 +77,8 @@ export interface SessionReadApiInputs {
    * provisioned session-read-api secret must contain work_groups_cursor_key before this can return pages.
    */
   workGroups?: boolean;
+  /** Serve POST /v1/sessions/visibility (READ_API_SESSION_VISIBILITY_ENABLED=true). Default off. */
+  sessionVisibility?: boolean;
   /** Comma-separated workspace IDs or "*". Absent or empty denies every workspace. */
   workGroupsWorkspaces?: string;
 }
@@ -107,7 +109,7 @@ export function assertSessionReadApiInputs(p: unknown, refuse: (why: string) => 
     refuse("transcriptStore.sessionReadApi must be a plain object");
   const v = p as Record<string, unknown>;
   for (const k of Object.keys(v))
-    if (k !== "completeSince" && k !== "origin" && k !== "reservedConcurrency" && k !== "analysisBucket" && k !== "briefSummary" && k !== "listShortSummary" && k !== "listReadiness" && k !== "relayfacts" && k !== "workGroups" && k !== "workGroupsWorkspaces")
+    if (k !== "completeSince" && k !== "origin" && k !== "reservedConcurrency" && k !== "analysisBucket" && k !== "briefSummary" && k !== "listShortSummary" && k !== "listReadiness" && k !== "relayfacts" && k !== "workGroups" && k !== "sessionVisibility" && k !== "workGroupsWorkspaces")
       refuse(`transcriptStore.sessionReadApi.${k} is not a known setting`);
   if (typeof v.completeSince !== "string" || (v.completeSince !== "epoch" && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(v.completeSince)))
     refuse('transcriptStore.sessionReadApi.completeSince must be an ISO UTC timestamp or "epoch"');
@@ -115,7 +117,7 @@ export function assertSessionReadApiInputs(p: unknown, refuse: (why: string) => 
     refuse("transcriptStore.sessionReadApi.origin must be this function's us-east-1 Function URL origin (no path)");
   if (v.analysisBucket !== undefined && typeof v.analysisBucket !== "boolean")
     refuse("transcriptStore.sessionReadApi.analysisBucket must be a boolean");
-  for (const k of ["briefSummary", "listShortSummary", "listReadiness", "relayfacts", "workGroups"] as const)
+  for (const k of ["briefSummary", "listShortSummary", "listReadiness", "relayfacts", "workGroups", "sessionVisibility"] as const)
     if (v[k] !== undefined && typeof v[k] !== "boolean") refuse(`transcriptStore.sessionReadApi.${k} must be a boolean`);
   if (v.workGroupsWorkspaces !== undefined &&
       (typeof v.workGroupsWorkspaces !== "string" || (v.workGroupsWorkspaces.trim() && !isWorkGroupsWorkspaceList(v.workGroupsWorkspaces))))
@@ -179,6 +181,7 @@ export function sessionReadApiEnv(i: { stage: string; names: SessionReadApiNames
     ...(i.p.listReadiness === true ? { READ_API_LIST_READINESS_ENABLED: "true" } : {}),
     ...(i.p.relayfacts === true ? { READ_API_RELAYFACTS_ENABLED: "true" } : {}),
     ...(i.p.workGroups === true ? { READ_API_WORK_GROUPS_ENABLED: "true" } : {}),
+    ...(i.p.sessionVisibility === true ? { READ_API_SESSION_VISIBILITY_ENABLED: "true" } : {}),
     ...(i.p.workGroupsWorkspaces?.trim() ? { [READ_API_WORK_GROUPS_WORKSPACES]: i.p.workGroupsWorkspaces } : {}),
     NODE_OPTIONS: "--enable-source-maps",
   };

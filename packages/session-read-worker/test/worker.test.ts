@@ -1014,15 +1014,21 @@ describe("session analysis (READ_API_ANALYSIS_ENABLED; lane F1)", () => {
   };
   const analysisSql = (f: Fake) => f.seen.filter((q) => q.text === ANALYSIS_READ_SQL || q.text === ANALYSIS_ADMIT_SQL);
 
-  test("methodAllowed: GET everywhere; POST only on exactly /v1/sessions/:id/analysis with the exact flag", () => {
+  test("methodAllowed: GET everywhere; visibility POST exact; analysis POST needs the exact flag", () => {
     const on = { READ_API_ANALYSIS_ENABLED: "true" };
     expect(methodAllowed("GET", "/v1/events", {})).toBe(true);
     expect(methodAllowed("POST", "/v1/sessions/s-1/analysis", on)).toBe(true);
+    expect(methodAllowed("POST", "/v1/sessions/visibility", {})).toBe(true);
+    for (const path of ["/v1/sessions/visibility/", "/v1/sessions//visibility", "/v2/sessions/visibility"])
+      expect(methodAllowed("POST", path, {}), path).toBe(false);
     for (const flag of [undefined, "", "1", "TRUE", " true", "true ", "on"]) expect(methodAllowed("POST", "/v1/sessions/s-1/analysis", { READ_API_ANALYSIS_ENABLED: flag }), String(flag)).toBe(false);
     for (const path of ["/v1/events", "/v1/sessions/s-1/summary", "/v1/sessions/s-1/analysis/", "/v1/sessions/s-1/analysis/x", "/v1/sessions//analysis", "/v1/sessions/a/b/analysis", "/v2/sessions/s-1/analysis", "/v1/sessions/s-1/analysisx", "/v1/coordination/advisories/a-1/ack"]) {
       expect(methodAllowed("POST", path, on), path).toBe(false);
     }
-    for (const method of ["PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]) expect(methodAllowed(method, "/v1/sessions/s-1/analysis", on), method).toBe(false);
+    for (const method of ["PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]) {
+      expect(methodAllowed(method, "/v1/sessions/s-1/analysis", on), method).toBe(false);
+      expect(methodAllowed(method, "/v1/sessions/visibility", on), method).toBe(false);
+    }
   });
 
   test("flag off (every value but exactly \"true\"): GET 501 analysis_not_configured, POST 405, no analysis SQL, no admission connection, no object read", async () => {

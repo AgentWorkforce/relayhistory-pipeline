@@ -164,6 +164,7 @@ BEGIN
          'sessions.session_intel_workspace_claims_v1(text,text,text[],integer)',
          'sessions.session_share_check_for(text,text,text,timestamp with time zone)',
          'sessions.session_summary_activity_for(text,timestamp with time zone,timestamp with time zone)',
+         'sessions.session_visibility_v1(text,text,text,jsonb)',
          'sessions.work_groups_page_v1(text,text,text,text,text,integer)')
   LOOP
     v_problems := array_append(v_problems, (format('EXECUTE on security definer %s', v_row.fn))::text);

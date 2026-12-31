@@ -425,6 +425,36 @@ describe("work-groups wiring (READ_API_WORK_GROUPS_ENABLED)", () => {
   });
 });
 
+describe("session-visibility wiring (READ_API_SESSION_VISIBILITY_ENABLED)", () => {
+  const LAMBDA_SECRET = JSON.stringify({
+    supabase_url: PG_URL,
+    clickhouse: { url: "https://ch.example.invalid:8443", user: "reader", password: "p", database: "relay_search" },
+  });
+  const buildLambda = (env: NodeJS.ProcessEnv) => readApiDepsFromSecret(LAMBDA_SECRET, { READ_API_COMPLETE_SINCE: "epoch", ...env }, undefined, { entry: "lambda" });
+
+  test("only exact true wires the read-only source and the work-groups workspace allowlist", async () => {
+    for (const value of [undefined, "", "1", "TRUE", "yes", " true"]) {
+      const env = value === undefined ? {} : { READ_API_SESSION_VISIBILITY_ENABLED: value };
+      for (const built of [await buildLambda(env), await build({ ...ENV, ...env })]) {
+        try { expect([value, built.deps.sessionVisibility]).toEqual([value, undefined]); }
+        finally { await built.close(); }
+      }
+    }
+    const lambda = await buildLambda({ READ_API_SESSION_VISIBILITY_ENABLED: "true", READ_API_WORK_GROUPS_WORKSPACES: "lambda-workspace" });
+    const service = await build({ ...ENV, READ_API_SESSION_VISIBILITY_ENABLED: "true", READ_API_WORK_GROUPS_WORKSPACES: "service-workspace" });
+    try {
+      expect(lambda.deps.sessionVisibility?.enabled).toBe(true);
+      expect(lambda.deps.sessionVisibility?.workspaces).toEqual(new Set(["lambda-workspace"]));
+      expect(typeof lambda.deps.sessionVisibility?.source.visible).toBe("function");
+      expect(service.deps.sessionVisibility?.enabled).toBe(true);
+      expect(service.deps.sessionVisibility?.workspaces).toEqual(new Set(["service-workspace"]));
+    } finally {
+      await lambda.close();
+      await service.close();
+    }
+  });
+});
+
 describe("summary search backend selector (READ_API_SUMMARY_SEARCH_BACKEND)", () => {
   const LAMBDA_SECRET = JSON.stringify({
     supabase_url: PG_URL,
