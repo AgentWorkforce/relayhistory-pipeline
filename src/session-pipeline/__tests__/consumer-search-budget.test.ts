@@ -132,7 +132,7 @@ describe("processBatch search budget", () => {
     expect(live).toEqual(["s@live"]);
   });
 
-  test("a session too large to read whole: the short pass at once, the long one last, the least tried first", async () => {
+  test("a session too large to read whole: the short pass at once; the long one last in found work, the least tried first, and in its place in waiting work", async () => {
     let clock = T0;
     const order: string[] = [], left: string[][] = [], ended: unknown[] = [];
     const tries: Record<string, number> = { "x@gone": 1, "y@gone": 0, "spent@gone": Infinity };
@@ -160,10 +160,15 @@ describe("processBatch search budget", () => {
     // Their turn in the queue: like any other scope, one at least.
     order.length = left.length = 0;
     await run(false, 0, ["spent@gone", "x@gone"]);
-    expect(order).toEqual(["short:spent", "short:x", "pass:x"]);
-    expect(left).toEqual([["spent@gone"]]);
+    expect(order).toEqual(["short:spent", "short:x", "pass:spent"]);
+    expect(left).toEqual([["x@gone"]]);
+    // In the order of the queue among the others, before or after them.
+    order.length = left.length = 0;
     await run(false, 0, ["a", "x@gone"]);
-    expect(order.slice(3)).toEqual(["short:x", "pass:a"]);
+    await run(false, 0, ["x@gone", "a"]);
+    await run(false, 15 * MINUTE, ["a", "x@gone", "b", "y@gone"]);
+    expect(order).toEqual(["short:x", "pass:a", "short:x", "pass:x", "short:x", "short:y", "pass:a", "pass:x"]);
+    expect(left).toEqual([["x@gone"], ["a"], ["b"], ["y@gone"]]);
   });
 
   test("removals run first and never wait; one other scope still runs", async () => {

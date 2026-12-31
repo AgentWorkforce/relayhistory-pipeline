@@ -1021,13 +1021,20 @@ export async function reconcileStaleProjections(
     let after: string | undefined;
     for (let page = 0; ; page += 1) {
       const partial = await partials(tenant, after);
-      for (const session of partial.sessions) {
-        after = session;
-        const { rows: keys } = await db.query<{ manifest_key: string; harness: string; session_id: string }>(
-          `SELECT manifest_key, harness, session_id FROM sessions.session_index
-           WHERE org_id=$1 AND workspace_id=$2 AND (session_id=$3 OR canonical_session_id=$3) AND deleted_at IS NULL AND manifest_key LIKE $4 ESCAPE '\\'`,
-          [tenant.orgId, tenant.workspaceId, session, `${likeEscape(keyPrefix)}/%`],
+      // One read of the tenant per page: `partials` has just made one, and a lookup per session is only fast while the
+      // table's statistics are good. The sub-selects are hashed whatever those say.
+      const live = new Map<string, { manifest_key: string; harness: string; session_id: string }[]>(partial.sessions.map((session) => [session, []]));
+      if (live.size) {
+        const { rows } = await db.query<{ manifest_key: string; harness: string; session_id: string; canonical_session_id: string | null }>(
+          `SELECT manifest_key, harness, session_id, canonical_session_id FROM sessions.session_index
+           WHERE org_id=$1 AND workspace_id=$2 AND deleted_at IS NULL AND manifest_key LIKE $4 ESCAPE '\\'
+             AND (session_id IN (SELECT unnest($3::text[])) OR canonical_session_id IN (SELECT unnest($3::text[])))`,
+          [tenant.orgId, tenant.workspaceId, [...live.keys()], `${likeEscape(keyPrefix)}/%`],
         );
+        for (const row of rows) for (const id of new Set([row.session_id, row.canonical_session_id])) if (id !== null) live.get(id)?.push(row);
+      }
+      for (const [session, keys] of live) {
+        after = session;
         sessions.add(sessionTag(tenant.orgId, tenant.workspaceId, session));
         stale += keys.length;
         // One waiting key is enough for its scope: the pass covers every manifest of it. A canonical session's other
@@ -1128,6 +1135,8 @@ export async function collectFreshnessSend(
     queue?: (scopes: { key: string }[][]) => Promise<void>;
     /** Tombstones whose rows a complete pass of this process has removed. */
     removed?: ReadonlySet<string>;
+    /** Takes a failure to list the stale sessions: the tombstones are still sent, and `overflow` is set. Absent: it throws. */
+    staleFailed?: (error: unknown) => void;
   } = {},
 ): Promise<FreshnessCollection> {
   const dedupe = makeDedupe(db, backendId);
@@ -1137,7 +1146,11 @@ export async function collectFreshnessSend(
   const tombKept: string[] = [];
   const gatedTomb = gateDeferredSends(deferred, async (body) => { tombKept.push(body); });
   const tombstones = await reconcileTombstonedScopes(db, runInTenant, backendId, keyPrefix, limit, gatedTomb.send, indexInPostgres);
-  const freshness = await reconcileStaleProjections(db, partials, keyPrefix, gatedStale.send, waiting);
+  const freshness = await reconcileStaleProjections(db, partials, keyPrefix, gatedStale.send, waiting).catch((error) => {
+    if (!options.staleFailed) throw error;
+    options.staleFailed(error);
+    return { stale: 0, overflow: true, waiting: 0, sessions: new Set<string>(), tenants: new Set<string>() };
+  });
   const staleAlive = await dedupe(staleKept);
   // A manifest is listed once per stale session it belongs to: one stored under `s_x` whose canonical id is `s/x`
   // belongs to both, and both are stale when another machine's manifest has no canonical id.
@@ -1167,6 +1180,9 @@ function byScope(keys: readonly string[]): { key: string }[][] {
   return [...scopes.values()];
 }
 
+/** Keys one read of tombstonesOwed looks for: few enough that PostgreSQL always hashes the list (work_mem). */
+const OWED_SLICE = 5_000;
+
 /**
  * Which listed tombstones still owe a removal. One with no live sibling does until its scope is erased. One whose
  * canonical session is live elsewhere is listed on every tick, because that session's own rows match the backstop.
@@ -1182,7 +1198,7 @@ function byScope(keys: readonly string[]): { key: string }[][] {
  * With the stored form it is listed for as long as the session has rows; with the original id, only while that id has
  * rows, so on Postgres being listed again means it owes a removal again.
  *
- * Unknown keys count as owed.
+ * Unknown keys count as owed, and so does every key when the lookup fails.
  */
 async function tombstonesOwed(
   db: SqlExecutor, keys: string[], stale: { sessions: ReadonlySet<string>; tenants: ReadonlySet<string>; overflow: boolean },
@@ -1191,23 +1207,45 @@ async function tombstonesOwed(
   const owed = new Map(keys.map((key) => [key, true]));
   const settled = new Set<string>();
   if (!keys.length || stale.overflow) return { owed, settled };
-  const { rows } = await db.query<{ k: string; o: string; w: string; s: string; stored: boolean; live: string[] }>(
-    `SELECT t.manifest_key AS k, t.org_id AS o, t.workspace_id AS w, coalesce(t.canonical_session_id,t.session_id) AS s,
-            coalesce(t.canonical_session_id,t.session_id)=t.session_id AS stored,
-            array_agg(DISTINCT coalesce(l.canonical_session_id,l.session_id)) AS live
-       FROM sessions.session_index t JOIN sessions.session_index l
-         ON l.org_id=t.org_id AND l.workspace_id=t.workspace_id AND l.harness=t.harness AND l.deleted_at IS NULL
-        AND (l.session_id=t.session_id OR coalesce(l.canonical_session_id,l.session_id)=coalesce(t.canonical_session_id,t.session_id))
-      WHERE t.manifest_key = ANY($1::text[]) AND t.deleted_at IS NOT NULL
-      GROUP BY 1, 2, 3, 4, 5`,
-    [keys]);
-  for (const r of rows) {
-    const shared = r.live.includes(r.s);
-    if (!shared && !(removed.has(r.k) && (r.stored || !indexInPostgres))) continue;
-    const current = !(shared ? [r.s] : r.live).some((id) => stale.sessions.has(sessionTag(r.o, r.w, id)));
+  type Row = { org_id: string; workspace_id: string; harness: string; session_id: string; id: string };
+  const idOf = (r: Row, id: string) => JSON.stringify([r.org_id, r.workspace_id, r.harness, id]);
+  const gone: (Row & { manifest_key: string })[] = [];
+  /** Live ids by stored id, and all of them. */
+  const live = new Map<string, Set<string>>(), ids = new Set<string>();
+  try {
+    // Two reads of the table per slice and no join (IS TRUE keeps IN from becoming one): the lists are hashed, so the
+    // time does not depend on the plan. A join of deletions with live rows can turn into comparing them all: with OR
+    // for the two id forms it always does, and with one lookup per form it does while the table has no statistics,
+    // when all of its indexes look equally good.
+    for (let i = 0; i < keys.length; i += OWED_SLICE) {
+      const { rows } = await db.query<Row & { manifest_key: string }>(
+        `SELECT manifest_key, org_id, workspace_id, harness, session_id, coalesce(canonical_session_id,session_id) AS id FROM sessions.session_index
+          WHERE deleted_at IS NOT NULL AND (manifest_key IN (SELECT unnest($1::text[]))) IS TRUE`,
+        [keys.slice(i, i + OWED_SLICE)]);
+      if (!rows.length) continue;
+      gone.push(...rows);
+      const siblings = await db.query<Row>(
+        `SELECT org_id, workspace_id, harness, session_id, coalesce(canonical_session_id,session_id) AS id FROM sessions.session_index
+          WHERE deleted_at IS NULL AND (session_id IN (SELECT unnest($1::text[])) OR coalesce(canonical_session_id,session_id) IN (SELECT unnest($2::text[])))`,
+        [[...new Set(rows.map((r) => r.session_id))], [...new Set(rows.map((r) => r.id))]]);
+      for (const r of siblings.rows) {
+        ids.add(idOf(r, r.id));
+        const stored = idOf(r, r.session_id);
+        live.set(stored, (live.get(stored) ?? new Set()).add(r.id));
+      }
+    }
+  } catch (error) {
+    // It only spares passes, and must not stop the erasures: without it every listed removal runs, as an unknown one does.
+    log.warn("pipeline consumer removal check failed; every listed removal is owed", { ...errorFields(error), count: keys.length });
+    return { owed, settled };
+  }
+  for (const r of gone) {
+    const shared = ids.has(idOf(r, r.id)), beside = live.get(idOf(r, r.session_id));
+    if (!shared && !(beside && removed.has(r.manifest_key) && (r.id === r.session_id || !indexInPostgres))) continue;
+    const current = !(shared ? [r.id] : [...beside!]).some((id) => stale.sessions.has(sessionTag(r.org_id, r.workspace_id, id)));
     // A tenant with live manifests only under another key prefix was not looked at.
-    if (current && stale.tenants.has(sessionTag(r.o, r.w, ""))) settled.add(r.k);
-    owed.set(r.k, !current && !removed.has(r.k));
+    if (current && stale.tenants.has(sessionTag(r.org_id, r.workspace_id, ""))) settled.add(r.manifest_key);
+    owed.set(r.manifest_key, !current && !removed.has(r.manifest_key));
   }
   return { owed, settled };
 }
@@ -1810,6 +1848,7 @@ export function createServiceTick(deps: ServiceTickDeps): () => Promise<Consumer
     let backlog = false;
     let deadline = 0;
     let searchFrom = 0;
+    let staleError: { error: unknown } | undefined;
     const requeued: string[] = [];
     const summary = await runConsumerTick(
       {
@@ -1829,7 +1868,7 @@ export function createServiceTick(deps: ServiceTickDeps): () => Promise<Consumer
           const waiting = await loadPendingWaiting(db, backendId);
           const collected = await collectFreshnessSend(
             db, backendId, keyPrefix, deps.partials, tenantRunner, MAX_PENDING_ROWS, deferred, send, config.searchBackend === "postgres", waiting,
-            { queue: (scopes) => storeDeferred(db, backendId, scopes, new Date(clock())), removed },
+            { queue: (scopes) => storeDeferred(db, backendId, scopes, new Date(clock())), removed, staleFailed: (error) => { staleError = { error }; } },
           );
           tombstones = collected.tombstones;
           for (const key of removed) if (!tombstones.has(key)) removed.delete(key);
@@ -1874,6 +1913,8 @@ export function createServiceTick(deps: ServiceTickDeps): () => Promise<Consumer
     // Attempts are persisted above, so rethrowing still converges: the
     // failure counter in serve counts this tick, and five in a row exit.
     if (summary.batchError !== undefined) throw summary.batchError;
+    // The same for a stale list that could not be read: the removals and what was found had their passes first.
+    if (staleError !== undefined) throw (staleError as { error: unknown }).error;
 
     deadline = Math.max(deadline, clock() + Math.min(clock() - searchFrom, everyMs / 2));
     let waitingRun = 0;
