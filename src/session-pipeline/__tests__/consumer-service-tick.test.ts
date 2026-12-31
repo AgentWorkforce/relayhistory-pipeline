@@ -389,6 +389,15 @@ describe("a store that fails on some manifests", () => {
     expect(await check(keys[2]!)).toEqual({ changed: [], gone: [], checked: 0, errors: 1, after: keys[2]! });
   }, 30_000);
 
+  test("a folder that cannot be listed hides only its own sessions", async () => {
+    const w = world();
+    const bad = manifest("bad", "2026/11/10", "m1"), good = manifest("good", "2026/11/10", "m2"), nested = manifest("nested", "2026/11/09", "m2");
+    for (const k of [bad, good, nested]) w.listed.put(k);
+    w.listed.fail = (op, path) => { if (op === "folder" && (path.endsWith("/m=m1") || path.endsWith("/s=nested"))) throw new Error("denied"); };
+    const out = await recentSessions({ store: w.listed.store, db, keyPrefix: KP, since: new Date(0), now: () => w.clock.at, deadline: w.clock.at + DAY });
+    expect(out.manifests.map((m) => m.key)).toEqual([good]);
+  }, 30_000);
+
   test("the pointer check goes on when the recent-day pass fails, and the service keeps its place in the round", async () => {
     const w = world();
     const keys = await indexed(w, 3);
@@ -585,6 +594,25 @@ describe("the search budget in the service tick", () => {
     w.listed.put(m1);
     for (let i = 0; i < 3; i++) await w.tick();
     expect(passes()).toBe(done + 1);
+  }, 60_000);
+
+  test("a session some of whose machines carry its original id and others its stored form, all stale, does not stop the tick", async () => {
+    const w = world();
+    const both = [manifest("s_x", "2026/11/09", "m1"), manifest("s_x", "2026/11/09", "m2")];
+    await reindexed(w, both);
+    await db.query("UPDATE sessions.session_index SET canonical_session_id='s/x' WHERE machine_id='m1'");
+    // The freshness check of the search state itself: both forms are stale, and the first manifest belongs to both.
+    const real = createServiceTick({
+      db, config: { backendId: B, keyPrefix: KP, lookbackMinutes: 30, everyMinutes: 5, searchBackend: "postgres" }, store: w.listed.store,
+      pointer: { reader: { provider: "s3" } } as never, search: {} as never, tenantRunner: runner, now: () => w.clock.at,
+      partials: (tenant, after) => state.partials(tenant, { limit: 1000, ...(after === undefined ? {} : { after }) }),
+    });
+    expect((await state.partials({ orgId: "o", workspaceId: "w" }, { limit: 10 })).sessions).toEqual(["s/x", "s_x"]);
+    const fresh = manifest("fresh");
+    w.listed.put(fresh);
+    expect(await real()).toMatchObject({ failed: 0 });
+    expect(w.wasReadable(fresh)).toBeDefined();
+    expect(w.searches.filter((s) => s === "s_x").length).toBe(1);
   }, 60_000);
 
   test("a session with several machines gets one pass, also when its rows were queued in different ticks", async () => {
