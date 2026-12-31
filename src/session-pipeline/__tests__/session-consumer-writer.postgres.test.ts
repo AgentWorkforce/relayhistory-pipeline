@@ -88,6 +88,7 @@ import {
   stripPsqlMeta,
 } from "../consumer-bootstrap.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
+import { manyDeletions } from "./many-deletions.ts";
 
 const ownerUrl = process.env.SESSION_PIPELINE_TEST_PG_URL;
 const writerUrl = process.env.SESSION_PIPELINE_TEST_WRITER_PG_URL;
@@ -1570,6 +1571,16 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
       }
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  }, 300_000);
+
+  test("as the writer role: the freshness check stays linear with thousands of deletions beside thousands of live and stale sessions", async () => {
+    // The operator: only a superuser may load rows with the triggers off.
+    const operator = new pg.Pool({ connectionString: process.env.SESSION_PIPELINE_TEST_OPERATOR_PG_URL ?? ownerUrl, max: 1 });
+    try {
+      await manyDeletions({ exec: (sql) => operator.query(sql) }, wpool, writerRun, `${BACKEND}-many`, "96bulls-many", `${ORG}-many`);
+    } finally {
+      await operator.end();
     }
   }, 300_000);
 });

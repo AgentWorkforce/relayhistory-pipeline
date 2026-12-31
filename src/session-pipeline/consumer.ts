@@ -64,8 +64,9 @@ export interface RequeueOptions {
 /**
  * A time limit on the search stage of one batch (the self-host consumer's tick only). Every pointer of the batch is
  * still written first. Past the deadline no further scope is started, and its messages go to `defer`: neither
- * failed nor requeued, only not run yet. Two exceptions: an urgent scope (see `searchQueue`) always runs, and at
- * least one other scope runs per batch, whatever the urgent ones cost. A running scope is never interrupted.
+ * failed nor requeued, only not run yet. Two exceptions: an urgent scope (one that removes
+ * rows: a deleted, moved or tombstoned manifest) always runs, before the others, and at least one other scope runs per
+ * batch, whatever the urgent ones cost. A running scope is never interrupted.
  * An urgent scope too large to read whole is urgent only in part, see `large`.
  */
 export interface SearchBudget {
@@ -85,9 +86,10 @@ export interface SearchBudget {
   /**
    * How a session too large to read whole gets its removals. Its long pass often cannot finish them (a size refusal
    * deletes nothing), so running it at once on every batch would cost minutes each time for no result. First, always
-   * and at once: a pass that stops before the long read, after erasing what needs no read. Then, with the batch's
-   * other scopes done, the long pass: in a batch of found work (`first`) one of them runs whatever the time, the one
-   * tried least; the others, and one whose `tries` are used up, only take a turn. Absent: every urgent scope runs whole.
+   * and at once: a pass that stops before the long read, after erasing what needs no read. Then the long pass. In a
+   * batch of found work (`first`) it comes after the other scopes: one of them runs whatever the time, the one tried
+   * least; the others, and one whose `tries` are used up, only take a turn. In a batch of waiting work it has its place
+   * in batch order, like any other scope. Absent: every urgent scope runs whole.
    */
   large?: {
     first: boolean;
@@ -98,12 +100,6 @@ export interface SearchBudget {
   };
   /** Default Date.now. */
   now?: () => number;
-}
-
-/** Scopes that remove rows first (deleted, moved or tombstoned manifests), then the rest in batch order. */
-function searchQueue<T extends { urgent: boolean }>(scopes: Iterable<T>): T[] {
-  const all = [...scopes];
-  return [...all.filter((s) => s.urgent), ...all.filter((s) => !s.urgent)];
 }
 
 export interface ConsumerDeps {
@@ -575,30 +571,34 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     };
     // With the large-scope lane a long pass never runs here.
     const large = deps.largeHandoff ? undefined : budget?.large;
-    const long: Entry[] = [];
-    for (const entry of budget ? searchQueue(scopes.values()) : scopes.values()) {
-      if (delegated.has(scopeId(entry.scope)) || entry.messageIds.every((id) => failed.has(id))) continue;
-      if (budget && !entry.urgent) {
-        if (ranOne && budgetNow() >= deadline) {
-          budget.defer(entry.messageIds);
-          deferred += 1;
-          continue;
-        }
-        ranOne = true;
+    const skip = (entry: Entry) => delegated.has(scopeId(entry.scope)) || entry.messageIds.every((id) => failed.has(id));
+    /** Past the deadline a scope is left for a later batch, unless `anyway`. */
+    const inTurn = async (entry: Entry, anyway: boolean) => {
+      if (budget && !anyway && budgetNow() >= deadline) {
+        budget.defer(entry.messageIds);
+        deferred += 1;
+        return;
       }
-      if (await pass(entry, entry.urgent && large !== undefined)) long.push(entry);
-    }
-    if (budget && large) {
-      const queue = long.map((entry) => ({ entry, tries: large.tries(entry.removed) })).sort((a, b) => (a.tries === b.tries ? 0 : a.tries - b.tries));
+      ranOne = true;
+      await pass(entry);
+    };
+    // Removals first, each at once, but a session too large to read whole only as far as its long read.
+    const long = new Set<Entry>();
+    if (budget)
+      for (const entry of scopes.values())
+        if (entry.urgent && !skip(entry) && await pass(entry, large !== undefined)) long.add(entry);
+    // Then the rest in batch order. In a batch of waiting work that includes the long reads: the batch is the queue's
+    // head, so behind the others one would lose its turn whenever they take the time, on every tick.
+    for (const entry of scopes.values())
+      if (!skip(entry) && (!budget || !entry.urgent || (long.has(entry) && !large?.first))) await inTurn(entry, !ranOne);
+    // In a batch of found work they come last, the one tried least whatever the time.
+    if (large?.first) {
+      const queue = [...long].map((entry) => ({ entry, tries: large.tries(entry.removed) })).sort((a, b) => (a.tries === b.tries ? 0 : a.tries - b.tries));
       for (const [i, { entry, tries }] of queue.entries()) {
-        const late = budgetNow() >= deadline;
-        if (large.first ? tries === Infinity || (i > 0 && late) : ranOne && late) {
-          budget.defer(entry.messageIds);
+        if (tries === Infinity) {
+          budget!.defer(entry.messageIds);
           deferred += 1;
-          continue;
-        }
-        ranOne = true;
-        await pass(entry);
+        } else await inTurn(entry, i === 0);
       }
     }
     if (deferred) log.info("search budget spent, scopes left for a later tick", { stage: "search-index", count: deferred });
