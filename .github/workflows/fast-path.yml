@@ -85,7 +85,10 @@ jobs:
 
   unit-tests-shard:
     needs: approve
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ github.repository == 'AgentWorkforce/relayhistory-pipeline' &&
+          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          matrix.shard == 1 && vars.CI_PIPELINE_TEST_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -135,7 +138,10 @@ jobs:
 
   unit-tests-aux:
     needs: approve
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ github.repository == 'AgentWorkforce/relayhistory-pipeline' &&
+          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          vars.CI_PIPELINE_TEST_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

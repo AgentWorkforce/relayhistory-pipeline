@@ -739,7 +739,10 @@ jobs:
 
   consumer-credential-probe:
     name: consumer credential probe (PG 17)
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: >-
+      ${{ github.repository == 'AgentWorkforce/relayhistory-pipeline' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/ci/'))) &&
+          vars.CI_PIPELINE_TEST_RUNNER || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
