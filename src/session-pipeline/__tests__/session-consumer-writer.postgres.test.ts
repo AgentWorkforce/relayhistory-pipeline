@@ -17,7 +17,7 @@
  * write surface as the role (including the tombstone retire), checkOwner
  * refusal, and the exact committed grant set.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -57,6 +57,8 @@ import {
 import { processBatch } from "../consumer.ts";
 import type { FolderStore } from "../discovery.ts";
 import { INGEST_LOGIN_PG16_SQL } from "../../session-ingest/ingest-login.ts";
+import { postgresOutputFactsStore } from "../output-facts-store.ts";
+import * as searchIndexModule from "../search-index.ts";
 import { droppedFanout, scopeLockKey, type PointerDeps, type ScopeLock, type SessionScope } from "../pointer.ts";
 import type { SearchIndexDeps } from "../search-index.ts";
 import { reconcileRecent, transaction } from "../lambda.ts";
@@ -1452,6 +1454,114 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
       await store.delete(third);
       await settle();
       expect(await indexed("three_x")).toEqual(expect.arrayContaining(["three/x: text three_x-m2", "three_x: text three_x-m1"]));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 300_000);
+
+  test("the service tick e2e: a deleted machine in a session no pass can read whole", async () => {
+    const root = await mkdtemp(join(tmpdir(), "96bulls-consumer-large-"));
+    try {
+      const store = createFsStore({ root });
+      const { wdb, tenantRunner, binding, pointer, search } = await composedWriter(store);
+      const at = "2026-06-01T10:00:00.000Z";
+      const put = (session: string, machineId: string, original = session) =>
+        putSession(store, { prefix: "96bulls/pgtest", workspaceId: "w", machineId, harness: "h", sessionId: session, startDate: "2026-06-01" }, [{
+          kind: "session_event", origin_id: `origin-${session}-${machineId}`, record_id: `${session}-${machineId}`, revision: "1", operation: "upsert", received_at: at,
+          payload: { ts_ms: Date.parse(at), text: `text ${session}-${machineId}`, role: "assistant" },
+        }], at, 1, original);
+      let clock = Date.now(), broken = false;
+      const index = { ...binding.index, eraseScope: async (...args: Parameters<typeof binding.index.eraseScope>) => {
+        if (broken) throw new Error("index unavailable");
+        return binding.index.eraseScope(...args);
+      } };
+      const service = (deps: typeof search) => createServiceTick({
+        db: wdb, config: { backendId: BACKEND, keyPrefix: "96bulls", lookbackMinutes: 30, everyMinutes: 5, searchBackend: "postgres" },
+        store: store as FolderStore, pointer, search: deps, tenantRunner, now: () => clock,
+        partials: (tenant, after) => binding.state.partials(tenant, { limit: 1000, ...(after === undefined ? {} : { after }) }),
+      });
+      const whole = service(search);
+      const cramped = service({ ...search, adapter: { ...binding, index }, limits: { ...search.limits, maxScopeEvents: 0 }, stream: { maxReadBytes: 1, maxReadEvents: 1 } });
+      const run = async (tick: typeof whole, times = 1) => { let out; for (let i = 0; i < times; i++) { out = await tick(); clock += 1_000; } return out!; };
+      const indexed = async (session: string) => (await writerRun(ORG, "w", (tx) => tx.query<{ content: string }>(
+        "SELECT content FROM search_index.transcript_events WHERE translate(session_id, '/', '_')=$1 ORDER BY 1", [session]))).rows.map((r) => r.content);
+      const complete = async (session: string) => (await writerRun(ORG, "w", (tx) => tx.query<{ complete: boolean }>(
+        "SELECT complete FROM search_index.projection_state WHERE session_id=$1", [session]))).rows.map((r) => r.complete);
+
+      const passes: string[] = [];
+      const real = searchIndexModule.indexSearchScope;
+      const spy = spyOn(searchIndexModule, "indexSearchScope").mockImplementation(async (scope, deps) => {
+        passes.push(scope.sessionId);
+        return real(scope, deps);
+      });
+      try {
+        // Its own id form: the rows go in the short pass, whatever the long one does; not while the erase fails.
+        await put("wide_x", "m1");
+        await run(whole, 2);
+        const other = await put("wide_x", "m2", "wide/x");
+        await binding.index.upsert([{
+          orgId: ORG, workspaceId: "w", tsMs: Date.parse(at), sessionId: "wide/x", source: "h", machineId: "m2", kind: "session_event", eventId: "left",
+          type: "", userId: "u", actorName: "", actorRole: "assistant", subagentId: "", projectId: "", taskTitle: "", taskRef: "", taskRefId: "", tags: [], filesTouched: [],
+          toolName: "", toolStatus: "", deliveryRecordId: "left", content: "text of m2", fingerprint: "left", version: 1,
+        }]);
+        await run(whole);
+        await store.delete(other);
+        broken = true;
+        await run(cramped);
+        expect(await indexed("wide_x")).toContain("text of m2");
+        expect((await admin.query("SELECT attempts FROM sessions.search_consumer_pending WHERE manifest_key=$1", [other])).rows).toEqual([{ attempts: 1 }]);
+        broken = false;
+        // Its backoff is over.
+        await admin.query("UPDATE sessions.search_consumer_pending SET next_at=now() - interval '1 minute' WHERE manifest_key=$1", [other]);
+        await run(cramped);
+        expect(await indexed("wide_x")).toEqual(["text wide_x-m1"]);
+        expect(await complete("wide_x")).toEqual([false]);
+
+        // The same id as a live machine: only a whole read can tell the rows apart, so they stay, and stay owed.
+        await put("same", "m1");
+        const gone = await put("same", "m2");
+        await run(whole, 2);
+        expect(await complete("same")).toEqual([true]);
+        await store.delete(gone);
+        await run(cramped);
+        for (let i = 0; i < 3; i++) expect(await run(cramped)).toMatchObject({ complete: false, tombstoned: 1 });
+        expect(await complete("same")).toEqual([false]);
+        expect(await indexed("same")).toEqual(["text same-m1", "text same-m2"]);
+        // Readable again: removed, and settled.
+        await run(whole, 2);
+        expect(await indexed("same")).toEqual(["text same-m1"]);
+
+        // The stored form deleted, the original live. It is listed for as long as the session has rows; once a complete
+        // pass has removed its own, none is sent for it.
+        await put("form_x", "m2", "form/x");
+        await run(whole);
+        const stored = await put("form_x", "m1");
+        await run(whole);
+        await store.delete(stored);
+        await run(whole, 3);
+        expect(await indexed("form_x")).toEqual(["text form_x-m2"]);
+        expect(await complete("form_x")).toEqual([true]);
+        passes.length = 0;
+        await run(whole, 3);
+        expect(passes).not.toContain("form_x");
+        // A removal that waits for its long pass leaves the session owing, though it was complete.
+        const scope = { orgId: ORG, workspaceId: "w", harness: "h", sessionId: "form_x" }, stream = { maxReadBytes: 1, maxReadEvents: 1 };
+        const facts = async () => (await admin.query("SELECT complete FROM sessions.output_facts_session_state WHERE org_id=$1 AND session_id='form/x'", [ORG])).rows.map((r) => r.complete);
+        // The migration's own grants, which an earlier test of this file takes away.
+        await admin.query(`GRANT EXECUTE ON FUNCTION sessions.output_facts_state(text,text,text,text[],text),
+          sessions.output_facts_reconcile(text,text,text,text[],text,jsonb,jsonb,boolean,bigint), sessions.output_facts_erase(text,text,text,text[]),
+          sessions.output_facts_record_state(text,text,text,text[],text,boolean,timestamptz,timestamptz,bigint,timestamptz) TO search_consumer_runtime`);
+        expect(await real(scope, { ...search, outputFactsStore: postgresOutputFactsStore })).toMatchObject({ complete: true });
+        expect(await facts()).toEqual([true]);
+        expect(await real(scope, {
+          ...search, outputFactsStore: postgresOutputFactsStore, staged: { keyedRecordsCap: 1000 }, limits: { ...search.limits, maxScopeEvents: 0 }, stream, stopBeforeLongRead: true,
+        })).toMatchObject({ complete: false, deferred: true });
+        expect(await complete("form_x")).toEqual([false]);
+        expect(await facts()).toEqual([false]);
+        expect(await indexed("form_x")).toEqual(["text form_x-m2"]);
+      } finally {
+        spy.mockRestore();
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }

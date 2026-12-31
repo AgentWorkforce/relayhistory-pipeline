@@ -24,6 +24,7 @@ import { checkPointers, recentDays, recentSessions, sweepNamespace, sweepSession
 import * as pointerModule from "../pointer.ts";
 import { postgresSearchState } from "../postgres-search-state.ts";
 import * as searchIndexModule from "../search-index.ts";
+import { log } from "../../shared/log.ts";
 import { writerTransactionSql } from "../transaction-sql.ts";
 
 const SECOND = 1_000;
@@ -121,7 +122,8 @@ class Listed {
 
 const manifest = (session: string, day = "2026/11/10", machine = "m1", org = "o") => `${KP}/${org}/v1/ws=w/m=${machine}/h=h/d=${day}/s=${session}/manifest.json`;
 
-interface Opts { pageSize?: number; cost?: number; searchCost?: (session: string) => number; pointerCost?: number; complete?: (session: string) => boolean; failSearch?: (session: string) => boolean; ignore?: (session: string) => boolean; db?: (inner: HoopDb) => HoopDb }
+/** `large`: too large to read whole, and how its long pass ends. */
+interface Opts { large?: (session: string) => "refused" | "changed" | "complete" | undefined; pageSize?: number; cost?: number; searchCost?: (session: string) => number; pointerCost?: number; complete?: (session: string) => boolean; failSearch?: (session: string) => boolean; ignore?: (session: string) => boolean; db?: (inner: HoopDb) => HoopDb }
 
 /** A service over an empty store. `readable` and `searched` hold when each manifest revision was first indexed. */
 function world(opts: Opts = {}) {
@@ -132,6 +134,7 @@ function world(opts: Opts = {}) {
   const stamps = new Map<string, string>();
   const pointers: string[] = [];
   const searches: string[] = [];
+  const shorts: string[] = [];
   const live = async () => (await db.query<{ s: string; stamp: string }>(
     `SELECT session_id s, string_agg(machine_id || manifest_etag, ',' ORDER BY machine_id) stamp FROM sessions.session_index WHERE deleted_at IS NULL GROUP BY 1`)).rows;
   spies.push(
@@ -153,18 +156,27 @@ function world(opts: Opts = {}) {
       if (!readable.has(`${key}#${etag}`)) readable.set(`${key}#${etag}`, clock.at);
       return { status: "indexed", scope, manifestKey: key };
     }) as never),
-    spyOn(searchIndexModule, "indexSearchScope").mockImplementation((async (scope: { orgId: string; workspaceId: string; harness: string; sessionId: string }) => {
+    spyOn(searchIndexModule, "indexSearchScope").mockImplementation((async (scope: { orgId: string; workspaceId: string; harness: string; sessionId: string }, deps: { stopBeforeLongRead?: boolean }) => {
+      const large = opts.large?.(scope.sessionId), alive = (await live()).some((r) => r.s === scope.sessionId);
+      if (large && alive && deps.stopBeforeLongRead) {
+        shorts.push(scope.sessionId);
+        clock.at += 100;
+        if (opts.failSearch?.(scope.sessionId)) throw new Error("boom");
+        await runner(scope.orgId, scope.workspaceId, (tx) => state.record(tx as never, scope as never, { revision: 1, rows: 0, complete: false, at: new Date(clock.at), canonicalSessionId: scope.sessionId }));
+        return { manifests: 1, rows: 0, inserted: 0, deleted: 0, complete: false, deferred: true, reasons: ["long_read_deferred"] };
+      }
       searches.push(scope.sessionId);
       clock.at += opts.searchCost?.(scope.sessionId) ?? SECOND;
       if (opts.failSearch?.(scope.sessionId)) throw new Error("boom");
-      const complete = opts.complete?.(scope.sessionId) ?? true;
+      const complete = (opts.complete?.(scope.sessionId) ?? true) && !(alive && (large === "refused" || large === "changed"));
       const row = (await live()).find((r) => r.s === scope.sessionId);
       if (complete) {
         stamps.set(scope.sessionId, row?.stamp ?? "");
         searched.set(scope.sessionId, clock.at);
       }
       await runner(scope.orgId, scope.workspaceId, (tx) => state.record(tx as never, scope as never, { revision: 1, rows: row ? 4 : 0, complete, at: new Date(clock.at), canonicalSessionId: scope.sessionId }));
-      return { manifests: 1, rows: 4, inserted: 0, deleted: 0, complete, reasons: [] };
+      return { manifests: 1, rows: 4, inserted: 0, deleted: 0, complete,
+        ...(complete ? { reasons: [] } : large === "refused" ? { partial: true, reasons: ["scope_too_large", "stream_read_bytes_budget"] } : { reasons: ["stream_source_changed"] }) };
     }) as never),
   );
   const start = () => createServiceTick({
@@ -182,7 +194,7 @@ function world(opts: Opts = {}) {
     const began = clock.at;
     try { return await service(); } finally { clock.at = Math.max(clock.at, began + EVERY); }
   };
-  return { clock, listed, readable, searched, pointers, searches, tick, restart: () => { service = start(); }, wasReadable: (key: string) => readable.get(`${key}#${listed.etag(key)}`) };
+  return { clock, listed, readable, searched, pointers, searches, shorts, tick, restart: () => { service = start(); }, wasReadable: (key: string) => readable.get(`${key}#${listed.etag(key)}`) };
 }
 const pending = async () => (await db.query<{ k: string; e: string | null; a: number; dead: boolean }>(
   "SELECT manifest_key k, manifest_etag e, attempts a, dead FROM sessions.search_consumer_pending ORDER BY next_at, manifest_key")).rows;
@@ -682,6 +694,100 @@ describe("the search budget in the service tick", () => {
     await w.tick();
     expect(w.searches[at]).toBe("busy");
   }, 120_000);
+
+  describe("removals in sessions too large to read whole", () => {
+    const LONG = 6 * MINUTE;
+    const pair = (s: string) => [manifest(s, "2026/11/09", "m1"), manifest(s, "2026/11/09", "m2")] as const;
+    const runs = (w: ReturnType<typeof world>, letter: string) => w.searches.filter((s) => s.startsWith(letter)).length;
+
+    test("one long pass at once, then turns behind the queue; found again on every tick, never taken for done", async () => {
+      const w = world({ searchCost: (s) => (s === "zbig" ? LONG : 20 * SECOND), large: (s) => (s === "zbig" ? "refused" : undefined) });
+      const [m1, m2] = pair("zbig");
+      await reindexed(w, [...backlogOf(60), m1, m2]);
+      const warned: unknown[] = [];
+      spies.push(spyOn(log, "warn").mockImplementation(((message: string, fields: unknown) => { if (message.includes("removal unfinished")) warned.push(fields); }) as never));
+      w.listed.remove(m2);
+      await w.tick();
+      expect(runs(w, "z")).toBe(1);
+      expect(runs(w, "b")).toBeGreaterThan(0);
+      let ticks = 0;
+      while (runs(w, "b") < 60) {
+        if (++ticks > 30) throw new Error("the backlog starves");
+        const before = runs(w, "b"), shorts = w.shorts.length, fresh = manifest(`n${ticks}`);
+        w.listed.put(fresh);
+        const out = await w.tick();
+        expect(w.wasReadable(fresh)).toBeDefined();
+        expect(w.searched.get(`n${ticks}`)).toBeDefined();
+        expect(runs(w, "b")).toBeGreaterThan(before);
+        expect(w.shorts.length).toBeGreaterThan(shorts);
+        expect(out.complete).toBe(false);
+        expect(out.tombstoned).toBe(1);
+        if (runs(w, "b") < 60) expect(runs(w, "z")).toBe(1);
+      }
+      for (let i = 0; i < 4; i++) await w.tick();
+      // The queue came to it, more than once by now, and it is still owed.
+      expect(runs(w, "z")).toBeGreaterThan(2);
+      expect(await w.tick()).toMatchObject({ complete: false, tombstoned: 1 });
+      expect(warned).toEqual([expect.objectContaining({ session_id: "zbig", org_id: "o" })]);
+    }, 120_000);
+
+    test("many at once: one long pass per tick beside the found work and the backlog, each once before any again", async () => {
+      const w = world({ searchCost: (s) => (s.startsWith("z") ? LONG : 20 * SECOND), large: (s) => (s.startsWith("z") ? "refused" : undefined) });
+      const big = Array.from({ length: 8 }, (_, i) => pair(`z${i}`));
+      await reindexed(w, [...backlogOf(200), ...big.flat()]);
+      for (const [, m2] of big) w.listed.remove(m2);
+      for (let i = 1; i <= 8; i++) {
+        const before = runs(w, "b"), fresh = manifest(`n${i}`), polled = w.clock.at;
+        w.listed.put(fresh);
+        await w.tick();
+        expect(w.searched.get(`n${i}`)! - polled).toBeLessThan(EVERY);
+        expect(runs(w, "z")).toBe(i);
+        // As long as the found work took, at most half the cadence.
+        expect(runs(w, "b") - before).toBeGreaterThanOrEqual(6);
+        expect(w.clock.at - polled).toBeLessThan(LONG + EVERY + MINUTE);
+      }
+      expect(new Set(w.searches.filter((s) => s.startsWith("z"))).size).toBe(8);
+      await w.tick();
+      expect(runs(w, "z")).toBe(8);
+      // Forgotten with the process: once more each, still one per tick.
+      w.restart();
+      await w.tick();
+      expect(runs(w, "z")).toBe(9);
+    }, 120_000);
+
+    test("at once again: after a failed pass, a source that changed, another deletion, and a deletion after an upload", async () => {
+      let end: "refused" | "changed" | "complete" = "changed", failing = false;
+      const w = world({ searchCost: (s) => (s === "zbig" ? LONG : 2 * MINUTE), large: (s) => (s === "zbig" ? end : undefined), failSearch: (s) => failing && s === "zbig" });
+      const [m1, m2] = pair("zbig"), m3 = manifest("zbig", "2026/11/09", "m3");
+      await reindexed(w, [...backlogOf(120), m1, m2, m3]);
+      w.listed.remove(m2);
+      // The source changed under the pass: nothing is known about the removal, so again, but not for ever.
+      for (const n of [1, 2, 3, 3, 3]) { await w.tick(); expect(runs(w, "z")).toBe(n); }
+      end = "refused";
+      w.listed.remove(m3);
+      for (const n of [4, 4]) { await w.tick(); expect(runs(w, "z")).toBe(n); }
+      w.listed.put(m2);
+      await w.tick();
+      const uploaded = runs(w, "z");
+      // Erased in the database before the next poll sees it live.
+      await db.query("UPDATE sessions.session_index SET deleted_at=now() WHERE manifest_key=$1", [m2]);
+      w.listed.remove(m2);
+      for (const n of [1, 1]) { await w.tick(); expect(runs(w, "z")).toBe(uploaded + n); }
+      // A short pass that throws (an erase that failed) has done nothing: a failure with its backoff, then again.
+      w.restart();
+      failing = true;
+      const shorts = w.shorts.length;
+      await w.tick();
+      expect(w.shorts.length).toBeGreaterThan(shorts);
+      expect(runs(w, "z")).toBe(uploaded + 1);
+      expect((await pending()).filter((r) => r.a > 0).map((r) => r.k)).toEqual(expect.arrayContaining([m2]));
+      failing = false;
+      end = "complete";
+      for (let i = 0; i < 6 && runs(w, "z") === uploaded + 1; i++) await w.tick();
+      expect(runs(w, "z")).toBe(uploaded + 2);
+      expect(w.searched.get("zbig")).toBeDefined();
+    }, 120_000);
+  });
 
   test("a failure keeps its backoff and count: no quick pass offers its revision early, a new revision starts over", async () => {
     let failing = true;
