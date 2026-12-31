@@ -73,7 +73,10 @@ jobs:
           test "$SHARD_RESULT" = "success"
           test "$AUX_RESULT" = "success"
   unit-tests-shard:
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: >-
+      ${{ github.repository == 'AgentWorkforce/relayhistory-pipeline' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/ci/'))) &&
+          matrix.shard == 1 && vars.CI_PIPELINE_TEST_RUNNER || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     # The serial root suite (src/, many PGlite migration suites) outgrew 40 minutes on
     # GitHub-hosted runners and 90 minutes under concurrent runs on 2026-11-12, so it is
     # split into four shards by scripts/ci/unit-test-shards.ts: a deterministic greedy
@@ -141,7 +144,10 @@ jobs:
     # tests, the stack typecheck, the shard-plan check, the G4-only ingest re-runs,
     # the stacks/ tests, the guards and the scrub bindgen receipt. None of them uses
     # the ClickHouse service, which only the session read API suites under src/ need.
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: >-
+      ${{ github.repository == 'AgentWorkforce/relayhistory-pipeline' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/ci/'))) &&
+          vars.CI_PIPELINE_TEST_RUNNER || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       # Check out the literal PR head commit, not GitHub's synthetic merge ref, so a green

@@ -67,3 +67,18 @@ credentialed CI. Candidate tests have Docker access on this disposable runner.
 Supply the snapshot push/dispatch token and Blaxel key as environment secrets
 `TRUSTED_FLOW_GITHUB_TOKEN` and `BL_API_KEY`, and set `BL_WORKSPACE` in the
 environment. Keep the token subject to the repository's main branch protection.
+
+### Test runner selection
+
+Leave `CI_PIPELINE_TEST_RUNNER` unset until a dedicated disposable Linux x64
+runner can run the Docker service and image tests inside an isolated guest.
+Use a repository-specific label. Never mount the host Docker socket. Verify
+that a second job starts with clean storage before enabling the label.
+
+One disposable slot handles shard 1, the auxiliary tests and the PostgreSQL
+credential probe. Other shards stay parallel on hosted runners. These jobs
+use this label on main pushes, dispatched `ci/*`
+snapshots and approved fast-path runs from main. Pull requests and schema
+release branches keep their existing hosted routing. Keep `CI_LINUX_RUNNER`
+hosted because deployments and publishing also use it. Unset the test label
+to restore hosted routing for new runs. Already queued jobs retain their labels.
