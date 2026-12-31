@@ -28,6 +28,12 @@ export const RELEASE_BRANCH_SOURCES = Object.freeze([Object.freeze({
   tree: "873f629592d3fb1b07513cbee5a0be1a2af3d1cd",
   base: "bda9ce714e9543930f3ca3942cf4a5da3fdf1b47",
   publish: true,
+}), Object.freeze({
+  ref: "refs/heads/release/schema-indexer-budget-50b6af9a",
+  sha: "50b6af9a55ddccf2652cc3035c513afb8c71bccc",
+  tree: "6c94718c50fb1a5513b105e83059810a8ea68791",
+  base: "bda9ce714e9543930f3ca3942cf4a5da3fdf1b47",
+  publish: true,
 })]);
 
 // The source a release names: main (default), or exactly one pinned release
