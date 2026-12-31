@@ -2895,6 +2895,11 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     const workGroupEvidenceCatchUp = "upstream:20261208011000_work_group_evidence_catch_up.sql";
     const workGroupHostedEvidence = "upstream:20261208010000_work_group_hosted_evidence.sql";
     const GC_DEFER = "upstream:20261208000000_buffered_gc_defer_over_budget.sql";
+    // 20261231102309 (session visibility) is newest; it comes off before operator erase transition reclassification.
+    const sessionVisibility = "upstream:20261231102309_session_visibility.sql";
+    expect(await names()).toContain(sessionVisibility);
+    await rollback("20261231102309_session_visibility.down.sql");
+    expect(await names()).not.toContain(sessionVisibility);
     // 20261222010000 (operator erase transition reclassify) is newest: the share check and 030000 downs refuse until
     // it is off; its own down restores 030000's two function bodies and drops the transition count columns.
     const reclassify = "upstream:20261222010000_operator_erase_transition_reclassify.sql";

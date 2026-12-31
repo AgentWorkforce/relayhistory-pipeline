@@ -145,3 +145,7 @@ authorized owner when known, requested action and resolution. A dated reopening 
 restores the outstanding request and clears the current resolution. Show needs-human only for an
 evidenced pending or reopened request. Per-source coverage watermarks describe observations available
 to this viewer as of the snapshot. Missing coverage cannot establish absence of activity or requests.
+
+The relay_tasks adapter filters each task-tree page once through `POST /v1/sessions/visibility` before exposing
+session-backed nodes. That batch reader uses the same person membership predicate, coordination canary and
+work-groups workspace allowlist as this endpoint; any non-200 hides the entire candidate set.
