@@ -108,6 +108,12 @@ export const CERTIFY_LANE_PACE = { gapMs: 1_000, duty: 2, restMs: 30_000, failur
 export const MAX_ATTEMPTS = 24;
 /** Pending rows are bounded per tick; the reconcile window re-discovers the rest. */
 export const MAX_PENDING_ROWS = 10_000;
+/**
+ * Waiting rows (attempts 0: owed a search pass, never failed) taken into one tick, oldest first. Each costs a pointer
+ * stage before the search stage starts, so a long backlog must not be read whole every tick. More than one search
+ * budget can finish; the rest keep their place in the table.
+ */
+export const MAX_WAITING_ROWS = 2_000;
 /** High-water margin: re-list this far before the last fully complete tick. */
 export const HIGH_WATER_MARGIN_MS = 5 * 60_000;
 /** Dead-letter backoff ceiling. */
@@ -123,8 +129,8 @@ export interface ConsumerTickIo {
    * an unchanged revision). Runs after collection, before consume.
    */
   dedupe?: (bodies: string[]) => Promise<string[]>;
-  /** Run one batch through the real consumer. */
-  consume: (records: QueueRecord[]) => Promise<{ batchItemFailures: { itemIdentifier: string }[] }>;
+  /** Run one batch through the real consumer. `deferred`: message ids per scope the search budget left, in order. */
+  consume: (records: QueueRecord[]) => Promise<{ batchItemFailures: { itemIdentifier: string }[]; deferred?: readonly (readonly string[])[] }>;
   /** In-tick carry only; the service persists it to Postgres after the tick. */
   pending: string[];
   requeued: string[];
@@ -167,6 +173,8 @@ export interface ConsumerTickSummary {
    * accounting never nulls a known revision.
    */
   requeuedItems: { key: string; etag?: string; version?: string }[];
+  /** Per scope the search budget left for a later tick, in queue order: its keys with the consumed revision. */
+  deferredScopes: { key: string; etag?: string; version?: string }[][];
   /** Listing resume point when the reconcile link did not complete. */
   nextCursor?: string;
 }
@@ -284,9 +292,11 @@ export async function runConsumerTick(io: ConsumerTickIo, since: Date): Promise<
   };
   let batchError: unknown;
   let failed: Set<string>;
+  let deferredIds: readonly (readonly string[])[] = [];
   try {
     const response = await io.consume(records);
     failed = new Set(response.batchItemFailures.map((f) => f.itemIdentifier));
+    deferredIds = response.deferred ?? [];
   } catch (error) {
     // The whole batch errored (e.g. store down): every body counts as failed
     // so the service persists an attempt for each instead of parking them in
@@ -338,6 +348,11 @@ export async function runConsumerTick(io: ConsumerTickIo, since: Date): Promise<
     requeuedItems.push(item);
     if (io.pending.length < MAX_PENDING_ROWS) io.pending.push(body);
   }
+  // A failure or a busy requeue of the same key is the stronger outcome and keeps its own accounting.
+  const settled = new Set([...failedKeys, ...requeuedKeys]);
+  const deferredScopes = deferredIds
+    .map((ids) => ids.flatMap((id) => reconcileMeta(bodyById.get(id) ?? "") ?? []).filter((meta) => !settled.has(meta.key)))
+    .filter((metas) => metas.length > 0);
   if (io.pending.length >= MAX_PENDING_ROWS)
     log.warn("pipeline consumer pending overflow; reconcile window re-discovers", { pending: io.pending.length });
   return {
@@ -356,6 +371,8 @@ export async function runConsumerTick(io: ConsumerTickIo, since: Date): Promise<
       (io.staleDoesNotBlock === true || freshness.stale === 0) &&
       freshness.tombstoned === 0 &&
       failedCount === 0 &&
+      // A deferred scope is a stale session: it blocks exactly when one does.
+      (io.staleDoesNotBlock === true || deferredScopes.length === 0) &&
       io.pending.length === 0,
     ...(batchError === undefined ? {} : { batchError }),
     failedKeys,
@@ -363,6 +380,7 @@ export async function runConsumerTick(io: ConsumerTickIo, since: Date): Promise<
     failedItems,
     consumedKeys,
     requeuedItems,
+    deferredScopes,
     ...(link.nextCursor === undefined ? {} : { nextCursor: link.nextCursor }),
   };
 }
@@ -487,16 +505,76 @@ export function scoreRequeuedAttempt(
   return { attempts, dead: attempts > MAX_ATTEMPTS };
 }
 
-/** Due, non-dead retries for this backend, oldest first. */
-export async function loadPendingDue(db: SqlExecutor, backendId: string, limit: number, now: Date): Promise<PendingRow[]> {
+/**
+ * Due, non-dead rows for this backend, oldest first. Retries (attempts > 0) and waiting rows (attempts 0: deferred
+ * by the search budget, or queued by the output facts bootstrap) have separate limits, so a long backlog neither
+ * hides a retry nor is hidden by one. WITH TIES keeps the keys deferred with one scope together, so its one pass
+ * settles all of them.
+ */
+export async function loadPendingDue(
+  db: SqlExecutor, backendId: string, limit: number, now: Date, waitingLimit = MAX_WAITING_ROWS,
+): Promise<PendingRow[]> {
   const { rows } = await db.query<PendingRow>(
-    `SELECT manifest_key AS "manifestKey", manifest_etag AS "manifestEtag", manifest_version AS "manifestVersion",
+    `WITH retries AS (
+       SELECT * FROM sessions.search_consumer_pending
+        WHERE backend_id=$1 AND dead IS NOT TRUE AND attempts>0 AND next_at<=$2::timestamptz ORDER BY next_at LIMIT $3::int),
+     waiting AS (
+       SELECT * FROM sessions.search_consumer_pending
+        WHERE backend_id=$1 AND dead IS NOT TRUE AND attempts=0 AND next_at<=$2::timestamptz
+        ORDER BY next_at FETCH FIRST ($4::int) ROWS WITH TIES)
+     SELECT manifest_key AS "manifestKey", manifest_etag AS "manifestEtag", manifest_version AS "manifestVersion",
        attempts AS "attempts", next_at AS "nextAt", last_error_code AS "lastErrorCode"
-     FROM sessions.search_consumer_pending
-     WHERE backend_id=$1 AND dead IS NOT TRUE AND next_at<=$2::timestamptz ORDER BY next_at LIMIT $3::int`,
-    [backendId, now.toISOString(), limit],
+     FROM (SELECT * FROM retries UNION ALL SELECT * FROM waiting) due ORDER BY next_at, manifest_key`,
+    [backendId, now.toISOString(), limit, waitingLimit],
   );
   return rows;
+}
+
+/**
+ * Keys already waiting for a search pass. The freshness check finds their sessions stale on every tick; re-sending
+ * them would repeat the whole backlog's pointer stage each time and let them run out of turn. Past the cap the tail
+ * is re-sent early, which only costs that.
+ */
+export async function loadPendingWaiting(db: SqlExecutor, backendId: string): Promise<Set<string>> {
+  const { rows } = await db.query<{ manifest_key: string }>(
+    `SELECT manifest_key FROM sessions.search_consumer_pending
+     WHERE backend_id=$1 AND dead IS NOT TRUE AND attempts=0 ORDER BY next_at LIMIT $2::int`,
+    [backendId, MAX_DEFERRED_KEYS],
+  );
+  return new Set(rows.map((r) => r.manifest_key));
+}
+
+/**
+ * Persist the scopes the search budget left. Waiting is not an attempt, so this never scores one:
+ * - no row yet: a waiting row (attempts 0), due at once, in queue order (one microsecond apart per scope);
+ * - a row with the same revision, or a body without one: the row is not touched, so a failing key keeps its count,
+ *   a dead one stays dead, and every row keeps its revision and its place in the queue;
+ * - a row with another revision: a new cycle on the new revision, as in scoreFailedAttempt, in the old place.
+ */
+export async function storeDeferred(
+  db: SqlExecutor, backendId: string, scopes: ConsumerTickSummary["deferredScopes"], now: Date,
+): Promise<void> {
+  const rows = scopes.flatMap((metas, turn) => metas.map((meta) => ({ ...meta, turn })));
+  if (!rows.length) return;
+  await db.query(
+    `INSERT INTO sessions.search_consumer_pending AS p(backend_id,manifest_key,manifest_etag,manifest_version,attempts,next_at,last_error_code,dead,updated_at)
+     SELECT $1, r.k, r.e, r.v, 0, $6::timestamptz + r.turn * interval '1 microsecond', 'search_budget', false, $6::timestamptz
+       FROM unnest($2::text[],$3::text[],$4::text[],$5::int[]) AS r(k,e,v,turn)
+     ON CONFLICT(backend_id,manifest_key) DO UPDATE SET
+       manifest_etag=excluded.manifest_etag,manifest_version=excluded.manifest_version,attempts=0,
+       next_at=LEAST(p.next_at,excluded.next_at),last_error_code=excluded.last_error_code,dead=false,updated_at=excluded.updated_at
+     WHERE (excluded.manifest_etag IS NOT NULL OR excluded.manifest_version IS NOT NULL)
+       AND (p.manifest_etag IS DISTINCT FROM excluded.manifest_etag OR p.manifest_version IS DISTINCT FROM excluded.manifest_version)`,
+    [backendId, rows.map((r) => r.key), rows.map((r) => r.etag ?? null), rows.map((r) => r.version ?? null), rows.map((r) => r.turn), now.toISOString()],
+  );
+}
+
+/**
+ * When a tick stops starting search passes: when the next poll is due, so a backlog keeps the indexer busy without
+ * delaying discovery, but never less than half the cadence, so a slow listing cannot starve the search stage.
+ */
+export function searchDeadline(tickStartedAt: number, searchStartedAt: number, everyMs: number): number {
+  return Math.max(tickStartedAt + everyMs, searchStartedAt + everyMs / 2);
 }
 
 export interface PendingOutcome {
@@ -775,6 +853,67 @@ export async function storeConsumerProgress(
   }
 }
 
+/**
+ * Persist one tick's per-key outcomes: deferred scopes wait, succeeded rows go, failures and busy requeues are
+ * scored. Runs before storeConsumerProgress, so discovery never moves past work that is not recorded. A crash
+ * anywhere before or inside it loses no work: the pointers are written, so the freshness check finds each unindexed
+ * session again (losing only its place in the queue), and rows not reached here are unchanged.
+ */
+export async function storeTickOutcome(db: SqlExecutor, backendId: string, summary: ConsumerTickSummary, now: number): Promise<void> {
+  const failedKeys = new Set(summary.failedKeys);
+  const requeuedKeys = new Set(summary.requeuedKeys);
+  const deferredKeys = new Set(summary.deferredScopes.flat().map((meta) => meta.key));
+  await storeDeferred(db, backendId, summary.deferredScopes, new Date(now));
+  const known = await loadPendingMap(
+    db,
+    backendId,
+    [...new Set([...summary.failedKeys, ...summary.requeuedKeys])],
+  );
+  // Success is computed over exactly the keys actually consumed this
+  // tick: a body dedupe skipped was never consumed, so it stays (a
+  // successful consume is the only thing that may clear a row,
+  // including a dead letter).
+  const succeeded = summary.consumedKeys.filter((k) => !failedKeys.has(k) && !requeuedKeys.has(k) && !deferredKeys.has(k));
+  await deletePending(db, backendId, succeeded);
+  const store: PendingOutcome[] = [];
+  for (const item of summary.failedItems) {
+    const prev = known.get(item.key);
+    const { attempts, dead } = scoreFailedAttempt(
+      prev === undefined ? undefined : { attempts: prev.attempts, etag: prev.etag, version: prev.version },
+      { etag: item.etag, version: item.version },
+    );
+    store.push({
+      manifestKey: item.key,
+      manifestEtag: item.etag,
+      manifestVersion: item.version,
+      attempts,
+      nextAt: new Date(now + retryDelayMs(attempts)),
+      lastErrorCode: "consume_failed",
+      dead: attempts > MAX_ATTEMPTS,
+    });
+  }
+  for (const item of summary.requeuedItems) {
+    if (failedKeys.has(item.key)) continue; // failure accounting already stored it
+    const prev = known.get(item.key);
+    const { attempts: requeuedAttempts, dead: requeuedDead } = scoreRequeuedAttempt(
+      prev === undefined
+        ? undefined
+        : { attempts: prev.attempts, dead: prev.dead, etag: prev.etag, version: prev.version },
+      { etag: item.etag, version: item.version },
+    );
+    store.push({
+      manifestKey: item.key,
+      manifestEtag: item.etag,
+      manifestVersion: item.version,
+      attempts: requeuedAttempts,
+      nextAt: new Date(now + 60_000),
+      lastErrorCode: "scope_busy",
+      dead: requeuedDead,
+    });
+  }
+  await storePending(db, backendId, store, new Date(now));
+}
+
 const likeEscape = (value: string) => value.replace(/[\\%_]/g, (c) => `\\${c}`);
 
 /**
@@ -798,6 +937,8 @@ export const MAX_STALE_PAGES = 64;
  */
 export const MAX_FRESHNESS_TENANTS = 4096;
 
+const sessionTag = (orgId: string, workspaceId: string, sessionId: string) => JSON.stringify([orgId, workspaceId, sessionId]);
+
 /** Tenant keyspace for one backend: only manifests under our prefix are ours. */
 const prefixLike = (keyPrefix: string): string => `${likeEscape(keyPrefix)}/%`;
 
@@ -806,12 +947,15 @@ export async function reconcileStaleProjections(
   partials: (tenant: { orgId: string; workspaceId: string }, after?: string) => Promise<{ sessions: readonly string[]; overflow: boolean }>,
   keyPrefix: string,
   send: (body: string) => Promise<void>,
-): Promise<{ stale: number; overflow: boolean }> {
+  waiting: ReadonlySet<string> = new Set(),
+): Promise<{ stale: number; overflow: boolean; waiting: number; sessions: Set<string> }> {
   const { rows: tenants } = await db.query<{ orgId: string; workspaceId: string }>(
     `SELECT DISTINCT org_id AS "orgId", workspace_id AS "workspaceId" FROM sessions.session_index
      WHERE deleted_at IS NULL AND manifest_key LIKE $1 ESCAPE '\\' ORDER BY org_id, workspace_id LIMIT $2`,
     [prefixLike(keyPrefix), MAX_FRESHNESS_TENANTS + 1]);
   let stale = 0;
+  let waitingKeys = 0;
+  const sessions = new Set<string>();
   let overflow = false;
   if (tenants.length > MAX_FRESHNESS_TENANTS) {
     overflow = true;
@@ -826,13 +970,21 @@ export async function reconcileStaleProjections(
       const partial = await partials(tenant, after);
       for (const session of partial.sessions) {
         after = session;
-        const { rows: keys } = await db.query<{ manifest_key: string }>(
-          `SELECT manifest_key FROM sessions.session_index
+        const { rows: keys } = await db.query<{ manifest_key: string; harness: string; session_id: string }>(
+          `SELECT manifest_key, harness, session_id FROM sessions.session_index
            WHERE org_id=$1 AND workspace_id=$2 AND (session_id=$3 OR canonical_session_id=$3) AND deleted_at IS NULL AND manifest_key LIKE $4 ESCAPE '\\'`,
           [tenant.orgId, tenant.workspaceId, session, `${likeEscape(keyPrefix)}/%`],
         );
+        sessions.add(sessionTag(tenant.orgId, tenant.workspaceId, session));
         stale += keys.length;
-        for (const { manifest_key } of keys) await send(reconcileBody(manifest_key));
+        // One waiting key is enough for its scope: the pass covers every manifest of it. A canonical session's other
+        // scopes (aliases, another harness) have passes of their own.
+        const scopeOf = (k: { harness: string; session_id: string }) => JSON.stringify([k.harness, k.session_id]);
+        const queued = new Set(keys.filter((k) => waiting.has(k.manifest_key)).map(scopeOf));
+        for (const key of keys) {
+          if (queued.has(scopeOf(key))) waitingKeys += 1;
+          else await send(reconcileBody(key.manifest_key));
+        }
       }
       if (!partial.overflow) break;
       if (page + 1 >= MAX_STALE_PAGES) {
@@ -844,7 +996,7 @@ export async function reconcileStaleProjections(
       }
     }
   }
-  return { stale, overflow };
+  return { stale, overflow, waiting: waitingKeys, sessions };
 }
 
 /**
@@ -892,6 +1044,8 @@ export interface FreshnessCollection {
   tombstoned: number;
   overflow: boolean;
   deferredSkipped: number;
+  /** The tombstoned manifests sent, and whether their rows may still be indexed (SearchBudget.tombstones). */
+  tombstones: Map<string, boolean>;
 }
 
 /**
@@ -902,7 +1056,8 @@ export interface FreshnessCollection {
  * never recover. Filter here with the same dead-letter rule the tick uses
  * and count only what can actually be consumed. Deferred (backoff) keys
  * still count, so a backing-off session blocks completion exactly like a
- * failure does.
+ * failure does. So do sessions already `waiting` for a pass, which are not
+ * re-sent either; tombstones ignore `waiting`, so an erasure never queues.
  */
 export async function collectFreshnessSend(
   db: SqlExecutor,
@@ -914,11 +1069,12 @@ export async function collectFreshnessSend(
   deferred: Set<string>,
   send: (body: string) => Promise<void>,
   indexInPostgres = true,
+  waiting: ReadonlySet<string> = new Set(),
 ): Promise<FreshnessCollection> {
   const dedupe = makeDedupe(db, backendId);
   const staleKept: string[] = [];
   const gatedStale = gateDeferredSends(deferred, async (body) => { staleKept.push(body); });
-  const freshness = await reconcileStaleProjections(db, partials, keyPrefix, gatedStale.send);
+  const freshness = await reconcileStaleProjections(db, partials, keyPrefix, gatedStale.send, waiting);
   const staleAlive = await dedupe(staleKept);
   for (const body of staleAlive) await send(body);
   const tombKept: string[] = [];
@@ -927,11 +1083,34 @@ export async function collectFreshnessSend(
   const tombAlive = await dedupe(tombKept);
   for (const body of tombAlive) await send(body);
   return {
-    stale: staleAlive.length + gatedStale.skipped(),
+    stale: staleAlive.length + gatedStale.skipped() + freshness.waiting,
     tombstoned: tombAlive.length + gatedTomb.skipped(),
     overflow: freshness.overflow || tombstones.overflow,
     deferredSkipped: gatedStale.skipped() + gatedTomb.skipped(),
+    tombstones: await tombstonesOwed(db, tombAlive.flatMap((body) => reconcileMeta(body)?.key ?? []), freshness),
   };
+}
+
+/**
+ * Which re-sent tombstones still owe a removal. One with no live sibling does until its scope is erased. One whose
+ * canonical session is live elsewhere is re-sent on every tick, because that session's own rows match the backstop;
+ * its rows are gone once the session is current, so only a stale session owes it. Unknown keys count as owed.
+ */
+async function tombstonesOwed(
+  db: SqlExecutor, keys: string[], stale: { sessions: ReadonlySet<string>; overflow: boolean },
+): Promise<Map<string, boolean>> {
+  const owed = new Map(keys.map((key) => [key, true]));
+  if (!keys.length || stale.overflow) return owed;
+  const { rows } = await db.query<{ k: string; o: string; w: string; s: string }>(
+    `SELECT t.manifest_key AS k, t.org_id AS o, t.workspace_id AS w, coalesce(t.canonical_session_id,t.session_id) AS s
+       FROM sessions.session_index t
+      WHERE t.manifest_key = ANY($1::text[]) AND t.deleted_at IS NOT NULL
+        AND EXISTS (SELECT 1 FROM sessions.session_index l
+              WHERE l.org_id=t.org_id AND l.workspace_id=t.workspace_id AND l.harness=t.harness AND l.deleted_at IS NULL
+                AND coalesce(l.canonical_session_id,l.session_id)=coalesce(t.canonical_session_id,t.session_id))`,
+    [keys]);
+  for (const r of rows) owed.set(r.k, stale.sessions.has(sessionTag(r.o, r.w, r.s)));
+  return owed;
 }
 
 export async function reconcileTombstonedScopes(
@@ -1594,6 +1773,8 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
           // backoff: without the gate every tick re-sent a failing key and
           // next_at never slowed the retry loop.
           const deferred = await loadPendingDeferred(db, config.backendId, new Date(now));
+          const waiting = await loadPendingWaiting(db, config.backendId);
+          let tombstones: ReadonlyMap<string, boolean> = new Map();
           const pending: string[] = [];
           const requeued: string[] = [];
           // Dead letters stay dead unless a NEW etag/version arrives (a genuinely
@@ -1627,14 +1808,22 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
                   deferred,
                   send,
                   config.searchBackend === "postgres",
+                  waiting,
                 );
+                tombstones = collected.tombstones;
                 if (collected.deferredSkipped) log.info("pipeline consumer tick defers backoff retries", { deferredSkipped: collected.deferredSkipped });
                 return { stale: collected.stale, tombstoned: collected.tombstoned, overflow: collected.overflow };
               },
               dedupe,
-              consume: (records) =>
-                processBatch(records, {
+              consume: async (records) => {
+                const left: (readonly string[])[] = [];
+                const response = await processBatch(records, {
                   pointer,
+                  searchBudget: {
+                    deadline: (startedAt) => searchDeadline(now, startedAt, config.everyMinutes * 60_000),
+                    tombstones,
+                    defer: (messageIds) => { left.push(messageIds); },
+                  },
                   search: fitted,
                   ...handoff,
                   // The hosted requeue body (s3-events.ts requeueBody); runConsumerTick reads only its key and
@@ -1646,7 +1835,9 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
                     : async (key, time, noUploads) => {
                       requeued.push(requeueBody(key, time, noUploads));
                     },
-                }),
+                });
+                return { ...response, deferred: left };
+              },
               pending,
               requeued,
               now: () => now,
@@ -1655,56 +1846,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
             since,
           );
           const at = new Date(now);
-          const failedKeys = new Set(summary.failedKeys);
-          const requeuedKeys = new Set(summary.requeuedKeys);
-          const known = await loadPendingMap(
-            db,
-            config.backendId,
-            [...new Set([...summary.failedKeys, ...summary.requeuedKeys])],
-          );
-          // Success is computed over exactly the keys actually consumed this
-          // tick: a body dedupe skipped was never consumed, so it stays (a
-          // successful consume is the only thing that may clear a row,
-          // including a dead letter).
-          const succeeded = summary.consumedKeys.filter((k) => !failedKeys.has(k) && !requeuedKeys.has(k));
-          await deletePending(db, config.backendId, succeeded);
-          const store: PendingOutcome[] = [];
-          for (const item of summary.failedItems) {
-            const prev = known.get(item.key);
-            const { attempts, dead } = scoreFailedAttempt(
-              prev === undefined ? undefined : { attempts: prev.attempts, etag: prev.etag, version: prev.version },
-              { etag: item.etag, version: item.version },
-            );
-            store.push({
-              manifestKey: item.key,
-              manifestEtag: item.etag,
-              manifestVersion: item.version,
-              attempts,
-              nextAt: new Date(now + retryDelayMs(attempts)),
-              lastErrorCode: "consume_failed",
-              dead: attempts > MAX_ATTEMPTS,
-            });
-          }
-          for (const item of summary.requeuedItems) {
-            if (failedKeys.has(item.key)) continue; // failure accounting already stored it
-            const prev = known.get(item.key);
-            const { attempts: requeuedAttempts, dead: requeuedDead } = scoreRequeuedAttempt(
-              prev === undefined
-                ? undefined
-                : { attempts: prev.attempts, dead: prev.dead, etag: prev.etag, version: prev.version },
-              { etag: item.etag, version: item.version },
-            );
-            store.push({
-              manifestKey: item.key,
-              manifestEtag: item.etag,
-              manifestVersion: item.version,
-              attempts: requeuedAttempts,
-              nextAt: new Date(now + 60_000),
-              lastErrorCode: "scope_busy",
-              dead: requeuedDead,
-            });
-          }
-          await storePending(db, config.backendId, store, at);
+          await storeTickOutcome(db, config.backendId, summary, now);
           await storeConsumerProgress(db, config.backendId, summary, {
             since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix, at, startedAt,
           });
