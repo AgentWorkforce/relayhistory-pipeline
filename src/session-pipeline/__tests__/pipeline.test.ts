@@ -226,6 +226,7 @@ function fakeSupabase(live: () => string[], busy: () => boolean = () => false, c
         return { rows: [{ version: false, projected_at: false }] as R[] };
       if (text.includes("pg_try_advisory_xact_lock")) return { rows: [{ ok: !busy() }] as R[] };
       if (text.includes("event_projection_sources")) return { rows: [{ written: true }] as R[] };
+      if (text.includes("p.canonical_session_id AS id")) return { rows: [] }; // no deleted machine with another id form
       if (text.includes("FROM sessions.session_index") && text.includes("deleted_at IS NULL"))
         return { rows: live().map((manifest_key) => ({ manifest_key, canonical_id:canonicalId() })) as R[] };
       if(text.includes("AS canonical_id FROM sessions.session_index"))return {rows:[{canonical_id:canonicalId()}] as R[]};
@@ -1007,6 +1008,7 @@ describe("streamed reconcile on the Lambda: one streamed scope per invocation, w
         if (text.includes("pg_try_advisory_xact_lock")) return { rows: [{ ok: true }] as R[] };
         if (text.includes("event_projection_sources")) return { rows: [{ written: true }] as R[] };
         const session = String(params[3]);
+        if (text.includes("p.canonical_session_id AS id")) return { rows: [] }; // no deleted machine with another id form
         if (text.includes("FROM sessions.session_index") && text.includes("deleted_at IS NULL"))
           return { rows: (keys[session] ? [{ manifest_key: keys[session], canonical_id: session }] : []) as R[] };
         if (text.includes("AS canonical_id FROM sessions.session_index")) return { rows: [{ canonical_id: session }] as R[] };
@@ -1343,6 +1345,7 @@ const canonical='sess:1';
 function aliasDb(liveA:()=>string[],siblings:()=>string[]){
  const base=fakeSupabase(liveA,()=>false,()=>canonical);
  const tx={...base.tx,async query(text:string,params?:unknown[]){
+  if (text.includes("p.canonical_session_id AS id")) return { rows: [] }; // no deleted machine with another id form
   if(text.includes('FROM sessions.session_index')&&text.includes('deleted_at IS NULL')){
    const selected=text.includes('p.session_id=$4')?liveA():siblings();
    return{rows:selected.map(manifest_key=>({manifest_key,canonical_id:canonical,event_epoch:'0'}))};
