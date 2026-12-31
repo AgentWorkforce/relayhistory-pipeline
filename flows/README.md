@@ -78,7 +78,11 @@ that a second job starts with clean storage before enabling the label.
 One disposable slot handles shard 1, the auxiliary tests and the PostgreSQL
 credential probe. Other shards stay parallel on hosted runners. These jobs
 use this label on main pushes, dispatched `ci/*`
-snapshots and approved fast-path runs from main. Pull requests and schema
+snapshots and approved fast-path runs from main testing a commit on main.
+Review-branch fast-path checks stay hosted. Pull requests and schema
 release branches keep their existing hosted routing. Keep `CI_LINUX_RUNNER`
 hosted because deployments and publishing also use it. Unset the test label
 to restore hosted routing for new runs. Already queued jobs retain their labels.
+The three jobs serialize on one slot. Queue time counts against the 120-minute
+gate deadline. If the slot goes offline, cancel affected queued jobs manually
+before retrying with hosted routing.
