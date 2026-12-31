@@ -26,6 +26,7 @@ import { postgresSearchState } from "../postgres-search-state.ts";
 import * as searchIndexModule from "../search-index.ts";
 import { log } from "../../shared/log.ts";
 import { writerTransactionSql } from "../transaction-sql.ts";
+import { manyDeletions } from "./many-deletions.ts";
 
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
@@ -123,7 +124,7 @@ class Listed {
 const manifest = (session: string, day = "2026/11/10", machine = "m1", org = "o") => `${KP}/${org}/v1/ws=w/m=${machine}/h=h/d=${day}/s=${session}/manifest.json`;
 
 /** `large`: too large to read whole, and how its long pass ends. */
-interface Opts { large?: (session: string) => "refused" | "changed" | "complete" | undefined; pageSize?: number; cost?: number; searchCost?: (session: string) => number; pointerCost?: number; complete?: (session: string) => boolean; failSearch?: (session: string) => boolean; ignore?: (session: string) => boolean; db?: (inner: HoopDb) => HoopDb }
+interface Opts { large?: (session: string) => "refused" | "changed" | "complete" | undefined; pageSize?: number; cost?: number; searchCost?: (session: string) => number; pointerCost?: number; complete?: (session: string) => boolean; failSearch?: (session: string) => boolean; ignore?: (session: string) => boolean; db?: (inner: HoopDb) => HoopDb; partialsFail?: () => boolean }
 
 /** A service over an empty store. `readable` and `searched` hold when each manifest revision was first indexed. */
 function world(opts: Opts = {}) {
@@ -186,7 +187,7 @@ function world(opts: Opts = {}) {
     pointer: { reader: { provider: "s3" } } as never,
     search: {} as never,
     tenantRunner: runner,
-    partials: async (_tenant, after) => ({ sessions: (await live()).filter((r) => stamps.get(r.s) !== r.stamp && (after === undefined || r.s > after)).map((r) => r.s).sort(), overflow: false }),
+    partials: async (_tenant, after) => opts.partialsFail?.() ? Promise.reject(new Error("no stale list")) : ({ sessions: (await live()).filter((r) => stamps.get(r.s) !== r.stamp && (after === undefined || r.s > after)).map((r) => r.s).sort(), overflow: false }),
     now: () => clock.at,
   });
   let service = start();
@@ -755,6 +756,71 @@ describe("the search budget in the service tick", () => {
       expect(runs(w, "z")).toBe(9);
     }, 120_000);
 
+    test("a removal that waits gets its turn though every tick brings more new sessions than it has time for", async () => {
+      const w = world({ searchCost: (s) => (s === "zbig" ? LONG : 20 * SECOND), large: (s) => (s === "zbig" ? "refused" : undefined) });
+      const [m1, m2] = pair("zbig");
+      await reindexed(w, [m1, m2]);
+      w.listed.remove(m2);
+      await w.tick();
+      const ran: number[] = [];
+      for (let i = 1; i <= 45; i++) {
+        const z = runs(w, "z"), n = runs(w, "n"), polled = w.clock.at;
+        for (let j = 0; j < 16; j++) w.listed.put(manifest(`n${i}_${j}`));
+        await w.tick();
+        if (runs(w, "z") > z) ran.push(i);
+        expect(runs(w, "z") - z).toBeLessThanOrEqual(1);
+        expect(runs(w, "n")).toBeGreaterThan(n);
+        expect(w.clock.at - polled).toBeLessThan(EVERY + LONG + MINUTE);
+      }
+      expect(ran[0]).toBe(1);
+      // Behind what came before it each time, so its turns get rarer as the queue grows, and never stop.
+      expect(ran.length).toBeGreaterThanOrEqual(3);
+      expect(ran.at(-1)).toBeGreaterThan(20);
+    }, 120_000);
+
+    test("a check of the owed removals that fails costs passes, not the removal or the tick", async () => {
+      let broken = false, asked = 0;
+      const w = world({ db: (inner) => ({ ...inner, query: (async (text: string, params?: unknown[]) => {
+        if (broken && text.includes("deleted_at IS NOT NULL AND (manifest_key IN")) { asked++; throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" }); }
+        return inner.query(text, params as never);
+      }) as HoopDb["query"] }) });
+      const [m1, m2] = pair("zed");
+      await reindexed(w, [m1, m2]);
+      await w.tick();
+      // Erased in the database, so only the tombstone list can find it.
+      w.listed.remove(m2);
+      await db.query("UPDATE sessions.session_index SET deleted_at=now() WHERE manifest_key=$1", [m2]);
+      broken = true;
+      const before = runs(w, "z"), fresh = manifest("fresh");
+      w.listed.put(fresh);
+      expect(await w.tick()).toMatchObject({ failed: 0, tombstoned: 1 });
+      expect(asked).toBe(1);
+      expect(runs(w, "z")).toBe(before + 1);
+      expect(w.searched.get("fresh")).toBeDefined();
+    }, 60_000);
+
+    test("a list of stale sessions that fails fails the tick, after the removals and what was found", async () => {
+      let broken = false;
+      const w = world({ partialsFail: () => broken });
+      const [m1, m2] = pair("zed"), mark = new Date(T0 - 60 * MINUTE);
+      await reindexed(w, [m1, m2]);
+      await w.tick();
+      w.listed.remove(m2);
+      await db.query("UPDATE sessions.session_index SET deleted_at=now() WHERE manifest_key=$1", [m2]);
+      await storeHighWaterMark(db, B, mark);
+      broken = true;
+      const before = runs(w, "z"), fresh = manifest("fresh");
+      w.listed.put(fresh);
+      await expect(w.tick()).rejects.toThrow("no stale list");
+      expect(runs(w, "z")).toBe(before + 1);
+      expect(w.searched.get("fresh")).toBeDefined();
+      expect(await loadHighWaterMark(db, B)).toEqual(mark);
+      expect((await pending()).filter((r) => r.a > 0)).toEqual([]);
+      broken = false;
+      await w.tick();
+      expect(await w.tick()).toMatchObject({ complete: true });
+    }, 60_000);
+
     test("at once again: after a failed pass, a source that changed, another deletion, and a deletion after an upload", async () => {
       let end: "refused" | "changed" | "complete" = "changed", failing = false;
       const w = world({ searchCost: (s) => (s === "zbig" ? LONG : 2 * MINUTE), large: (s) => (s === "zbig" ? end : undefined), failSearch: (s) => failing && s === "zbig" });
@@ -833,3 +899,7 @@ describe("the search budget in the service tick", () => {
     expect([...w.searched.keys()].sort()).toEqual(["a", "b"]);
   }, 60_000);
 });
+
+test("the freshness check stays linear with thousands of deletions beside thousands of live and stale sessions", async () => {
+  await manyDeletions({ exec: (sql) => pg.exec(sql) }, db, runner, B, "many", "many");
+}, 120_000);
