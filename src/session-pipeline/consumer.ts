@@ -61,6 +61,32 @@ export interface RequeueOptions {
   debouncedAt?: string;
 }
 
+/**
+ * A time limit on the search stage of one batch (the self-host consumer's tick only). Every pointer of the batch is
+ * still written first. Past the deadline no further scope is started, and its messages go to `defer`: neither
+ * failed nor requeued, only not run yet. Two exceptions: an urgent scope (see `searchQueue`) always runs, and at
+ * least one other scope runs per batch, whatever the urgent ones cost. A running scope is never interrupted.
+ */
+export interface SearchBudget {
+  /** The deadline (epoch ms) for a search stage that starts at `startedAt`. */
+  deadline(startedAt: number): number;
+  /**
+   * The tombstoned manifests re-sent in this batch, and whether their rows may still be in the index. True never
+   * waits, like a manifest this batch finds deleted or moved; false waits its turn (consumer-service.ts tombstonesOwed).
+   */
+  tombstones: ReadonlyMap<string, boolean>;
+  /** One call per scope left for a later batch, with all of its messages, in queue order. */
+  defer(messageIds: readonly string[]): void;
+  /** Default Date.now. */
+  now?: () => number;
+}
+
+/** Scopes that remove rows first (deleted, moved or tombstoned manifests), then the rest in batch order. */
+function searchQueue<T extends { urgent: boolean }>(scopes: Iterable<T>): T[] {
+  const all = [...scopes];
+  return [...all.filter((s) => s.urgent), ...all.filter((s) => !s.urgent)];
+}
+
 export interface ConsumerDeps {
   pointer: PointerDeps;
   /** Absent while the search index is switched off: only pointers are written. */
@@ -116,6 +142,8 @@ export interface ConsumerDeps {
    * lane's pass, and the freshness re-send finds it again if the hint is lost. Absent: the requeue, as before.
    */
   largeHandoff?: (manifestKey: string) => void;
+  /** Absent on the hosted Lambda: every scope of the batch gets its search pass, in batch order, exactly as before. */
+  searchBudget?: SearchBudget;
   /** Clock for `event_age_ms` and `s3_event_age_ms` only (default Date.now). */
   now?: () => number;
 }
@@ -339,7 +367,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       // A debounced requeue whose pointer stage changed anything is a fresh event: its mark proves nothing.
       const keyFresh = fresh || outcome.status !== "unchanged";
       // A removed or moved manifest is never debounced: its rows leave the index on the next pass, not a window later.
-      const urgent = outcome.status === "deleted" || outcome.status === "moved";
+      const urgent = deps.searchBudget?.tombstones.get(event.key) ?? (outcome.status === "deleted" || outcome.status === "moved");
       // Superseded only when EVERY event coalesced for the key is (a key-only or current one keeps the pass live).
       const current = !events.every((e) => supersededEvent(e, outcome));
       if (held) {
@@ -405,8 +433,21 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }catch(error){log.warn("large scope job state unavailable",{stage:"large-read",...ids,...errorFields(error)})}
   }
   if (deps.search) {
-    for (const { scope, messageIds, manifestKey, covered, fresh, urgent, debouncedAt } of scopes.values()) {
+    const budget = deps.searchBudget;
+    const budgetNow = budget?.now ?? Date.now;
+    const deadline = budget ? budget.deadline(budgetNow()) : 0;
+    let ranOne = false;
+    let deferred = 0;
+    for (const { scope, messageIds, manifestKey, covered, fresh, urgent, debouncedAt } of budget ? searchQueue(scopes.values()) : scopes.values()) {
       if (delegated.has(scopeId(scope)) || messageIds.every((id) => failed.has(id))) continue;
+      if (budget && !urgent) {
+        if (ranOne && budgetNow() >= deadline) {
+          budget.defer(messageIds);
+          deferred += 1;
+          continue;
+        }
+        ranOne = true;
+      }
       const started = Date.now();
       // SEARCH_INDEX_DEBOUNCE_SECONDS: only with a requeue binding, so a held scope always has a way back.
       const debounce: SearchIndexDebounce | undefined = deps.searchDebounceSeconds && deps.requeue && !urgent
@@ -512,6 +553,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         for (const id of messageIds) failed.add(id);
       }
     }
+    if (deferred) log.info("search budget spent, scopes left for a later tick", { stage: "search-index", count: deferred });
   }
   if (deps.replay) {
     for (const { scope, messageIds } of scopes.values()) {
