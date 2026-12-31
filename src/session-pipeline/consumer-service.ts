@@ -969,7 +969,7 @@ export async function reconcileStaleProjections(
   keyPrefix: string,
   send: (body: string) => Promise<void>,
   waiting: ReadonlySet<string> = new Set(),
-): Promise<{ stale: number; overflow: boolean; waiting: number; sessions: Set<string> }> {
+): Promise<{ stale: number; overflow: boolean; waiting: number; sessions: Set<string>; tenants: Set<string> }> {
   const { rows: tenants } = await db.query<{ orgId: string; workspaceId: string }>(
     `SELECT DISTINCT org_id AS "orgId", workspace_id AS "workspaceId" FROM sessions.session_index
      WHERE deleted_at IS NULL AND manifest_key LIKE $1 ESCAPE '\\' ORDER BY org_id, workspace_id LIMIT $2`,
@@ -1017,7 +1017,7 @@ export async function reconcileStaleProjections(
       }
     }
   }
-  return { stale, overflow, waiting: waitingKeys, sessions };
+  return { stale, overflow, waiting: waitingKeys, sessions, tenants: new Set(tenants.map((t) => sessionTag(t.orgId, t.workspaceId, ""))) };
 }
 
 /**
@@ -1065,7 +1065,7 @@ export interface FreshnessCollection {
   tombstoned: number;
   overflow: boolean;
   deferredSkipped: number;
-  /** The tombstoned manifests sent, and whether their rows may still be indexed (SearchBudget.tombstones). */
+  /** The tombstoned manifests listed, and whether their rows may still be indexed (SearchBudget.tombstones). */
   tombstones: Map<string, boolean>;
 }
 
@@ -1101,21 +1101,24 @@ export async function collectFreshnessSend(
   const dedupe = makeDedupe(db, backendId);
   const staleKept: string[] = [];
   const gatedStale = gateDeferredSends(deferred, async (body) => { staleKept.push(body); });
+  // Tombstones are listed before the stale sessions are, so a deletion that lands in between is not taken for settled.
+  const tombKept: string[] = [];
+  const gatedTomb = gateDeferredSends(deferred, async (body) => { tombKept.push(body); });
+  const tombstones = await reconcileTombstonedScopes(db, runInTenant, backendId, keyPrefix, limit, gatedTomb.send, indexInPostgres);
   const freshness = await reconcileStaleProjections(db, partials, keyPrefix, gatedStale.send, waiting);
   const staleAlive = await dedupe(staleKept);
   if (options.queue) await options.queue(byScope(staleAlive.flatMap((body) => reconcileMeta(body)?.key ?? [])));
   else for (const body of staleAlive) await send(body);
-  const tombKept: string[] = [];
-  const gatedTomb = gateDeferredSends(deferred, async (body) => { tombKept.push(body); });
-  const tombstones = await reconcileTombstonedScopes(db, runInTenant, backendId, keyPrefix, limit, gatedTomb.send, indexInPostgres);
-  const tombAlive = await dedupe(tombKept);
+  const listed = await dedupe(tombKept);
+  const { owed, settled } = await tombstonesOwed(db, listed.flatMap((body) => reconcileMeta(body)?.key ?? []), freshness, options.removed);
+  const tombAlive = indexInPostgres ? listed.filter((body) => !settled.has(reconcileMeta(body)?.key ?? "")) : listed;
   for (const body of tombAlive) await send(body);
   return {
     stale: staleAlive.length + gatedStale.skipped() + freshness.waiting,
     tombstoned: tombAlive.length + gatedTomb.skipped(),
     overflow: freshness.overflow || tombstones.overflow,
     deferredSkipped: gatedStale.skipped() + gatedTomb.skipped(),
-    tombstones: await tombstonesOwed(db, tombAlive.flatMap((body) => reconcileMeta(body)?.key ?? []), freshness, options.removed),
+    tombstones: owed,
   };
 }
 
@@ -1131,18 +1134,25 @@ function byScope(keys: readonly string[]): { key: string }[][] {
 }
 
 /**
- * Which re-sent tombstones still owe a removal. One with no live sibling does until its scope is erased. One whose
- * canonical session is live elsewhere is re-sent on every tick, because that session's own rows match the backstop;
- * its rows are gone once the session is current, so only a stale session owes it. Even then it does not if a pass
- * already removed them (`removed`): a session that keeps getting uploads is stale on most ticks, and must not run
- * ahead of the budget each time for a removal that is done. Unknown keys count as owed.
+ * Which listed tombstones still owe a removal. One with no live sibling does until its scope is erased. One whose
+ * canonical session is live elsewhere is listed on every tick, because that session's own rows match the backstop.
+ *
+ * - `settled`: that session is current, so a pass over it would change nothing and none is sent. Current means that a
+ *   complete pass recorded the directory's present epoch and that the directory row is ready; the session_index trigger
+ *   moves the epoch and clears readiness in the transaction that deletes a machine's pointer (or changes one). So a
+ *   removal no complete pass has covered always leaves the session stale. With the stale list cut short nothing is.
+ * - Not owed, but sent: the session is stale, yet a pass already removed the rows (`removed`). A session that keeps
+ *   getting uploads is stale on most ticks, and must not run ahead of the budget each time for a removal that is done.
+ *
+ * Unknown keys count as owed.
  */
 async function tombstonesOwed(
-  db: SqlExecutor, keys: string[], stale: { sessions: ReadonlySet<string>; overflow: boolean },
+  db: SqlExecutor, keys: string[], stale: { sessions: ReadonlySet<string>; tenants: ReadonlySet<string>; overflow: boolean },
   removed: ReadonlySet<string> = new Set(),
-): Promise<Map<string, boolean>> {
+): Promise<{ owed: Map<string, boolean>; settled: Set<string> }> {
   const owed = new Map(keys.map((key) => [key, true]));
-  if (!keys.length || stale.overflow) return owed;
+  const settled = new Set<string>();
+  if (!keys.length || stale.overflow) return { owed, settled };
   const { rows } = await db.query<{ k: string; o: string; w: string; s: string }>(
     `SELECT t.manifest_key AS k, t.org_id AS o, t.workspace_id AS w, coalesce(t.canonical_session_id,t.session_id) AS s
        FROM sessions.session_index t
@@ -1151,8 +1161,13 @@ async function tombstonesOwed(
               WHERE l.org_id=t.org_id AND l.workspace_id=t.workspace_id AND l.harness=t.harness AND l.deleted_at IS NULL
                 AND coalesce(l.canonical_session_id,l.session_id)=coalesce(t.canonical_session_id,t.session_id))`,
     [keys]);
-  for (const r of rows) owed.set(r.k, !removed.has(r.k) && stale.sessions.has(sessionTag(r.o, r.w, r.s)));
-  return owed;
+  for (const r of rows) {
+    const current = !stale.sessions.has(sessionTag(r.o, r.w, r.s));
+    // A tenant with live manifests only under another key prefix was not looked at.
+    if (current && stale.tenants.has(sessionTag(r.o, r.w, ""))) settled.add(r.k);
+    owed.set(r.k, !current && !removed.has(r.k));
+  }
+  return { owed, settled };
 }
 
 export async function reconcileTombstonedScopes(
@@ -1457,10 +1472,12 @@ export interface ServiceTickDeps {
  *
  * 1. Find work: due retries, the quick passes and a slice of the sweep (discovery.ts), within half the cadence.
  * 2. Queue every stale session as a waiting row; send tombstones that owe a removal straight on.
- * 3. Run what was found: all pointers, then search passes until the deadline. While older work waits, what was found
- *    gets half of the time, so neither can hold up the other. What does not fit waits.
+ * 3. Run what was found: all pointers, then search passes until the deadline. While older work waits, no pass of what
+ *    was found starts after half of the time. What does not fit waits.
  * 4. Record the outcome, then how far the sweep came.
- * 5. Run waiting rows, oldest first, in small chunks until the deadline; at least one pass, so the backlog moves.
+ * 5. Run waiting rows, oldest first, in small chunks until the deadline. A pass is never cut off, so what was found can
+ *    run far past its half, and past the deadline. The waiting rows then still get as long as it took, at most half the
+ *    cadence, and the tick ends later: one large session that is due on every tick slows the backlog, never stops it.
  *
  * Throws what a batch threw, after everything it knows is recorded.
  */
@@ -1478,24 +1495,32 @@ export function createServiceTick(deps: ServiceTickDeps): () => Promise<Consumer
   const offered = new Map<string, string>();
   const removed = new Set<string>();
 
-  /** The quick passes, as queue bodies. Their failure is not the tick's: the sweep finds the same work, later. */
+  /**
+   * The quick passes, as queue bodies. Neither one's failure is the tick's, or the other's. The sweep finds new and
+   * changed manifests too, later; a deletion only the pointer check finds, so it waits for a tick where that works.
+   */
   const quickPasses = async (since: Date, startedAt: number, deferred: ReadonlySet<string>): Promise<{ bodies: string[]; found: ListedManifest[] }> => {
     const listingMs = Math.min(RECONCILE_DEADLINE_MS, everyMs / 2);
     const found = new Map<string, ListedManifest>();
     const gone: string[] = [];
+    let listed = 0, checked = 0;
     try {
       const recent = await recentSessions({ store, db, keyPrefix, since, now: clock, deadline: startedAt + listingMs / 4, turn: turn++ });
+      listed = recent.listings;
       for (const m of recent.manifests) found.set(m.key, m);
+    } catch (error) {
+      log.warn("pipeline consumer recent-day pass failed; the sweep covers it", { ...errorFields(error) });
+    }
+    try {
       const pointers = await checkPointers({ store, db, keyPrefix, now: clock, deadline: clock() + listingMs / 4, ...(round === undefined ? {} : { after: round }) });
       round = pointers.after;
+      checked = pointers.checked;
       for (const m of pointers.changed) found.set(m.key, m);
       gone.push(...pointers.gone.filter((key) => !deferred.has(key)));
-      log.info("pipeline consumer quick passes", {
-        listed: recent.listings, skipped: pointers.checked, count: found.size, failed: gone.length, duration_ms: clock() - startedAt,
-      });
     } catch (error) {
-      log.warn("pipeline consumer quick pass failed; the sweep covers it", { ...errorFields(error) });
+      log.warn("pipeline consumer pointer check failed; the next tick repeats it, and deletions wait for it", { ...errorFields(error) });
     }
+    log.info("pipeline consumer quick passes", { listed, skipped: checked, count: found.size, deleted: gone.length, duration_ms: clock() - startedAt });
     const known = await loadPendingMap(db, backendId, [...found.keys()]);
     const fresh = [...found.values()].filter((m) =>
       offered.get(m.key) !== (m.etag ?? "")
@@ -1555,6 +1580,7 @@ export function createServiceTick(deps: ServiceTickDeps): () => Promise<Consumer
     let tombstones: ReadonlyMap<string, boolean> = new Map();
     let backlog = false;
     let deadline = 0;
+    let searchFrom = 0;
     const requeued: string[] = [];
     const summary = await runConsumerTick(
       {
@@ -1584,6 +1610,7 @@ export function createServiceTick(deps: ServiceTickDeps): () => Promise<Consumer
         },
         dedupe,
         consume: (records) => consume((searchStart) => {
+          searchFrom = searchStart;
           deadline = searchDeadline(now, searchStart, everyMs);
           return backlog ? searchStart + (deadline - searchStart) / 2 : deadline;
         }, tombstones, requeued)(records),
@@ -1607,6 +1634,7 @@ export function createServiceTick(deps: ServiceTickDeps): () => Promise<Consumer
     // failure counter in serve counts this tick, and five in a row exit.
     if (summary.batchError !== undefined) throw summary.batchError;
 
+    deadline = Math.max(deadline, clock() + Math.min(clock() - searchFrom, everyMs / 2));
     let waitingRun = 0;
     for (;;) {
       const rows = await loadPendingDue(db, backendId, 0, new Date(clock()), WAITING_CHUNK_ROWS);

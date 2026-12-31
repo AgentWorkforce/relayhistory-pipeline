@@ -68,13 +68,13 @@ const rowsOf = async (db: SqlExecutor) =>
        FROM sessions.search_consumer_pending ORDER BY next_at, manifest_key`)).rows;
 
 /** Stand-in passes: `pointer(key)` answers the pointer outcome, `search(session)` spends fake time or throws. */
-function passes(pointer: (key: string) => string, search: (session: string) => void) {
+function passes(pointer: (key: string) => string, search: (session: string) => void | "partial") {
   spies.push(
     spyOn(pointerModule, "indexPointer").mockImplementation((async (landed: { key: string }) =>
       ({ status: pointer(landed.key), scope: scopeOf(sessionOf(landed.key)), manifestKey: landed.key })) as never),
     spyOn(searchIndexModule, "indexSearchScope").mockImplementation((async (scope: { sessionId: string }) => {
-      search(scope.sessionId);
-      return { manifests: 1, rows: 1, inserted: 1, deleted: 0, complete: true, reasons: [] };
+      const partial = search(scope.sessionId) === "partial";
+      return { manifests: 1, rows: 1, inserted: 1, deleted: 0, complete: !partial, reasons: [] };
     }) as never),
   );
 }
@@ -122,11 +122,11 @@ describe("processBatch search budget", () => {
       expect((await run(keys, { budget: 0, status: { "s@gone": "deleted" } })).order.slice(3)).toEqual(["search:s", "search:a"]);
   });
 
-  test("a complete pass reports its scope and the manifests deleted before it; a failed one does not", async () => {
+  test("a complete pass reports its scope and the manifests deleted before it; a failed or a partial one does not", async () => {
     const done: unknown[] = [], live: string[] = [];
-    passes((key) => (key.endsWith("gone") ? "deleted" : "indexed"), (session) => { if (session === "bad") throw new Error("boom"); });
-    await processBatch(records("s@live", "s@gone", "bad@gone"), deps({
-      deadline: (at) => at, tombstones: new Map(), defer: () => {}, live: (key) => { live.push(key); }, completed: (scope, removed) => { done.push([scope.sessionId, removed]); },
+    passes((key) => (key.endsWith("gone") ? "deleted" : "indexed"), (session) => { if (session === "bad") throw new Error("boom"); if (session === "part") return "partial"; });
+    await processBatch(records("s@live", "s@gone", "part@gone", "bad@gone"), deps({
+      deadline: (at) => at + MINUTE, tombstones: new Map(), defer: () => {}, live: (key) => { live.push(key); }, completed: (scope, removed) => { done.push([scope.sessionId, removed]); },
     }));
     expect(done).toEqual([["s", ["s@gone"]]]);
     expect(live).toEqual(["s@live"]);
@@ -271,10 +271,27 @@ test("freshness on real tables: a waiting session is counted but not re-sent; an
   expect(split.out).toMatchObject({ stale: 5, tombstoned: 2 });
   // A pass of this process already removed the machine's rows: the session is stale for another reason.
   expect((await collect({ removed: new Set(["96bulls/o/pair@m2"]) })).owed).toEqual({ "erased@m1": true, "pair@m2": false });
-  // The shared session is indexed without the removed machine: the backstop still re-sends its tombstone, now settled.
+  // The shared session is indexed without the removed machine: the backstop still lists its tombstone, but it is
+  // settled, so it is neither sent nor counted, by a new process either.
   await searchable("pair");
   expect((await reconcileTombstonedScopes(db, runner, B, "96bulls/o", 1000, async () => {})).tombstoned).toBe(2);
-  expect((await collect()).owed).toEqual({ "erased@m1": true, "pair@m2": false });
+  const settled = await collect();
+  expect(settled.owed).toEqual({ "erased@m1": true, "pair@m2": false });
+  expect(settled.sent.sort()).toEqual(["erased@m1", "owed@m1", "wait@other"]);
+  expect(settled.out.tombstoned).toBe(1);
+  // A pass that stops half-way, or any change of a pointer, makes it owed again.
+  await pg.query("UPDATE sessions.session_index SET revision=revision+1 WHERE manifest_key='96bulls/o/pair@m1'");
+  expect((await collect()).sent).toContain("pair@m2");
+  await searchable("pair");
+  // A live machine under another key prefix only: this service never looks at that tenant's sessions, so nothing is settled.
+  await pg.query("UPDATE sessions.session_index SET manifest_key='elsewhere/' || manifest_key WHERE deleted_at IS NULL");
+  const other: string[] = [];
+  await collectFreshnessSend(db, B, "96bulls/o", (t) => state.partials(t, { limit: 100 }), runner, 1000, new Set(), async (b) => { other.push(b); });
+  expect(other.some((b) => b.includes("pair@m2"))).toBe(true);
+  await pg.query("UPDATE sessions.session_index SET manifest_key=substr(manifest_key, 11) WHERE deleted_at IS NULL");
+  await searchable("pair");
   // When the stale list is cut short, a session missing from it may still be stale: everything counts as owed.
-  expect((await collect({}, true)).owed).toEqual({ "erased@m1": true, "pair@m2": true });
+  const cut = await collect({}, true);
+  expect(cut.owed).toEqual({ "erased@m1": true, "pair@m2": true });
+  expect(cut.sent).toContain("pair@m2");
 }, 180_000);
