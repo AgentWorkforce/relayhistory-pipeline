@@ -85,12 +85,25 @@ export interface ObjectStore {
    * `pageSize` (default {@link DEFAULT_PAGE_SIZE}) per page.
    */
   list(prefix: ObjectKey, cursor?: string): Promise<Page<ObjectMeta>>;
+  /**
+   * One level under `prefix`: the objects directly in it, and the names of its
+   * sub-folders without listing what they hold. A page may be short or empty
+   * and still have a `nextCursor`; a cursor is only valid for this method.
+   * Every adapter here has it; optional so that wrappers and doubles need not.
+   */
+  listFolder?(prefix: ObjectKey, cursor?: string): Promise<FolderPage>;
   /** A URL granting GET on `key` for `ttlSeconds`. */
   presignGet(key: ObjectKey, ttlSeconds: number): Promise<URL>;
   /** Single-request put with create / compare-and-swap semantics. */
   put(key: ObjectKey, body: Uint8Array, opts?: PutOpts): Promise<PutAck>;
   /** Remove an object. Deleting one that does not exist succeeds. */
   delete(key: ObjectKey): Promise<void>;
+}
+
+/** One page of `listFolder`. */
+export interface FolderPage extends Page<ObjectMeta> {
+  /** Names of the sub-folders, without the prefix or a trailing `/`. */
+  folders: string[];
 }
 
 /** Body and whole-object attributes from one `getObject` response. */

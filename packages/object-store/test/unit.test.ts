@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { presignUrl, signRequest } from "../src/sigv4.js";
 import {
+  createAzureBlobStore,
+  createGcsStore,
+  createS3Store,
   isObjectKey,
   machinePrefix,
   manifestKey,
@@ -286,5 +289,72 @@ describe("S3 put: abort signal and the created version id", () => {
     controller.abort();
     await expect(s.put(objectKey("a/w.json"), new Uint8Array([1]), { signal: controller.signal })).rejects.toThrow("put aborted");
     expect(signals).toHaveLength(1);
+  });
+});
+
+describe("listFolder requests and parsing", () => {
+  const capture = (body: string) => {
+    const urls: URL[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      urls.push(new URL(input instanceof Request ? input.url : String(input)));
+      return new Response(body, { status: 200 });
+    }) as typeof fetch;
+    return { urls, fetchImpl };
+  };
+
+  it("s3: delimiter, folder names and the continuation token", async () => {
+    const { urls, fetchImpl } = capture(
+      `<ListBucketResult><Prefix>p/</Prefix><IsTruncated>true</IsTruncated><NextContinuationToken>a&amp;b</NextContinuationToken><Contents><Key>p/manifest.json</Key><Size>3</Size><LastModified>2026-01-05T00:00:00Z</LastModified><ETag>&quot;e1&quot;</ETag></Contents><CommonPrefixes><Prefix>p/h=x&amp;y/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>p/raw/</Prefix></CommonPrefixes></ListBucketResult>`,
+    );
+    const s = createS3Store({
+      bucket: "b",
+      region: "us-east-1",
+      credentials: { accessKeyId: "a", secretAccessKey: "b" },
+      fetch: fetchImpl,
+    });
+    const page = await s.listFolder(objectKey("p"), "a&b");
+    expect(page.folders).toEqual(["h=x&y", "raw"]);
+    expect(page.items.map((m) => [m.key, m.version.eTag])).toEqual([
+      ["p/manifest.json", '"e1"'],
+    ]);
+    expect(page.nextCursor).toBe("a&b");
+    expect(urls[0]!.searchParams.get("delimiter")).toBe("/");
+    expect(urls[0]!.searchParams.get("prefix")).toBe("p/");
+    expect(urls[0]!.searchParams.get("continuation-token")).toBe("a&b");
+    await s.list(objectKey("p"));
+    expect(urls[1]!.searchParams.has("delimiter")).toBe(false);
+  });
+
+  it("azure: BlobPrefix elements are folders, never objects", async () => {
+    const { urls, fetchImpl } = capture(
+      `<EnumerationResults><Blobs><BlobPrefix><Name>p/raw/</Name></BlobPrefix><Blob><Name>p/manifest.json</Name><Properties><Content-Length>3</Content-Length><Last-Modified>Mon, 05 Jan 2026 00:00:00 GMT</Last-Modified><Etag>0x1</Etag></Properties></Blob></Blobs><NextMarker>m1</NextMarker></EnumerationResults>`,
+    );
+    const s = createAzureBlobStore({
+      account: "acct",
+      container: "c",
+      auth: { kind: "sharedKey", accountKey: "AAAA" },
+      fetch: fetchImpl,
+    });
+    const page = await s.listFolder(objectKey("p"));
+    expect(page.folders).toEqual(["raw"]);
+    expect(page.items.map((m) => m.key)).toEqual(["p/manifest.json"]);
+    expect(page.nextCursor).toBe("m1");
+    expect(urls[0]!.searchParams.get("delimiter")).toBe("/");
+  });
+
+  it("gcs: follows the page token even when a page is empty", async () => {
+    const { urls, fetchImpl } = capture(
+      JSON.stringify({ prefixes: ["p/raw/"], nextPageToken: "t1" }),
+    );
+    const s = createGcsStore({
+      bucket: "b",
+      token: async () => ({ accessToken: "x" }),
+      fetch: fetchImpl,
+    });
+    const page = await s.listFolder(objectKey("p"), "t0");
+    expect(page).toEqual({ items: [], folders: ["raw"], nextCursor: "t1" });
+    expect(urls[0]!.searchParams.get("delimiter")).toBe("/");
+    expect(urls[0]!.searchParams.get("pageToken")).toBe("t0");
+    expect(urls[0]!.searchParams.get("fields")).toContain("prefixes");
   });
 });

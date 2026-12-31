@@ -41,18 +41,21 @@ import {
   assertRuntimeIdentity,
   assertSearchTenantGate,
   collectFreshnessSend,
+  createServiceTick,
   deletePending,
   loadPendingDue,
   loadPendingWaiting,
   makeDedupe,
   reconcileTombstonedScopes,
   runConsumerTick,
+  settleWaiting,
   storeDeferred,
   writerComposition,
   writerTenantRunner,
   MAX_PENDING_ROWS,
 } from "../consumer-service.ts";
 import { processBatch } from "../consumer.ts";
+import type { FolderStore } from "../discovery.ts";
 import { INGEST_LOGIN_PG16_SQL } from "../../session-ingest/ingest-login.ts";
 import { droppedFanout, scopeLockKey, type PointerDeps, type ScopeLock, type SessionScope } from "../pointer.ts";
 import type { SearchIndexDeps } from "../search-index.ts";
@@ -752,9 +755,13 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
       await storeDeferred(db, BACKEND, left, at);
       await storeDeferred(db, BACKEND, [[{ key: "96bulls/pgtest/a", version: "v2" }], [{ key: "96bulls/pgtest/b1" }]], new Date(at.getTime() + 60_000));
       const later = new Date(at.getTime() + 120_000);
-      expect((await loadPendingDue(db, BACKEND, 10, later)).map((r) => [r.manifestKey, r.manifestEtag, r.manifestVersion, r.attempts])).toEqual([
+      expect((await loadPendingDue(db, BACKEND, 10, later, 10)).map((r) => [r.manifestKey, r.manifestEtag, r.manifestVersion, r.attempts])).toEqual([
         ["96bulls/pgtest/b1", "e1", null, 0], ["96bulls/pgtest/b2", null, null, 0], ["96bulls/pgtest/a", null, "v2", 0]]);
       expect((await loadPendingDue(db, BACKEND, 10, later, 1)).map((r) => r.manifestKey)).toEqual(["96bulls/pgtest/b1", "96bulls/pgtest/b2"]);
+      expect((await loadPendingWaiting(db, BACKEND)).size).toBe(3);
+      // A complete pass of a scope settles its waiting rows, and only those.
+      await storeDeferred(db, BACKEND, [[{ key: "96bulls/pgtest/wlive.json" }]], at);
+      await settleWaiting(db, BACKEND, [{ orgId: ORG, workspaceId: "w", harness: "h", sessionId: "wlive" }]);
       expect((await loadPendingWaiting(db, BACKEND)).size).toBe(3);
       await deletePending(db, BACKEND, left.flat().map((r) => r.key));
     } finally {
@@ -1115,14 +1122,8 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
     }
   }, 120_000);
 
-  test("composed writer e2e: a reconcile body through processBatch lands the projection", async () => {
-    // This test runs LAST in the file (bun runs in file order): the sibling
-    // seeds (wlive/wdead) have already served the tests that need them, so
-    // their session state is cleared here to give the tick a pristine
-    // database. complete:true below is then genuine, not masked by harness
-    // dirt. If a later test needs the seeds, move this test after it.
-    await admin.query(`DELETE FROM sessions.session_index WHERE org_id=$1 AND session_id IN ('wlive','wdead')`, [ORG]);
-    await admin.query(`DELETE FROM search_index.projection_state WHERE backend_id=$1 AND session_id IN ('wlive','wdead')`, [BACKEND]);
+  /** The service's own composition over the writer pool and this store, as serve() builds it. */
+  async function composedWriter(store: ObjectStore) {
     // Serve-identical composition on the writer pool: the ledgered writer
     // binding, the pass-scoped writer SQL, and the writer's own tenant
     // runner (every tenant statement binds the GUCs as the runtime role).
@@ -1149,13 +1150,85 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
        ON CONFLICT (name) DO UPDATE SET generation = EXCLUDED.generation, status = 'pass', updated_at = now()`,
       [expected.generation],
     );
+    const reader = objectStoreManifestReader(store, { provider: "s3", bucket: "b" });
+    const bindings = { PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" };
+    const pointer: PointerDeps = {
+      db: wdb,
+      lock: ((scope: SessionScope, work: () => Promise<never>) =>
+        transaction(wdb, async (tx) => {
+          await tx.query("SET LOCAL lock_timeout = '30s'");
+          await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [scopeLockKey(scope)]);
+          return work();
+        })) as ScopeLock,
+      reader,
+      exists: async (k) => (await store.head(objectKey(k))) !== undefined,
+      orgs: prefixOrgResolver,
+      allowPrefix: (prefix, orgId) => prefixAllowed(bindings, prefix, orgId),
+      fanout: droppedFanout,
+      publication: {
+        schemaGeneration: expected.generation,
+        transact: (work) =>
+          inTransaction(wdb, async (tx) => {
+            await tx.query("SET LOCAL statement_timeout='5s';SET LOCAL lock_timeout='1s'");
+            return work(tx);
+          }),
+      },
+    };
+    const search: SearchIndexDeps = {
+      transact: (work) => transaction(wdb, (tx) => writerSql.run(tx, () => work(tx))),
+      reader,
+      store,
+      adapter: binding,
+      prefixFor: (orgId) => `96bulls/${orgId}`,
+    };
+    return { wdb, tenantRunner, binding, pointer, search };
+  }
+
+  /** One session's chunk and manifest; returns the manifest key. */
+  async function putSession(store: ObjectStore, location: SessionLocation, stream: RelayhistoryStreamRecord[], at: string, revision = 1): Promise<string> {
+    const source = new TextEncoder().encode(`${stream.map((r) => JSON.stringify(r)).join("\n")}\n`);
+    const stored = new Uint8Array(zstdCompressSync(source));
+    const sha = await sha256Hex(source);
+    const chunk: ChunkEntry = {
+      seq: 0, epoch: 0, start_offset: 0, bytes: source.byteLength, stored_bytes: stored.byteLength,
+      sha256: sha, sha256_8: sha.slice(0, 8), stored_sha256: await sha256Hex(stored),
+      stored_raw_bytes: source.byteLength, raw_sha256: sha, compression: "zstd", records: stream.length,
+    };
+    await store.put(rawChunkKey(location, chunk.seq, 0, sha, "ndjson"), stored, {});
+    const manifest: ManifestV1 = {
+      schema_v: 1, layout: "v1", trace_id: "019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18", revision,
+      created_at: at, updated_at: at,
+      session: { workspace_id: location.workspaceId, machine_id: location.machineId, harness: location.harness, session_id: location.sessionId, started_at: at },
+      writer: { delivery_instance_id: "m", plugin_version: "test" },
+      raw: {
+        owner: "m", state: "open", updated_at: at, format: "ndjson", compression: "zstd",
+        scrub: { ruleset: "relayhistory-scrub", version: 1 }, chunk_count: 1,
+        raw_bytes: chunk.bytes, stored_bytes: chunk.stored_bytes, content_sha256: await computeContentSha256([chunk]),
+        epoch: 0, epochs: [{ epoch: 0, opened_at: at, reason: "initial", first_seq: chunk.seq, opened_by: "m" }],
+        next_offset: source.byteLength, chunks: [chunk],
+      },
+      extensions: { "96bulls": { user_id: "u" } },
+    } as ManifestV1;
+    const key = manifestKey(location);
+    await store.put(objectKey(key), new TextEncoder().encode(JSON.stringify(manifest)), { contentType: "application/json" });
+
+    return key;
+  }
+
+  test("composed writer e2e: a reconcile body through processBatch lands the projection", async () => {
+    // This test runs LAST in the file (bun runs in file order): the sibling
+    // seeds (wlive/wdead) have already served the tests that need them, so
+    // their session state is cleared here to give the tick a pristine
+    // database. complete:true below is then genuine, not masked by harness
+    // dirt. If a later test needs the seeds, move this test after it.
+    await admin.query(`DELETE FROM sessions.session_index WHERE org_id=$1 AND session_id IN ('wlive','wdead')`, [ORG]);
+    await admin.query(`DELETE FROM search_index.projection_state WHERE backend_id=$1 AND session_id IN ('wlive','wdead')`, [BACKEND]);
     // The object-store driver is orthogonal (pipeline.test.ts proves the
     // same indexSearchScope driver-independent on a file store); the
     // composed Postgres path is what's under proof here.
     const root = await mkdtemp(join(tmpdir(), "96bulls-consumer-e2e-"));
     try {
       const store: ObjectStore = createFsStore({ root });
-      const reader = objectStoreManifestReader(store, { provider: "s3", bucket: "b" });
       const location: SessionLocation = {
         prefix: "96bulls/pgtest", workspaceId: "w", machineId: "m", harness: "h", sessionId: "we2e", startDate: "2026-11-02",
       };
@@ -1170,62 +1243,8 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
           operation: "upsert", received_at: at, payload: { ts_ms: Date.parse("2026-11-02T10:00:02Z"), text: "second", role: "assistant" },
         },
       ];
-      const source = new TextEncoder().encode(`${stream.map((r) => JSON.stringify(r)).join("\n")}\n`);
-      const stored = new Uint8Array(zstdCompressSync(source));
-      const sha = await sha256Hex(source);
-      const chunk: ChunkEntry = {
-        seq: 0, epoch: 0, start_offset: 0, bytes: source.byteLength, stored_bytes: stored.byteLength,
-        sha256: sha, sha256_8: sha.slice(0, 8), stored_sha256: await sha256Hex(stored),
-        stored_raw_bytes: source.byteLength, raw_sha256: sha, compression: "zstd", records: stream.length,
-      };
-      await store.put(rawChunkKey(location, chunk.seq, 0, sha, "ndjson"), stored, {});
-      const manifest: ManifestV1 = {
-        schema_v: 1, layout: "v1", trace_id: "019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18", revision: 1,
-        created_at: at, updated_at: at,
-        session: { workspace_id: "w", machine_id: "m", harness: "h", session_id: "we2e", started_at: at },
-        writer: { delivery_instance_id: "m", plugin_version: "test" },
-        raw: {
-          owner: "m", state: "open", updated_at: at, format: "ndjson", compression: "zstd",
-          scrub: { ruleset: "relayhistory-scrub", version: 1 }, chunk_count: 1,
-          raw_bytes: chunk.bytes, stored_bytes: chunk.stored_bytes, content_sha256: await computeContentSha256([chunk]),
-          epoch: 0, epochs: [{ epoch: 0, opened_at: at, reason: "initial", first_seq: chunk.seq, opened_by: "m" }],
-          next_offset: source.byteLength, chunks: [chunk],
-        },
-        extensions: { "96bulls": { user_id: "u" } },
-      } as ManifestV1;
-      const key = manifestKey(location);
-      await store.put(objectKey(key), new TextEncoder().encode(JSON.stringify(manifest)), { contentType: "application/json" });
-
-      const bindings = { PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" };
-      const pointer: PointerDeps = {
-        db: wdb,
-        lock: ((scope: SessionScope, work: () => Promise<never>) =>
-          transaction(wdb, async (tx) => {
-            await tx.query("SET LOCAL lock_timeout = '30s'");
-            await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [scopeLockKey(scope)]);
-            return work();
-          })) as ScopeLock,
-        reader,
-        exists: async (k) => (await store.head(objectKey(k))) !== undefined,
-        orgs: prefixOrgResolver,
-        allowPrefix: (prefix, orgId) => prefixAllowed(bindings, prefix, orgId),
-        fanout: droppedFanout,
-        publication: {
-          schemaGeneration: expected.generation,
-          transact: (work) =>
-            inTransaction(wdb, async (tx) => {
-              await tx.query("SET LOCAL statement_timeout='5s';SET LOCAL lock_timeout='1s'");
-              return work(tx);
-            }),
-        },
-      };
-      const search: SearchIndexDeps = {
-        transact: (work) => transaction(wdb, (tx) => writerSql.run(tx, () => work(tx))),
-        reader,
-        store,
-        adapter: binding,
-        prefixFor: (orgId) => `96bulls/${orgId}`,
-      };
+      const key = await putSession(store, location, stream, at);
+      const { wdb, tenantRunner, binding, pointer, search } = await composedWriter(store);
       const bodies: string[] = [];
       const io = {
         reconcile: async (send: (body: string) => Promise<void>) => {
@@ -1267,6 +1286,51 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
         tx.query(`SELECT complete FROM search_index.projection_state WHERE backend_id=$1 AND session_id='we2e'`, [BACKEND]),
       );
       expect(proj.rows[0]).toMatchObject({ complete: true });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 300_000);
+
+  test("the service tick e2e: a new session, an update to an old one, and an erasure, with real passes as the role", async () => {
+    const root = await mkdtemp(join(tmpdir(), "96bulls-consumer-tick-"));
+    try {
+      const store = createFsStore({ root });
+      const { wdb, tenantRunner, binding, pointer, search } = await composedWriter(store);
+      const event = (id: string, at: string): RelayhistoryStreamRecord => ({
+        kind: "session_event", origin_id: "desktop-origin", record_id: id, revision: "1", operation: "upsert", received_at: at,
+        payload: { ts_ms: Date.parse(at), text: `text ${id}`, role: "assistant" },
+      });
+      const loc = (sessionId: string, startDate: string): SessionLocation => ({ prefix: "96bulls/pgtest", workspaceId: "w", machineId: "m", harness: "h", sessionId, startDate });
+      const today = new Date().toISOString(), old = "2026-06-01T10:00:00.000Z";
+      const events = async (session: string) => Number((await writerRun(ORG, "w", (tx) =>
+        tx.query<{ n: number }>("SELECT count(*)::int AS n FROM search_index.transcript_events WHERE session_id=$1", [session]))).rows[0]!.n);
+      // The ingest's own state, ahead of every session in key order.
+      for (let i = 0; i < 50; i++) await store.put(objectKey(`96bulls/.admission-inbox/pgtest/r=${i}.json`), new Uint8Array([1]), {});
+      const oldKey = await putSession(store, loc("tick-old", "2026-06-01"), [event("o1", old)], old);
+      const tick = createServiceTick({
+        db: wdb, config: { backendId: BACKEND, keyPrefix: "96bulls", lookbackMinutes: 30, everyMinutes: 5, searchBackend: "postgres" },
+        store: store as FolderStore, pointer, search, tenantRunner,
+        partials: (tenant, after) => binding.state.partials(tenant, { limit: 1000, ...(after === undefined ? {} : { after }) }),
+      });
+      // The e2e before this one left a pointer whose file is gone; the first tick tombstones and erases it.
+      await tick();
+      expect(await events("we2e")).toBe(0);
+      expect(await events("tick-old")).toBe(1);
+      expect(await tick()).toMatchObject({ collected: 0, complete: true });
+
+      await putSession(store, loc("tick-new", today.slice(0, 10)), [event("n1", today)], today);
+      await putSession(store, loc("tick-old", "2026-06-01"), [event("o1", old), event("o2", old)], old, 2);
+      const found = await tick();
+      expect(found).toMatchObject({ failed: 0, listingComplete: true });
+      expect(found.consumedKeys.length).toBe(2);
+      expect(await events("tick-new")).toBe(1);
+      expect(await events("tick-old")).toBe(2);
+
+      await store.delete(objectKey(oldKey));
+      await tick();
+      expect(await events("tick-old")).toBe(0);
+      expect(await tick()).toMatchObject({ collected: 0, complete: true });
+      expect((await admin.query("SELECT 1 FROM sessions.search_consumer_pending WHERE backend_id=$1", [BACKEND])).rows.length).toBe(0);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

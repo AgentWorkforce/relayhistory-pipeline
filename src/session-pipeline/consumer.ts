@@ -44,6 +44,10 @@ export interface SearchBudget {
   tombstones: ReadonlyMap<string, boolean>;
   /** One call per scope left for a later batch, with all of its messages, in queue order. */
   defer(messageIds: readonly string[]): void;
+  /** A manifest of the batch that is not deleted: it owes a removal again once it is. */
+  live?(manifestKey: string): void;
+  /** A scope whose pass was complete, and its manifests that were deleted before it: their rows are gone. */
+  completed?(scope: SessionScope, removed: readonly string[]): void;
   /** Default Date.now. */
   now?: () => number;
 }
@@ -106,7 +110,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }
   }
 
-  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; urgent: boolean }>();
+  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; urgent: boolean; removed: string[] }>();
   for (const { event, messageIds } of byKey.values()) {
     const started = Date.now();
     if (deps.bufferedFeed && isBufferedStageKey(event.key)) {
@@ -160,10 +164,13 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       const held = scopes.get(id);
       // A removed or moved manifest never waits for the search budget.
       const urgent = deps.searchBudget?.tombstones.get(event.key) ?? (outcome.status === "deleted" || outcome.status === "moved");
+      const removed = outcome.status === "deleted" ? [event.key] : [];
+      if (!removed.length) deps.searchBudget?.live?.(event.key);
       if (held) {
         held.messageIds.push(...messageIds);
         held.urgent ||= urgent;
-      } else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey, urgent });
+        held.removed.push(...removed);
+      } else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey, urgent, removed });
     } catch (error) {
       log.error("pointer index failed", { stage: "session-indexed", ...errorFields(error), duration_ms: Date.now() - started });
       for (const id of messageIds) failed.add(id);
@@ -205,7 +212,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     const deadline = budget ? budget.deadline(budgetNow()) : 0;
     let ranOne = false;
     let deferred = 0;
-    for (const { scope, messageIds, manifestKey, urgent } of budget ? searchQueue(scopes.values()) : scopes.values()) {
+    for (const { scope, messageIds, manifestKey, urgent, removed } of budget ? searchQueue(scopes.values()) : scopes.values()) {
       if (delegated.has(scopeId(scope)) || messageIds.every((id) => failed.has(id))) continue;
       if (budget && !urgent) {
         if (ranOne && budgetNow() >= deadline) {
@@ -226,6 +233,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       });
       try {
         const result = await indexSearchScope(scope, { ...deps.search, metrics: phase });
+        if (result.complete) budget?.completed?.(scope, removed);
         if (result.busy) {
           // The running pass may have read S3 before this event's write: run again later.
           if (!deps.requeue) throw new Error("scope busy and no requeue");

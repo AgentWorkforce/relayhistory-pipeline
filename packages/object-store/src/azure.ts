@@ -259,11 +259,36 @@ class AzureTransport implements Transport {
   }
 
   async list(prefix: string, cursor: string | undefined, pageSize: number) {
+    return (await this.#listPage(prefix, cursor, pageSize)).page;
+  }
+
+  async listFolder(
+    prefix: string,
+    cursor: string | undefined,
+    pageSize: number,
+  ) {
+    const { page, text } = await this.#listPage(prefix, cursor, pageSize, "/");
+    const folders = xmlElements(text, "BlobPrefix").map(
+      (b) => xmlText(b, "Name") ?? "",
+    );
+    return { ...page, folders };
+  }
+
+  async #listPage(
+    prefix: string,
+    cursor: string | undefined,
+    pageSize: number,
+    delimiter?: string,
+  ): Promise<{
+    page: { items: ObjectMeta[]; nextCursor?: string };
+    text: string;
+  }> {
     const url = new URL(`${this.#base}/${rfc3986(this.#config.container)}`);
     url.searchParams.set("restype", "container");
     url.searchParams.set("comp", "list");
     url.searchParams.set("prefix", prefix);
     url.searchParams.set("maxresults", String(pageSize));
+    if (delimiter) url.searchParams.set("delimiter", delimiter);
     if (cursor) url.searchParams.set("marker", cursor);
     const res = await this.#request(prefix, "GET", url, new Headers());
     const text = await res.text();
@@ -278,7 +303,7 @@ class AzureTransport implements Transport {
     const next = xmlText(text, "NextMarker");
     // `xmlText` already decoded entities; decoding again would alter a
     // cursor that legitimately contains "&amp;".
-    return next ? { items, nextCursor: next } : { items };
+    return { page: next ? { items, nextCursor: next } : { items }, text };
   }
 
   /** Service SAS (read-only, blob scope) signed with the account key. */

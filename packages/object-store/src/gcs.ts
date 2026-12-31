@@ -59,16 +59,30 @@ export interface GcsConfig {
 const BACKEND = "gcs";
 const DEFAULT_BASE = "https://storage.googleapis.com";
 
+interface JsonListedObject {
+  name: string;
+  size: string;
+  updated: string;
+  etag?: string;
+  generation?: string;
+}
+
 interface JsonListResponse {
-  items?: {
-    name: string;
-    size: string;
-    updated: string;
-    etag?: string;
-    generation?: string;
-  }[];
+  items?: JsonListedObject[];
+  prefixes?: string[];
   nextPageToken?: string;
 }
+
+const listedMeta = (o: JsonListedObject): ObjectMeta => ({
+  key: o.name as ObjectKey,
+  size: Number(o.size),
+  lastModified: new Date(o.updated),
+  version: {
+    ...(o.etag ? { eTag: o.etag } : {}),
+    ...(o.generation ? { version: o.generation } : {}),
+  },
+  metadata: {},
+});
 
 class GcsTransport implements Transport {
   readonly backend = BACKEND;
@@ -228,22 +242,41 @@ class GcsTransport implements Transport {
     const all: ObjectMeta[] = (json.items ?? [])
       .filter((o) => cursor === undefined || o.name > cursor)
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-      .map((o) => ({
-        key: o.name as ObjectKey,
-        size: Number(o.size),
-        lastModified: new Date(o.updated),
-        version: {
-          ...(o.etag ? { eTag: o.etag } : {}),
-          ...(o.generation ? { version: o.generation } : {}),
-        },
-        metadata: {},
-      }));
+      .map(listedMeta);
     const items = all.slice(0, pageSize);
     const more =
       all.length > pageSize ||
       (json.nextPageToken !== undefined && items.length > 0);
     const last = items.at(-1);
     return more && last ? { items, nextCursor: last.key } : { items };
+  }
+
+  /** One level. Folders and objects share a page, so this follows the server's own page token. */
+  async listFolder(
+    prefix: string,
+    cursor: string | undefined,
+    pageSize: number,
+  ) {
+    const url = new URL(
+      `${this.#base}/storage/v1/b/${rfc3986(this.#config.bucket)}/o`,
+    );
+    url.searchParams.set("prefix", prefix);
+    url.searchParams.set("delimiter", "/");
+    url.searchParams.set("maxResults", String(pageSize));
+    url.searchParams.set(
+      "fields",
+      "items(name,size,updated,etag,generation),prefixes,nextPageToken",
+    );
+    if (cursor) url.searchParams.set("pageToken", cursor);
+    const res = await this.#request(prefix, "GET", url, new Headers());
+    if (!res.ok)
+      throw errorForStatus(BACKEND, prefix, res.status, await errorBody(res));
+    const json = (await res.json()) as JsonListResponse;
+    const items = (json.items ?? []).map(listedMeta);
+    const folders = json.prefixes ?? [];
+    return json.nextPageToken
+      ? { items, folders, nextCursor: json.nextPageToken }
+      : { items, folders };
   }
 
   /** V4 signed URL (GOOG4-RSA-SHA256). */
