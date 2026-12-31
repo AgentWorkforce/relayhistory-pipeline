@@ -21,6 +21,7 @@ export {
   type ByteRange,
   type ByteStream,
   type Metadata,
+  type FolderPage,
   type ObjectMeta,
   type ObjectStore,
   type ObjectVersion,

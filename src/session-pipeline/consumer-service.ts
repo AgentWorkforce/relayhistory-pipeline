@@ -2,8 +2,9 @@
  * Self-host search-index writer (SERVICE=session-pipeline-consumer).
  *
  * Runs the existing session-pipeline consumer as a Node process. Each poll:
- * loads due retries from the durable pending table, lists recent manifests
- * with the same `reconcileRecent` the Lambda schedule uses, compares
+ * loads due retries from the durable pending table, looks for new, changed and
+ * deleted manifests (discovery.ts: two quick passes, then a slice of a full
+ * sweep with the `reconcileRecent` the Lambda schedule uses), compares
  * projection_state freshness against the pointer (reconcile bodies for stale
  * sessions), feeds every body to the same `processBatch`, persists failures
  * back to the pending table, and advances the persisted high-water mark only
@@ -32,7 +33,7 @@ import { readerMaxRuleset } from "../../packages/pipeline/src/lib/scrub-engine/r
 import { createServer } from "node:http";
 import { unlinkSync, writeFileSync } from "node:fs";
 import { isTenantOnlyPolicy, type TenantPolicyRow } from "./postgres-search-state.ts";
-import { log } from "../shared/log.ts";
+import { errorFields, log } from "../shared/log.ts";
 import { initScrubEngine } from "@rhc/lib/scrub-engine/index.ts";
 import { captureSafely } from "../shared/analytics.ts";
 import { ANALYTICS_OFF, analyticsCounterFields, createAnalyticsSink } from "../shared/analytics-config.ts";
@@ -43,6 +44,7 @@ import { runWorker, type WorkerOptions } from "../shared/worker.ts";
 import { lockerManifestReader, lockerStore } from "../shared/locker.ts";
 import {
   objectKey,
+  parseSessionKey,
   prefixAllowed,
   prefixOrgResolver,
 } from "../shared/vendor.ts";
@@ -65,6 +67,7 @@ import {
   scopeLockKey,
   type PointerDeps,
   type ScopeLock,
+  type SessionScope,
 } from "./pointer.ts";
 import { processBatch, type ConsumerDeps, type QueueRecord } from "./consumer.ts";
 import { RECONCILE_BODY_KEY, requeueBody } from "./s3-events.ts";
@@ -78,7 +81,8 @@ import {
   ingestLoginIdentity,
   type IngestLoginIdentityRefusal,
 } from "../session-ingest/ingest-login.ts";
-import { refuseEnvOptions, reconcileRecent, supabasePool, transaction } from "./lambda.ts";
+import { RECONCILE_DEADLINE_MS, refuseEnvOptions, supabasePool, transaction, type ListedManifest } from "./lambda.ts";
+import { checkPointers, recentSessions, sweepNamespace, sweepSessions, type FolderStore } from "./discovery.ts";
 import { advisorTriggersEnabled, postgresAdvisorDirtyMarker } from "../shared/advisor-dirty-marker.ts";
 import {
   CONSUMER_BACKEND_ID_VAR,
@@ -109,11 +113,12 @@ export const MAX_ATTEMPTS = 24;
 /** Pending rows are bounded per tick; the reconcile window re-discovers the rest. */
 export const MAX_PENDING_ROWS = 10_000;
 /**
- * Waiting rows (attempts 0: owed a search pass, never failed) taken into one tick, oldest first. Each costs a pointer
- * stage before the search stage starts, so a long backlog must not be read whole every tick. More than one search
- * budget can finish; the rest keep their place in the table.
+ * Waiting rows (attempts 0: owed a search pass, never failed) loaded at a time, oldest first, until the tick's search
+ * deadline (createServiceTick). Every loaded row costs a pointer stage (about four manifest reads) before the first
+ * search pass of its chunk, and a row the deadline cuts off pays that again next time, so a chunk is small: at most
+ * one chunk of pointer work per tick is repeated, whatever the size of the backlog.
  */
-export const MAX_WAITING_ROWS = 2_000;
+export const WAITING_CHUNK_ROWS = 20;
 /** High-water margin: re-list this far before the last fully complete tick. */
 export const HIGH_WATER_MARGIN_MS = 5 * 60_000;
 /** Dead-letter backoff ceiling. */
@@ -130,7 +135,7 @@ export interface ConsumerTickIo {
    */
   dedupe?: (bodies: string[]) => Promise<string[]>;
   /** Run one batch through the real consumer. `deferred`: message ids per scope the search budget left, in order. */
-  consume: (records: QueueRecord[]) => Promise<{ batchItemFailures: { itemIdentifier: string }[]; deferred?: readonly (readonly string[])[] }>;
+  consume: (records: QueueRecord[]) => Promise<{ batchItemFailures: { itemIdentifier: string }[]; deferred?: readonly (readonly string[])[]; completed?: readonly SessionScope[] }>;
   /** In-tick carry only; the service persists it to Postgres after the tick. */
   pending: string[];
   requeued: string[];
@@ -175,6 +180,8 @@ export interface ConsumerTickSummary {
   requeuedItems: { key: string; etag?: string; version?: string }[];
   /** Per scope the search budget left for a later tick, in queue order: its keys with the consumed revision. */
   deferredScopes: { key: string; etag?: string; version?: string }[][];
+  /** Scopes with a complete search pass this tick. */
+  completedScopes: readonly SessionScope[];
   /** Listing resume point when the reconcile link did not complete. */
   nextCursor?: string;
 }
@@ -293,10 +300,12 @@ export async function runConsumerTick(io: ConsumerTickIo, since: Date): Promise<
   let batchError: unknown;
   let failed: Set<string>;
   let deferredIds: readonly (readonly string[])[] = [];
+  let completedScopes: readonly SessionScope[] = [];
   try {
     const response = await io.consume(records);
     failed = new Set(response.batchItemFailures.map((f) => f.itemIdentifier));
     deferredIds = response.deferred ?? [];
+    completedScopes = response.completed ?? [];
   } catch (error) {
     // The whole batch errored (e.g. store down): every body counts as failed
     // so the service persists an attempt for each instead of parking them in
@@ -381,6 +390,7 @@ export async function runConsumerTick(io: ConsumerTickIo, since: Date): Promise<
     consumedKeys,
     requeuedItems,
     deferredScopes,
+    completedScopes,
     ...(link.nextCursor === undefined ? {} : { nextCursor: link.nextCursor }),
   };
 }
@@ -507,12 +517,12 @@ export function scoreRequeuedAttempt(
 
 /**
  * Due, non-dead rows for this backend, oldest first. Retries (attempts > 0) and waiting rows (attempts 0: deferred
- * by the search budget, or queued by the output facts bootstrap) have separate limits, so a long backlog neither
- * hides a retry nor is hidden by one. WITH TIES keeps the keys deferred with one scope together, so its one pass
+ * by the search budget, or queued by the freshness check or the output facts bootstrap) have separate limits, so a
+ * long backlog neither hides a retry nor is hidden by one. WITH TIES keeps the keys deferred with one scope together, so its one pass
  * settles all of them.
  */
 export async function loadPendingDue(
-  db: SqlExecutor, backendId: string, limit: number, now: Date, waitingLimit = MAX_WAITING_ROWS,
+  db: SqlExecutor, backendId: string, limit: number, now: Date, waitingLimit: number,
 ): Promise<PendingRow[]> {
   const { rows } = await db.query<PendingRow>(
     `WITH retries AS (
@@ -575,6 +585,22 @@ export async function storeDeferred(
  */
 export function searchDeadline(tickStartedAt: number, searchStartedAt: number, everyMs: number): number {
   return Math.max(tickStartedAt + everyMs, searchStartedAt + everyMs / 2);
+}
+
+/**
+ * A complete pass covers every manifest of its scope, so the scope's other waiting rows (queued in another tick, or by
+ * another machine's manifest) are settled too, and must not repeat it. Rows with attempts are failures of their own.
+ */
+export async function settleWaiting(db: SqlExecutor, backendId: string, scopes: readonly SessionScope[]): Promise<void> {
+  if (!scopes.length) return;
+  await db.query(
+    `DELETE FROM sessions.search_consumer_pending q
+      USING sessions.session_index p,
+        unnest($2::text[],$3::text[],$4::text[],$5::text[]) AS k(o,w,h,s)
+      WHERE q.backend_id=$1 AND q.attempts=0 AND q.dead IS NOT TRUE AND q.manifest_key=p.manifest_key
+        AND p.org_id=k.o AND p.workspace_id=k.w AND p.harness=k.h AND p.session_id=k.s`,
+    [backendId, scopes.map((s) => s.orgId), scopes.map((s) => s.workspaceId), scopes.map((s) => s.harness), scopes.map((s) => s.sessionId)],
+  );
 }
 
 export interface PendingOutcome {
@@ -762,6 +788,22 @@ export function selectResumeCursor(
   return stored;
 }
 
+/**
+ * Where the sweep continues. A position saved by the version that listed the whole key prefix with one token means
+ * nothing to the per-org sweep, so that sweep starts over, from the same lower bound: it lists everything the old one
+ * had left, and nothing in between is lost.
+ */
+export function resumeSweep(
+  stored: ReconcileCursor | null,
+  lookbackMinutes: number,
+  keyPrefix: string,
+): { since: Date; position: ReconcileCursor | null } | null {
+  const position = selectResumeCursor(stored, lookbackMinutes, sweepNamespace(keyPrefix));
+  if (position !== null) return { since: position.since, position };
+  const legacy = selectResumeCursor(stored, lookbackMinutes, keyPrefix);
+  return legacy === null ? null : { since: legacy.since, position: null };
+}
+
 export async function loadReconcileCursor(db: SqlExecutor, backendId: string): Promise<ReconcileCursor | null> {
   const { rows } = await db.query<{ cursor: string | null; since: string | null; window: number | null; prefix: string | null }>(
     `SELECT reconcile_cursor AS cursor, reconcile_since AS since, reconcile_window_minutes AS window,
@@ -829,10 +871,11 @@ export async function storeConsumerProgress(
   const { since, lookbackMinutes, keyPrefix, at, startedAt } = sweep;
   if (summary.complete) {
     await storeHighWaterMark(db, backendId, reconcileCoverageMark(since, lookbackMinutes * 60_000, at, startedAt), at);
-  } else if (summary.listingComplete) {
+  } else {
     // A first sweep may have no prior mark. Clearing its cursor must not lose
     // its lower bound: after a restart, a moving lookback could exclude a key
-    // inserted behind that cursor. Seed only an absent bound, conservatively
+    // inserted behind that cursor. The same holds while it runs: a version that
+    // cannot read this cursor (a rollback) starts over from the mark. Seed only an absent bound, conservatively
     // from the original since (computeSince subtracts the margin again).
     // Persist before clearing; a failed seed leaves the continuation intact.
     const floor = new Date(Math.min(at.getTime(), since.getTime() + HIGH_WATER_MARGIN_MS));
@@ -875,6 +918,7 @@ export async function storeTickOutcome(db: SqlExecutor, backendId: string, summa
   // including a dead letter).
   const succeeded = summary.consumedKeys.filter((k) => !failedKeys.has(k) && !requeuedKeys.has(k) && !deferredKeys.has(k));
   await deletePending(db, backendId, succeeded);
+  await settleWaiting(db, backendId, summary.completedScopes);
   const store: PendingOutcome[] = [];
   for (const item of summary.failedItems) {
     const prev = known.get(item.key);
@@ -1070,13 +1114,20 @@ export async function collectFreshnessSend(
   send: (body: string) => Promise<void>,
   indexInPostgres = true,
   waiting: ReadonlySet<string> = new Set(),
+  options: {
+    /** Where the stale manifests go instead of `send`: one list per scope. */
+    queue?: (scopes: { key: string }[][]) => Promise<void>;
+    /** Tombstones whose rows a complete pass of this process has removed. */
+    removed?: ReadonlySet<string>;
+  } = {},
 ): Promise<FreshnessCollection> {
   const dedupe = makeDedupe(db, backendId);
   const staleKept: string[] = [];
   const gatedStale = gateDeferredSends(deferred, async (body) => { staleKept.push(body); });
   const freshness = await reconcileStaleProjections(db, partials, keyPrefix, gatedStale.send, waiting);
   const staleAlive = await dedupe(staleKept);
-  for (const body of staleAlive) await send(body);
+  if (options.queue) await options.queue(byScope(staleAlive.flatMap((body) => reconcileMeta(body)?.key ?? [])));
+  else for (const body of staleAlive) await send(body);
   const tombKept: string[] = [];
   const gatedTomb = gateDeferredSends(deferred, async (body) => { tombKept.push(body); });
   const tombstones = await reconcileTombstonedScopes(db, runInTenant, backendId, keyPrefix, limit, gatedTomb.send, indexInPostgres);
@@ -1087,17 +1138,31 @@ export async function collectFreshnessSend(
     tombstoned: tombAlive.length + gatedTomb.skipped(),
     overflow: freshness.overflow || tombstones.overflow,
     deferredSkipped: gatedStale.skipped() + gatedTomb.skipped(),
-    tombstones: await tombstonesOwed(db, tombAlive.flatMap((body) => reconcileMeta(body)?.key ?? []), freshness),
+    tombstones: await tombstonesOwed(db, tombAlive.flatMap((body) => reconcileMeta(body)?.key ?? []), freshness, options.removed),
   };
+}
+
+/** Manifest keys grouped by session scope, in first-seen order. */
+function byScope(keys: readonly string[]): { key: string }[][] {
+  const scopes = new Map<string, { key: string }[]>();
+  for (const key of keys) {
+    const loc = parseSessionKey(key);
+    const scope = loc ? JSON.stringify([loc.prefix, loc.workspaceId, loc.harness, loc.sessionId]) : key;
+    scopes.set(scope, [...(scopes.get(scope) ?? []), { key }]);
+  }
+  return [...scopes.values()];
 }
 
 /**
  * Which re-sent tombstones still owe a removal. One with no live sibling does until its scope is erased. One whose
  * canonical session is live elsewhere is re-sent on every tick, because that session's own rows match the backstop;
- * its rows are gone once the session is current, so only a stale session owes it. Unknown keys count as owed.
+ * its rows are gone once the session is current, so only a stale session owes it. Even then it does not if a pass
+ * already removed them (`removed`): a session that keeps getting uploads is stale on most ticks, and must not run
+ * ahead of the budget each time for a removal that is done. Unknown keys count as owed.
  */
 async function tombstonesOwed(
   db: SqlExecutor, keys: string[], stale: { sessions: ReadonlySet<string>; overflow: boolean },
+  removed: ReadonlySet<string> = new Set(),
 ): Promise<Map<string, boolean>> {
   const owed = new Map(keys.map((key) => [key, true]));
   if (!keys.length || stale.overflow) return owed;
@@ -1109,7 +1174,7 @@ async function tombstonesOwed(
               WHERE l.org_id=t.org_id AND l.workspace_id=t.workspace_id AND l.harness=t.harness AND l.deleted_at IS NULL
                 AND coalesce(l.canonical_session_id,l.session_id)=coalesce(t.canonical_session_id,t.session_id))`,
     [keys]);
-  for (const r of rows) owed.set(r.k, stale.sessions.has(sessionTag(r.o, r.w, r.s)));
+  for (const r of rows) owed.set(r.k, !removed.has(r.k) && stale.sessions.has(sessionTag(r.o, r.w, r.s)));
   return owed;
 }
 
@@ -1555,6 +1620,211 @@ export function composeSearchLanes(
   return { pointerLane, searchLane, ...(largeLane ? { largeLane } : {}), ...(certifyLane ? { certifyLane } : {}), fitted, handoff, ...(busy ? { busy } : {}) };
 }
 
+export interface ServiceTickDeps {
+  db: HoopDb;
+  config: { backendId: string; keyPrefix: string; lookbackMinutes: number; everyMinutes: number; searchBackend: ConsumerSearchBackend };
+  store: FolderStore;
+  pointer: PointerDeps;
+  search: ConsumerDeps["search"];
+  partials: Parameters<typeof collectFreshnessSend>[3];
+  tenantRunner: TenantRunner;
+  /** CONSUMER_SEARCH_LANES (composeSearchLanes): a large scope, a busy one and a moved pointer go to the large lane. */
+  lanes?: { handoff: Pick<ConsumerDeps, "largeHandoff">; busy: (key: string) => void };
+  /** Default Date.now. */
+  now?: () => number;
+}
+
+/**
+ * One poll of the service, without its schedule and failure counter (serve). In order:
+ *
+ * 1. Find work: due retries, the quick passes and a slice of the sweep (discovery.ts), within half the cadence.
+ * 2. Queue every stale session as a waiting row; send tombstones that owe a removal straight on.
+ * 3. Run what was found: all pointers, then search passes until the deadline. While older work waits, what was found
+ *    gets half of the time, so neither can hold up the other. What does not fit waits.
+ * 4. Record the outcome, then how far the sweep came.
+ * 5. Run waiting rows, oldest first, in small chunks until the deadline; at least one pass, so the backlog moves.
+ *
+ * Throws what a batch threw, after everything it knows is recorded.
+ */
+export function createServiceTick(deps: ServiceTickDeps): () => Promise<ConsumerTickSummary & { waitingRun: number }> {
+  const { db, config, store, pointer, search, tenantRunner, lanes } = deps;
+  const clock = deps.now ?? Date.now;
+  const { backendId, keyPrefix, lookbackMinutes } = config;
+  const everyMs = config.everyMinutes * 60_000;
+  const lookbackMs = lookbackMinutes * 60_000;
+  let activeSweep: ActiveReconcileSweep | undefined;
+  let turn = 0;
+  let round: string | undefined;
+  // What the quick passes already handed over: a revision the pointer stage ignores or cannot settle would otherwise
+  // be offered on every tick. Lost on a restart, which costs one more offer; the sweep does not use it.
+  const offered = new Map<string, string>();
+  const removed = new Set<string>();
+
+  /** The quick passes, as queue bodies. Their failure is not the tick's: the sweep finds the same work, later. */
+  const quickPasses = async (since: Date, startedAt: number, deferred: ReadonlySet<string>): Promise<{ bodies: string[]; found: ListedManifest[] }> => {
+    const listingMs = Math.min(RECONCILE_DEADLINE_MS, everyMs / 2);
+    const found = new Map<string, ListedManifest>();
+    const gone: string[] = [];
+    try {
+      const recent = await recentSessions({ store, db, keyPrefix, since, now: clock, deadline: startedAt + listingMs / 4, turn: turn++ });
+      for (const m of recent.manifests) found.set(m.key, m);
+      const pointers = await checkPointers({ store, db, keyPrefix, now: clock, deadline: clock() + listingMs / 4, ...(round === undefined ? {} : { after: round }) });
+      round = pointers.after;
+      for (const m of pointers.changed) found.set(m.key, m);
+      gone.push(...pointers.gone.filter((key) => !deferred.has(key)));
+      log.info("pipeline consumer quick passes", {
+        listed: recent.listings, skipped: pointers.checked, count: found.size, failed: gone.length, duration_ms: clock() - startedAt,
+      });
+    } catch (error) {
+      log.warn("pipeline consumer quick pass failed; the sweep covers it", { ...errorFields(error) });
+    }
+    const known = await loadPendingMap(db, backendId, [...found.keys()]);
+    const fresh = [...found.values()].filter((m) =>
+      offered.get(m.key) !== (m.etag ?? "")
+      // A row for this very revision has its own schedule: a retry in its backoff, a turn in the queue, or dead.
+      && !(known.has(m.key) && known.get(m.key)!.etag === (m.etag ?? null)));
+    for (const key of gone) offered.delete(key);
+    return { bodies: [...gone.map((key) => reconcileBody(key)), ...fresh.map((m) => reconcileBody(m.key, m.etag, m.version))], found: fresh };
+  };
+
+  /** processBatch as the tick's consume step, under a search deadline. */
+  const consume = (deadline: (startedAt: number) => number, tombstones: ReadonlyMap<string, boolean>, requeued: string[]): ConsumerTickIo["consume"] =>
+    async (records) => {
+      const left: (readonly string[])[] = [];
+      const completed: SessionScope[] = [];
+      const response = await processBatch(records, {
+        pointer,
+        search,
+        searchBudget: {
+          deadline,
+          tombstones,
+          defer: (messageIds) => { left.push(messageIds); },
+          live: (key) => { removed.delete(key); },
+          completed: (scope, keys) => {
+            completed.push(scope);
+            for (const key of keys) removed.add(key);
+          },
+          now: clock,
+        },
+        ...lanes?.handoff,
+        // The hosted requeue body (s3-events.ts requeueBody); runConsumerTick reads only its key and
+        // parks the consumed body when it has one, so the carried telemetry rarely survives here.
+        // With lanes a busy scope (or a moved pointer) goes to the large lane, which runs it after the
+        // pass holding it; it stays owing (partial) meanwhile, so a dropped hint is re-sent next tick.
+        requeue: lanes
+          ? async (key) => { lanes.busy(key); }
+          : async (key, time, noUploads) => {
+            requeued.push(requeueBody(key, time, noUploads));
+          },
+      });
+      return { ...response, deferred: left, completed };
+    };
+
+  return async () => {
+    const now = clock();
+    const mark = await loadHighWaterMark(db, backendId);
+    // An interrupted sweep resumes its own fixed since/window instead of
+    // restarting: the stored position is only reused while the window AND the
+    // key prefix match, so a config change restarts the listing from scratch
+    // instead of skipping keys in a new namespace.
+    const stored = resumeSweep(await loadReconcileCursor(db, backendId), lookbackMinutes, keyPrefix);
+    const position = stored?.position ?? null;
+    const since = stored?.since ?? computeSince(now, lookbackMs, mark);
+    const startedAt = reconcileSweepStartedAt(position, activeSweep, new Date(now));
+    const due = await loadPendingDue(db, backendId, MAX_PENDING_ROWS, new Date(now), 0);
+    // Freshness and tombstone re-sends skip keys still inside their
+    // backoff: without the gate every tick re-sent a failing key and
+    // next_at never slowed the retry loop.
+    const deferred = await loadPendingDeferred(db, backendId, new Date(now));
+    // Dead letters stay dead unless a NEW etag/version arrives (a genuinely
+    // new revision revives the key; the same revision never resurrects,
+    // and an etag-less body never revives at all).
+    const dedupe = makeDedupe(db, backendId);
+    let found: ListedManifest[] = [];
+    let tombstones: ReadonlyMap<string, boolean> = new Map();
+    let backlog = false;
+    let deadline = 0;
+    const requeued: string[] = [];
+    const summary = await runConsumerTick(
+      {
+        reconcile: async (send, _since) => {
+          for (const row of due) await send(reconcileBody(row.manifestKey, row.manifestEtag, row.manifestVersion));
+          const quick = await quickPasses(since, clock(), deferred);
+          found = quick.found;
+          for (const body of quick.bodies) await send(body);
+          const link = await sweepSessions({
+            store, db, keyPrefix, send, since, now: clock,
+            deadlineMs: Math.min(RECONCILE_DEADLINE_MS, everyMs / 2) - (clock() - now),
+            ...(position === null ? {} : { cursor: position.cursor }),
+          });
+          return { ...link, enqueued: link.enqueued + due.length + quick.bodies.length };
+        },
+        checkFreshness: async (send) => {
+          const waiting = await loadPendingWaiting(db, backendId);
+          const collected = await collectFreshnessSend(
+            db, backendId, keyPrefix, deps.partials, tenantRunner, MAX_PENDING_ROWS, deferred, send, config.searchBackend === "postgres", waiting,
+            { queue: (scopes) => storeDeferred(db, backendId, scopes, new Date(clock())), removed },
+          );
+          tombstones = collected.tombstones;
+          for (const key of removed) if (!tombstones.has(key)) removed.delete(key);
+          backlog = collected.stale > 0;
+          if (collected.deferredSkipped) log.info("pipeline consumer tick defers backoff retries", { deferredSkipped: collected.deferredSkipped });
+          return { stale: collected.stale, tombstoned: collected.tombstoned, overflow: collected.overflow };
+        },
+        dedupe,
+        consume: (records) => consume((searchStart) => {
+          deadline = searchDeadline(now, searchStart, everyMs);
+          return backlog ? searchStart + (deadline - searchStart) / 2 : deadline;
+        }, tombstones, requeued)(records),
+        pending: [],
+        requeued,
+        now: () => now,
+        ...(lanes ? { staleDoesNotBlock: true } : {}),
+      },
+      since,
+    );
+    await storeTickOutcome(db, backendId, summary, clock());
+    if (offered.size + found.length > MAX_DEFERRED_KEYS) offered.clear();
+    for (const m of found) offered.set(m.key, m.etag ?? "");
+    const namespace = sweepNamespace(keyPrefix);
+    await storeConsumerProgress(db, backendId, summary, { since, lookbackMinutes, keyPrefix: namespace, at: new Date(now), startedAt });
+    // Set only after successful progress persistence. A restart or a foreign
+    // checkpoint falls back conservatively until that sweep completes.
+    activeSweep = !summary.listingComplete && summary.nextCursor !== undefined
+      ? { cursor: summary.nextCursor, since, lookbackMinutes, keyPrefix: namespace, startedAt }
+      : undefined;
+    // Attempts are persisted above, so rethrowing still converges: the
+    // failure counter in serve counts this tick, and five in a row exit.
+    if (summary.batchError !== undefined) throw summary.batchError;
+
+    let waitingRun = 0;
+    for (;;) {
+      const rows = await loadPendingDue(db, backendId, 0, new Date(clock()), WAITING_CHUNK_ROWS);
+      if (!rows.length) break;
+      const again: string[] = [];
+      const chunk = await runConsumerTick(
+        {
+          reconcile: async (send) => {
+            for (const row of rows) await send(reconcileBody(row.manifestKey, row.manifestEtag, row.manifestVersion));
+            return { enqueued: rows.length, complete: true };
+          },
+          checkFreshness: async () => ({ stale: 0, tombstoned: 0, overflow: false }),
+          consume: consume(() => deadline, new Map(), again),
+          pending: [],
+          requeued: again,
+          now: clock,
+        },
+        since,
+      );
+      await storeTickOutcome(db, backendId, chunk, clock());
+      waitingRun += rows.length - chunk.deferredScopes.flat().length;
+      if (chunk.batchError !== undefined) throw chunk.batchError;
+      if (chunk.deferredScopes.length || clock() >= deadline) break;
+    }
+    return { ...summary, waitingRun };
+  };
+}
+
 /**
  * The environment half of startup-option smuggling lives with pool creation
  * (refuseEnvOptions in lambda.ts): serve() calls it here so a set PGOPTIONS
@@ -1739,8 +2009,14 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
   const stopAdvances = () => Promise.race([
     Promise.all([advances.close(), pointerLane.close(), searchLane.close(), largeLane?.close(), certifyLane?.close()]), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
 
+  if (!raw.store.listFolder) throw new Error("pipeline consumer: the object store cannot list folders");
+  const tick = createServiceTick({
+    db, config, store: raw.store as FolderStore, pointer, search: fitted, tenantRunner,
+    partials: (tenant, after) => binding.state.partials(tenant, { limit: 1000, ...(after === undefined ? {} : { after }) }),
+    ...(busy ? { lanes: { handoff, busy } } : {}),
+  });
+
   let lastRun = 0;
-  let activeSweep: ActiveReconcileSweep | undefined;
   let consecutiveFailures = 0;
   const analytics = createAnalyticsSink(config.analytics ?? ANALYTICS_OFF, "session-pipeline-consumer", "service", {
     report: (counters) => log.warn("analytics export degraded", analyticsCounterFields(analytics.destination, counters)),
@@ -1758,106 +2034,8 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
         const now = Date.now();
         if (now - lastRun < config.everyMinutes * 60_000) return;
         lastRun = now;
-        const lookbackMs = config.lookbackMinutes * 60_000;
         try {
-          const mark = await loadHighWaterMark(db, config.backendId);
-          // An interrupted listing resumes its own fixed since/window instead
-          // of restarting: the stored cursor is only reused while the window
-          // AND the key prefix match, so a config change restarts the listing
-          // from scratch instead of skipping keys in a new namespace.
-          const stored = selectResumeCursor(await loadReconcileCursor(db, config.backendId), config.lookbackMinutes, config.keyPrefix);
-          const since = stored !== null ? stored.since : computeSince(now, lookbackMs, mark);
-          const startedAt = reconcileSweepStartedAt(stored, activeSweep, new Date(now));
-          const due = await loadPendingDue(db, config.backendId, MAX_PENDING_ROWS, new Date(now));
-          // Freshness and tombstone re-sends skip keys still inside their
-          // backoff: without the gate every tick re-sent a failing key and
-          // next_at never slowed the retry loop.
-          const deferred = await loadPendingDeferred(db, config.backendId, new Date(now));
-          const waiting = await loadPendingWaiting(db, config.backendId);
-          let tombstones: ReadonlyMap<string, boolean> = new Map();
-          const pending: string[] = [];
-          const requeued: string[] = [];
-          // Dead letters stay dead unless a NEW etag/version arrives (a genuinely
-          // new revision revives the key; the same revision never resurrects,
-          // and an etag-less body never revives at all).
-          const dedupe = makeDedupe(db, config.backendId);
-          const summary = await runConsumerTick(
-            {
-              reconcile: async (send, _since) => {
-                for (const row of due) {
-                  await send(reconcileBody(row.manifestKey, row.manifestEtag, row.manifestVersion));
-                }
-                const link = await reconcileRecent({
-                  db,
-                  store: raw.store,
-                  keyPrefix: config.keyPrefix,
-                  send,
-                  since,
-                  ...(stored !== null ? { cursor: stored.cursor } : {}),
-                });
-                return { enqueued: link.enqueued + due.length, complete: link.complete, ...(link.nextCursor === undefined ? {} : { nextCursor: link.nextCursor }) };
-              },
-              checkFreshness: async (send) => {
-                const collected = await collectFreshnessSend(
-                  db,
-                  config.backendId,
-                  config.keyPrefix,
-                  (tenant, after) => binding.state.partials(tenant, { limit: 1000, ...(after === undefined ? {} : { after }) }),
-                  tenantRunner,
-                  MAX_PENDING_ROWS,
-                  deferred,
-                  send,
-                  config.searchBackend === "postgres",
-                  waiting,
-                );
-                tombstones = collected.tombstones;
-                if (collected.deferredSkipped) log.info("pipeline consumer tick defers backoff retries", { deferredSkipped: collected.deferredSkipped });
-                return { stale: collected.stale, tombstoned: collected.tombstoned, overflow: collected.overflow };
-              },
-              dedupe,
-              consume: async (records) => {
-                const left: (readonly string[])[] = [];
-                const response = await processBatch(records, {
-                  pointer,
-                  searchBudget: {
-                    deadline: (startedAt) => searchDeadline(now, startedAt, config.everyMinutes * 60_000),
-                    tombstones,
-                    defer: (messageIds) => { left.push(messageIds); },
-                  },
-                  search: fitted,
-                  ...handoff,
-                  // The hosted requeue body (s3-events.ts requeueBody); runConsumerTick reads only its key and
-                  // parks the consumed body when it has one, so the carried telemetry rarely survives here.
-                  // CONSUMER_SEARCH_LANES: a busy scope (or a moved pointer) goes to the large lane, which runs it after the
-                  // pass holding it; it stays owing (partial) meanwhile, so a dropped hint is re-sent next tick.
-                  requeue: busy
-                    ? async (key) => { busy(key); }
-                    : async (key, time, noUploads) => {
-                      requeued.push(requeueBody(key, time, noUploads));
-                    },
-                });
-                return { ...response, deferred: left };
-              },
-              pending,
-              requeued,
-              now: () => now,
-              ...(lanes ? { staleDoesNotBlock: true } : {}),
-            },
-            since,
-          );
-          const at = new Date(now);
-          await storeTickOutcome(db, config.backendId, summary, now);
-          await storeConsumerProgress(db, config.backendId, summary, {
-            since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix, at, startedAt,
-          });
-          // Set only after successful progress persistence. A restart or a foreign
-          // checkpoint falls back conservatively until that sweep completes.
-          activeSweep = !summary.listingComplete && summary.nextCursor !== undefined
-            ? { cursor: summary.nextCursor, since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix, startedAt }
-            : undefined;
-          // Attempts are persisted above, so rethrowing still converges: the
-          // failure counter below counts this tick, and five in a row exit.
-          if (summary.batchError !== undefined) throw summary.batchError;
+          const summary = await tick();
           consecutiveFailures = nextFailureCount(consecutiveFailures, false);
           log.info("pipeline consumer tick", {
             collected: summary.collected,
@@ -1867,6 +2045,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
             tombstoned: summary.tombstoned,
             overflow: summary.overflow,
             pending: summary.pending,
+            count: summary.waitingRun,
             complete: summary.complete,
           });
           // Installation-scoped and counts only: no tenant, session or manifest identity.

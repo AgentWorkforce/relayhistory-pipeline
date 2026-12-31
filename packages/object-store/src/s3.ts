@@ -248,11 +248,48 @@ class S3Transport implements Transport {
     };
   }
 
-  async list(prefix: string, cursor: string | undefined, pageSize: number, options?: { signal?: AbortSignal }) {
+  async list(
+    prefix: string,
+    cursor: string | undefined,
+    pageSize: number,
+    options?: { signal?: AbortSignal },
+  ) {
+    return (await this.#listPage(prefix, cursor, pageSize, options)).page;
+  }
+
+  async listFolder(
+    prefix: string,
+    cursor: string | undefined,
+    pageSize: number,
+  ) {
+    const { page, text } = await this.#listPage(
+      prefix,
+      cursor,
+      pageSize,
+      undefined,
+      "/",
+    );
+    const folders = xmlElements(text, "CommonPrefixes").map(
+      (c) => xmlText(c, "Prefix") ?? "",
+    );
+    return { ...page, folders };
+  }
+
+  async #listPage(
+    prefix: string,
+    cursor: string | undefined,
+    pageSize: number,
+    options?: { signal?: AbortSignal },
+    delimiter?: string,
+  ): Promise<{
+    page: { items: ObjectMeta[]; nextCursor?: string };
+    text: string;
+  }> {
     const url = this.#url();
     url.searchParams.set("list-type", "2");
     url.searchParams.set("prefix", prefix);
     url.searchParams.set("max-keys", String(pageSize));
+    if (delimiter) url.searchParams.set("delimiter", delimiter);
     if (cursor) url.searchParams.set("continuation-token", cursor);
     const res = await this.#request(prefix, "GET", url, new Headers(), undefined, options?.signal);
     // The status first: a 403/404 whose error body resets must still be that status, not a retryable reset.
@@ -267,11 +304,10 @@ class S3Transport implements Transport {
     }));
     const truncated = xmlText(text, "IsTruncated") === "true";
     const next = xmlText(text, "NextContinuationToken");
-    return truncated && next
-      ? // `xmlText` already decoded entities; decoding again would alter a
-        // cursor that legitimately contains "&amp;".
-        { items, nextCursor: next }
-      : { items };
+    // `xmlText` already decoded entities; decoding again would alter a
+    // cursor that legitimately contains "&amp;".
+    const page = truncated && next ? { items, nextCursor: next } : { items };
+    return { page, text };
   }
 
   async presignGet(key: ObjectKey, ttlSeconds: number): Promise<URL> {

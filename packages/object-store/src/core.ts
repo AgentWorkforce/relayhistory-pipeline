@@ -13,6 +13,7 @@ import {
   META_CONTENT_SHA256,
   type ByteRange,
   type ByteStream,
+  type FolderPage,
   type GetObject,
   type Metadata,
   type ObjectMeta,
@@ -61,6 +62,12 @@ export interface Transport {
     pageSize: number,
     options?: { signal?: AbortSignal },
   ): Promise<{ items: ObjectMeta[]; nextCursor?: string }>;
+  /** As `list`, one level only: `folders` are the full sub-prefixes, each ending with `/`. */
+  listFolder(
+    prefix: string,
+    cursor: string | undefined,
+    pageSize: number,
+  ): Promise<{ items: ObjectMeta[]; folders: string[]; nextCursor?: string }>;
   presignGet(key: ObjectKey, ttlSeconds: number): Promise<URL>;
 }
 
@@ -119,6 +126,18 @@ export class BaseStore implements ObjectStore {
     // skipped rather than failing the whole listing.
     const items = page.items.filter((m) => isObjectKey(m.key));
     return page.nextCursor ? { items, nextCursor: page.nextCursor } : { items };
+  }
+
+  async listFolder(prefix: ObjectKey, cursor?: string): Promise<FolderPage> {
+    const base = `${objectKey(prefix)}/`;
+    const page = await this.#transport.listFolder(base, cursor, this.#pageSize);
+    const folders = page.folders
+      .filter((f) => f.startsWith(base) && isObjectKey(f.slice(0, -1)))
+      .map((f) => f.slice(base.length, -1));
+    const items = page.items.filter((m) => isObjectKey(m.key));
+    return page.nextCursor
+      ? { items, folders, nextCursor: page.nextCursor }
+      : { items, folders };
   }
 
   async presignGet(key: ObjectKey, ttlSeconds: number): Promise<URL> {

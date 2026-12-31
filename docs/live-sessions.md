@@ -121,11 +121,17 @@ once a minute. So after each commit ingest sends the advanced manifest keys on t
 - **search lane:** indexes the content for search. It reads the session again, so each session rests
   for ten times as long as its last pass took (1 to 60 seconds).
 
-The scan finds what these hints miss. It writes every pointer first, then runs search passes only until the next
-scan is due (`CONSUMER_RECONCILE_EVERY_MINUTES`; at least half that time, and at least one pass). The sessions left
-wait in `sessions.search_consumer_pending` with 0 attempts and go first in later scans, oldest first. Waiting is not
-a failure and never leads to a dead letter. Removals of deleted sessions do not wait. A pass that has started is
-never cut off, so a new session can still wait for the longest single pass.
+The scan finds what these hints miss (`src/session-pipeline/discovery.ts`). Each scan first lists the folders of
+sessions started in the last 7 days, and checks the 1,000 most recently indexed manifests plus the next 4,000 of a
+round over all others for a change or a deletion. Then it continues a sweep over every object of every organization,
+which can take many scans. The sweep is the safety net, and only a finished sweep moves the high-water mark. A session
+first uploaded more than 7 days after it started is found by the sweep, not by the quick passes.
+
+A scan writes every pointer it found first, then runs search passes only until the next scan is due
+(`CONSUMER_RECONCILE_EVERY_MINUTES`; at least half that time, and at least one pass). The sessions left wait in
+`sessions.search_consumer_pending` with 0 attempts. They run oldest first, and get at least half of the search time.
+Waiting is not a failure and never leads to a dead letter. Removals of deleted sessions do not wait. A pass that has
+started is never cut off, so a new session can still wait for the longest single pass.
 
 With `CONSUMER_SEARCH_LANES=true` (default off; streaming on) a third lane takes every session too large for one
 whole read:

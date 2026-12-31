@@ -1,7 +1,8 @@
 /**
  * The self-host tick's search budget (consumer.ts SearchBudget): a long search backlog must not delay the next
  * manifest listing. The real processBatch, runConsumerTick and pending-table SQL (PGlite) on a fake clock; only the
- * pointer and search passes are stand-ins, with a cost in fake time. Synthetic keys only.
+ * pointer and search passes are stand-ins, with a cost in fake time. consumer-service-tick.test.ts has the whole poll.
+ * Synthetic keys only.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
@@ -16,21 +17,14 @@ import { ensureServiceTables } from "../consumer-bootstrap.ts";
 import { processBatch, type ConsumerDeps, type SearchBudget } from "../consumer.ts";
 import {
   collectFreshnessSend,
-  computeSince,
-  loadHighWaterMark,
   loadPendingDue,
   loadPendingMap,
   loadPendingWaiting,
-  loadReconcileCursor,
-  MAX_ATTEMPTS,
   reconcileTombstonedScopes,
   runConsumerTick,
   searchDeadline,
-  storeConsumerProgress,
   storeDeferred,
-  storeHighWaterMark,
   storePending,
-  storeReconcileCursor,
   storeTickOutcome,
   writerComposition,
   type ConsumerTickIo,
@@ -123,6 +117,21 @@ describe("processBatch search budget", () => {
     expect(out).toMatchObject({ left: [["b"]], failed: ["a"] });
   });
 
+  test("a removal among a session's manifests makes the whole scope urgent, wherever it comes in the batch", async () => {
+    for (const keys of [["a", "s@gone", "s@live"], ["a", "s@live", "s@gone"]])
+      expect((await run(keys, { budget: 0, status: { "s@gone": "deleted" } })).order.slice(3)).toEqual(["search:s", "search:a"]);
+  });
+
+  test("a complete pass reports its scope and the manifests deleted before it; a failed one does not", async () => {
+    const done: unknown[] = [], live: string[] = [];
+    passes((key) => (key.endsWith("gone") ? "deleted" : "indexed"), (session) => { if (session === "bad") throw new Error("boom"); });
+    await processBatch(records("s@live", "s@gone", "bad@gone"), deps({
+      deadline: (at) => at, tombstones: new Map(), defer: () => {}, live: (key) => { live.push(key); }, completed: (scope, removed) => { done.push([scope.sessionId, removed]); },
+    }));
+    expect(done).toEqual([["s", ["s@gone"]]]);
+    expect(live).toEqual(["s@live"]);
+  });
+
   test("removals run first and never wait; one other scope still runs", async () => {
     const out = await run(["a", "b", "gone", "moved", "erased", "settled"], {
       budget: 0, status: { gone: "deleted", moved: "moved", erased: "unchanged", settled: "deleted" },
@@ -131,106 +140,6 @@ describe("processBatch search budget", () => {
     expect(out.order.slice(6)).toEqual(["search:gone", "search:moved", "search:erased", "search:a"]);
     expect(out.left).toEqual([["b"], ["settled"]]);
   });
-});
-
-/**
- * The serve() tick against a fake world: `uploads` appear over time, a pointer makes one readable, a search pass
- * makes it searchable. Listing finds manifests with no pointer; freshness finds pointers with no search pass.
- */
-function world(db: SqlExecutor, uploads: { key: string; at: number; cost: number }[], opts: { budget: boolean; waitingLimit?: number }) {
-  let clock = T0;
-  const readable = new Map<string, number>();
-  const searched = new Map<string, number>();
-  const searches: string[] = [];
-  const byKey = new Map(uploads.map((u) => [u.key, u]));
-  const summaries: Awaited<ReturnType<typeof runConsumerTick>>[] = [];
-  passes((key) => { clock += 20; if (!readable.has(key)) readable.set(key, clock); return "indexed"; },
-    (session) => { clock += byKey.get(session)!.cost; searched.set(session, clock); searches.push(session); });
-  const tick = async () => {
-    const now = clock;
-    const due = await loadPendingDue(db, B, 10_000, new Date(now), opts.waitingLimit);
-    const waiting = await loadPendingWaiting(db, B);
-    const io: ConsumerTickIo = {
-      pending: [], requeued: [], now: () => now,
-      reconcile: async (send) => {
-        for (const row of due) await send(body(row.manifestKey, row.manifestEtag ?? undefined));
-        clock += 30_000;
-        for (const u of uploads) if (u.at <= clock && !readable.has(u.key)) await send(body(u.key, `e-${u.key}`));
-        return { enqueued: 0, complete: true };
-      },
-      checkFreshness: async (send) => {
-        const stale = [...readable.keys()].filter((k) => !searched.has(k));
-        for (const k of stale) if (!waiting.has(k)) await send(body(k));
-        return { stale: stale.length, tombstoned: 0, overflow: false };
-      },
-      consume: async (batch) => {
-        const left: (readonly string[])[] = [];
-        const response = await processBatch(batch, deps(opts.budget ? {
-          deadline: (at) => searchDeadline(now, at, EVERY), tombstones: new Map(), defer: (ids) => { left.push(ids); }, now: () => clock,
-        } : undefined));
-        return { ...response, deferred: left };
-      },
-    };
-    const since = computeSince(now, 30 * MINUTE, await loadHighWaterMark(db, B));
-    const summary = await runConsumerTick(io, since);
-    await storeTickOutcome(db, B, summary, now);
-    await storeConsumerProgress(db, B, summary, { since, lookbackMinutes: 30, keyPrefix: "96bulls", at: new Date(now), startedAt: new Date(now) });
-    summaries.push(summary);
-    clock = Math.max(clock, now + EVERY);
-  };
-  return { tick, readable, searched, searches, summaries, clock: () => clock };
-}
-
-describe("a 2,000-session backlog", () => {
-  // Most sessions take a few seconds; every hundredth takes seven minutes: over four hours of search work.
-  const LONGEST = 7 * MINUTE;
-  const backlog = Array.from({ length: 2_000 }, (_, i) => ({ key: `s${String(i).padStart(4, "0")}`, at: T0, cost: i % 100 === 50 ? LONGEST : 4_000 }));
-  const late = Array.from({ length: 12 }, (_, i) => ({ key: `late${i}`, at: T0 + (i + 1) * 7 * MINUTE, cost: 1_000 }));
-  const uploads = [...backlog, ...late];
-
-  test("without a budget a session uploaded meanwhile stays unreadable for the whole backlog", async () => {
-    const w = world(await serviceDb(), uploads, { budget: false });
-    await w.tick();
-    expect(w.clock() - T0).toBeGreaterThan(4 * 60 * MINUTE);
-    expect(w.readable.has("late0")).toBe(false);
-  }, 60_000);
-
-  test("with it, each is readable within a poll plus one pass; all text is indexed once, oldest first, with no attempt scored", async () => {
-    const db = await serviceDb();
-    const w = world(db, uploads, { budget: true });
-    let most = 0;
-    let ticks = 0;
-    let finished = 0;
-    while (w.searched.size < uploads.length) {
-      if (++ticks > 200) throw new Error("no progress");
-      await w.tick();
-      expect(w.searches.length).toBeGreaterThan(finished);
-      finished = w.searches.length;
-      most = Math.max(most, ...(await rowsOf(db)).map((r) => r.a));
-    }
-    // More polls than MAX_ATTEMPTS: scoring a wait as an attempt would have dead-lettered the tail.
-    expect(ticks).toBeGreaterThan(MAX_ATTEMPTS);
-    expect(most).toBe(0);
-    for (const u of late) expect(w.readable.get(u.key)! - u.at).toBeLessThan(EVERY + LONGEST + 2 * MINUTE);
-    expect(w.searches).toEqual(uploads.map((u) => u.key));
-    expect(await rowsOf(db)).toEqual([]);
-    // The mark holds while anything waits and moves once nothing does.
-    expect(w.summaries.slice(0, -1).every((s) => !s.complete)).toBe(true);
-    const held = (await loadHighWaterMark(db, B))!;
-    await w.tick();
-    expect(w.summaries.at(-1)).toMatchObject({ complete: true, deferredScopes: [] });
-    expect((await loadHighWaterMark(db, B))!.getTime()).toBeGreaterThan(held.getTime());
-  }, 120_000);
-
-  test("a backlog above the per-tick limit drains in order, each session once", async () => {
-    const some = uploads.filter((_, i) => i % 10 === 0);
-    const w = world(await serviceDb(), some, { budget: true, waitingLimit: 7 });
-    for (let i = 0; w.searched.size < some.length && i < 300; i++) await w.tick();
-    // With the taken rows done and time left, a session just listed may go first; the backlog itself keeps its order.
-    const old = some.filter((u) => u.at === T0).map((u) => u.key);
-    expect(w.searches.filter((k) => old.includes(k))).toEqual(old);
-    expect([...w.searches].sort()).toEqual(some.map((u) => u.key).sort());
-  }, 120_000);
 });
 
 describe("deferred rows", () => {
@@ -254,7 +163,7 @@ describe("deferred rows", () => {
     expect(after.get("new")).toMatchObject({ e: "n1", a: 0, dead: false });
     expect((await loadPendingMap(db, B, ["new"])).get("new")).toMatchObject({ version: "v1" });
     // Still its first place in the queue, 29 waits later.
-    expect((await loadPendingDue(db, B, 10, new Date(T0 + 1_000))).map((r) => r.manifestKey)).toContain("new");
+    expect((await loadPendingDue(db, B, 0, new Date(T0 + 1_000), 10)).map((r) => r.manifestKey)).toContain("new");
   }, 30_000);
 
   test("the tick keeps deferred rows, deletes succeeded ones, and lets a failure or busy requeue win", async () => {
@@ -293,24 +202,6 @@ describe("deferred rows", () => {
     await storePending(db, B, [{ manifestKey: "retry", attempts: 2, nextAt: new Date(T0 - 1), lastErrorCode: "x", dead: false }], at);
     expect((await loadPendingDue(db, B, 1, at, 3)).map((r) => r.manifestKey)).toEqual(["k00@m1", "k00@m2", "k01@m1", "k01@m2", "retry"]);
     expect((await loadPendingWaiting(db, B)).size).toBe(100);
-  }, 30_000);
-
-  test("a crash while persisting: neither the cursor nor the mark moves", async () => {
-    const db = await serviceDb();
-    const mark = new Date(T0 - 60 * MINUTE);
-    await storeHighWaterMark(db, B, mark);
-    await storeReconcileCursor(db, B, { cursor: "here", since: mark, lookbackMinutes: 30, keyPrefix: "96bulls" }, mark);
-    const w = world({ query: async (text, params) => {
-      if (text.includes("INSERT INTO sessions.search_consumer_pending")) throw new Error("simulated stop");
-      return db.query(text, params);
-    } }, [{ key: "a", at: T0, cost: 10 * MINUTE }, { key: "b", at: T0, cost: 1 }], { budget: true });
-    await expect(w.tick()).rejects.toThrow("simulated stop");
-    expect(await loadHighWaterMark(db, B)).toEqual(mark);
-    expect((await loadReconcileCursor(db, B))?.cursor).toBe("here");
-    // "b" has a pointer and no row: the freshness check alone brings it back.
-    expect(await rowsOf(db)).toEqual([]);
-    const again = [...w.readable.keys()].filter((k) => !w.searched.has(k));
-    expect(again).toEqual(["b"]);
   }, 30_000);
 
   test("the search stage ends when the next poll is due, and gets at least half a cadence", () => {
@@ -357,10 +248,14 @@ test("freshness on real tables: a waiting session is counted but not re-sent; an
   // Both have a waiting row from before the erasure.
   await storeDeferred(db, B, [[{ key: "96bulls/o/wait@m1" }], [{ key: "96bulls/o/erased@m1" }]], new Date(T0));
 
-  const collect = async () => {
+  const collect = async (options: Parameters<typeof collectFreshnessSend>[10] = {}, overflow = false) => {
     const sent: string[] = [];
-    const out = await collectFreshnessSend(db, B, "96bulls/o", (t, after) => state.partials(t, { limit: 100, ...(after === undefined ? {} : { after }) }), runner, 1000,
-      new Set(), async (b) => { sent.push((JSON.parse(b) as { reconcile: { key: string } }).reconcile.key.slice("96bulls/o/".length)); }, true, await loadPendingWaiting(db, B));
+    const out = await collectFreshnessSend(db, B, "96bulls/o", async (t, after) => {
+        const page = await state.partials(t, { limit: 100, ...(after === undefined ? {} : { after }) });
+        // A tenant with more stale sessions than one tick reads: the list is cut short.
+        return overflow ? { sessions: ["wait"], overflow: true } : page;
+      }, runner, 1000,
+      new Set(), async (b) => { sent.push((JSON.parse(b) as { reconcile: { key: string } }).reconcile.key.slice("96bulls/o/".length)); }, true, await loadPendingWaiting(db, B), options);
     return { out, sent, owed: Object.fromEntries([...out.tombstones].map(([k, v]) => [k.slice("96bulls/o/".length), v])) };
   };
   const first = await collect();
@@ -368,8 +263,18 @@ test("freshness on real tables: a waiting session is counted but not re-sent; an
   expect(first.sent.sort()).toEqual(["erased@m1", "owed@m1", "pair@m1", "pair@m2", "wait@other"]);
   expect(first.out).toMatchObject({ stale: 5, tombstoned: 2, overflow: false });
   expect(first.owed).toEqual({ "erased@m1": true, "pair@m2": true });
+  // With a queue, the stale scopes go there, each with all of its keys; tombstones are still sent.
+  const queued: string[][] = [];
+  const split = await collect({ queue: async (scopes) => { queued.push(...scopes.map((s) => s.map((k) => k.key))); } });
+  expect(split.sent.sort()).toEqual(["erased@m1", "pair@m2"]);
+  expect(queued.flat().sort()).toEqual(["96bulls/o/owed@m1", "96bulls/o/pair@m1", "96bulls/o/wait@other"]);
+  expect(split.out).toMatchObject({ stale: 5, tombstoned: 2 });
+  // A pass of this process already removed the machine's rows: the session is stale for another reason.
+  expect((await collect({ removed: new Set(["96bulls/o/pair@m2"]) })).owed).toEqual({ "erased@m1": true, "pair@m2": false });
   // The shared session is indexed without the removed machine: the backstop still re-sends its tombstone, now settled.
   await searchable("pair");
   expect((await reconcileTombstonedScopes(db, runner, B, "96bulls/o", 1000, async () => {})).tombstoned).toBe(2);
   expect((await collect()).owed).toEqual({ "erased@m1": true, "pair@m2": false });
+  // When the stale list is cut short, a session missing from it may still be stale: everything counts as owed.
+  expect((await collect({}, true)).owed).toEqual({ "erased@m1": true, "pair@m2": true });
 }, 180_000);
