@@ -77,6 +77,10 @@ export interface SearchBudget {
   tombstones: ReadonlyMap<string, boolean>;
   /** One call per scope left for a later batch, with all of its messages, in queue order. */
   defer(messageIds: readonly string[]): void;
+  /** A manifest of the batch that is not deleted: it owes a removal again once it is. */
+  live?(manifestKey: string): void;
+  /** A scope whose pass was complete, and its manifests that were deleted before it: their rows are gone. */
+  completed?(scope: SessionScope, removed: readonly string[]): void;
   /** Default Date.now. */
   now?: () => number;
 }
@@ -299,7 +303,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
   }
 
   // `current`: some event of the scope in this batch names the manifest version the pointer stage read.
-  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; covered: Covered; fresh: boolean; urgent: boolean; current: boolean; debouncedAt?: string }>();
+  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; covered: Covered; fresh: boolean; urgent: boolean; removed: string[]; current: boolean; debouncedAt?: string }>();
   for (const { event, events, messageIds, covered, fresh, debouncedAt } of byKey.values()) {
     const started = Date.now();
     if (deps.bufferedFeed && isBufferedStageKey(event.key)) {
@@ -368,6 +372,8 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       const keyFresh = fresh || outcome.status !== "unchanged";
       // A removed or moved manifest is never debounced: its rows leave the index on the next pass, not a window later.
       const urgent = deps.searchBudget?.tombstones.get(event.key) ?? (outcome.status === "deleted" || outcome.status === "moved");
+      const removed = outcome.status === "deleted" ? [event.key] : [];
+      if (!removed.length) deps.searchBudget?.live?.(event.key);
       // Superseded only when EVERY event coalesced for the key is (a key-only or current one keeps the pass live).
       const current = !events.every((e) => supersededEvent(e, outcome));
       if (held) {
@@ -375,9 +381,10 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         merge(held.covered, covered);
         if (keyFresh) held.fresh = true;
         if (urgent) held.urgent = true;
+        held.removed.push(...removed);
         held.current ||= current;
         held.debouncedAt = laterMark(held.debouncedAt, debouncedAt);
-      } else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey, covered: { ...covered }, fresh: keyFresh, urgent, current, ...(debouncedAt ? { debouncedAt } : {}) });
+      } else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey, covered: { ...covered }, fresh: keyFresh, urgent, removed, current, ...(debouncedAt ? { debouncedAt } : {}) });
     } catch (error) {
       log.error("pointer index failed", { stage: "session-indexed", ...errorFields(error), duration_ms: Date.now() - started });
       for (const id of messageIds) failed.add(id);
@@ -438,7 +445,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     const deadline = budget ? budget.deadline(budgetNow()) : 0;
     let ranOne = false;
     let deferred = 0;
-    for (const { scope, messageIds, manifestKey, covered, fresh, urgent, debouncedAt } of budget ? searchQueue(scopes.values()) : scopes.values()) {
+    for (const { scope, messageIds, manifestKey, covered, fresh, urgent, removed, debouncedAt } of budget ? searchQueue(scopes.values()) : scopes.values()) {
       if (delegated.has(scopeId(scope)) || messageIds.every((id) => failed.has(id))) continue;
       if (budget && !urgent) {
         if (ranOne && budgetNow() >= deadline) {
@@ -467,6 +474,8 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       });
       try {
         const result = await indexSearchScope(scope, { ...deps.search, metrics: phase, ...(debounce ? { debounce } : {}) });
+        // Debounced, busy and handed-off results are not complete: nothing was applied.
+        if (result.complete) budget?.completed?.(scope, removed);
         if (result.busy) {
           // The running pass may have read S3 before this event's write: run again later.
           if (!deps.requeue) throw new Error("scope busy and no requeue");

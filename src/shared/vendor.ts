@@ -150,6 +150,7 @@ export {
   type ManifestV1,
   type ChunkEntry,
   type SessionLocation,
+  type ObjectMeta,
   type ObjectStore,
   type ObjectKey,
   type ObjectVersion,

@@ -44,6 +44,7 @@
  *   PIPELINE_RECONCILE_LOOKBACK_MINUTES       reconcile window in minutes, default 30,
  *                                   minimum 1; must be greater than EVERY
  *   CONSUMER_RECONCILE_EVERY_MINUTES          poll cadence in minutes, default 5, minimum 1.
+ *                                   Listing takes at most half of it (and 4 minutes).
  *                                   Also the search budget: a tick starts no further
  *                                   search pass once the next poll is due
  *                                   (consumer-service.ts searchDeadline)

@@ -25,6 +25,7 @@ export const CASES = [
   "content_sha256_verified_before_upload",
   "range_get",
   "list_pagination",
+  "list_folder",
   "presign_get",
   "delete_is_idempotent",
 ] as const;
@@ -301,6 +302,53 @@ const cases: Record<CaseName, Case> = {
     ensure(
       pages >= 3,
       `expected >= 3 pages at page size ${opts.pageSize}, got ${pages}`,
+    );
+  },
+
+  async list_folder(store, base, opts) {
+    ensure(store.listFolder, "the adapter has listFolder");
+    const dir = joinKey(base, "tree");
+    const wantFolders: string[] = [];
+    const wantItems: string[] = [];
+    for (let i = 0; i < opts.pageSize + 2; i++) {
+      wantFolders.push(`d=${i}`);
+      for (const leaf of ["a", "sub/b"])
+        await store.put(joinKey(dir, `d=${i}/${leaf}`), random(4), {
+          ifNoneMatch: true,
+        });
+    }
+    for (const name of ["manifest.json", "z.json"]) {
+      const ack = await store.put(joinKey(dir, name), random(4), {
+        ifNoneMatch: true,
+      });
+      wantItems.push(ack.key);
+    }
+    await store.put(joinKey(base, "tree-sibling/x"), random(1), {
+      ifNoneMatch: true,
+    });
+    const folders: string[] = [];
+    const items: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const page = await store.listFolder!(dir, cursor);
+      folders.push(...page.folders);
+      items.push(...page.items.map((m) => m.key));
+      cursor = page.nextCursor;
+      ensure(++pages <= 100, "pagination does not terminate");
+    } while (cursor);
+    ensure(
+      JSON.stringify(folders) === JSON.stringify([...wantFolders].sort()),
+      `folders ${folders.join(",")}`,
+    );
+    ensure(
+      JSON.stringify(items) === JSON.stringify(wantItems),
+      `items ${items.join(",")}`,
+    );
+    const none = await store.listFolder!(joinKey(base, "absent"));
+    ensure(
+      none.items.length + none.folders.length === 0 && !none.nextCursor,
+      "an absent folder lists as empty",
     );
   },
 

@@ -355,6 +355,41 @@ export class FsTransport implements Transport {
       : { items };
   }
 
+  /** One directory level, paged by entry name. A directory left empty by deletes still shows as a folder. */
+  async listFolder(
+    prefix: string,
+    cursor: string | undefined,
+    pageSize: number,
+  ) {
+    const base = prefix.replace(/\/$/, "");
+    let entries;
+    try {
+      entries = await fsp.readdir(await this.#path(base), {
+        withFileTypes: true,
+      });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT")
+        return { items: [], folders: [] };
+      throw fsError(err, base);
+    }
+    const keys = entries
+      .filter((e) => e.isDirectory() || (e.isFile() && !e.name.includes("#")))
+      .map((e) => `${base}/${e.name}${e.isDirectory() ? "/" : ""}`)
+      .filter((k) => cursor === undefined || k > cursor)
+      .sort();
+    const page = keys.slice(0, pageSize);
+    const items: ObjectMeta[] = [];
+    for (const k of page.filter(isObjectKey)) {
+      const st = await this.#stat(k);
+      if (st) items.push(meta(k, st, {}));
+    }
+    const folders = page.filter((k) => k.endsWith("/"));
+    const last = page.at(-1);
+    return keys.length > pageSize && last
+      ? { items, folders, nextCursor: last }
+      : { items, folders };
+  }
+
   /** A `file://` URL; the TTL cannot be enforced on a local path. */
   async presignGet(key: ObjectKey): Promise<URL> {
     return pathToFileURL(await this.#path(key));
@@ -439,6 +474,7 @@ function withFsErrors(t: FsTransport): Transport {
     delete: wrap(t.delete.bind(t)),
     getObject: wrap(t.getObject.bind(t)),
     list: wrap(t.list.bind(t)),
+    listFolder: wrap(t.listFolder.bind(t)),
     presignGet: wrap(t.presignGet.bind(t)),
     repairMetadata: wrap(t.repairMetadata.bind(t)),
   };

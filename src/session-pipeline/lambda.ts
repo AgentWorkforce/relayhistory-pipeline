@@ -78,6 +78,7 @@ import {
   prefixOrgResolver,
   objectKey,
   parseSessionKey,
+  type ObjectMeta,
   type ObjectStore,
   type PipelineQueue,
   type SessionLocation,
@@ -862,6 +863,42 @@ export interface ReconcileDeps {
   maxPages?: number;
   deadlineMs?: number;
   now?: () => number;
+  /** List only under this prefix, and leave the pointer leg to the caller (discovery.ts). Absent: the whole key prefix, both legs. */
+  listOnly?: string;
+}
+
+/** A listed manifest, as the comparison with its pointer row and the queue body need it. */
+export interface ListedManifest {
+  key: string;
+  etag?: string;
+  version?: string;
+  loc: SessionLocation;
+}
+
+/** The manifest a listed object is, or undefined for any other object. */
+export function listedManifest(item: Pick<ObjectMeta, "key" | "version">): ListedManifest | undefined {
+  const key = String(item.key);
+  const loc = parseSessionKey(key);
+  if (!loc || loc.rest !== "manifest.json" || !loc.prefix) return undefined;
+  return { key, ...(item.version.eTag ? { etag: item.version.eTag.replace(/^"|"$/g, "") } : {}), ...(item.version.version ? { version: item.version.version } : {}), loc };
+}
+
+/** Of these manifests, the ones with a live pointer row naming the same key, and that row's ETag. */
+export async function livePointerEtags(db: SqlExecutor, manifests: readonly Pick<ListedManifest, "key" | "loc">[]): Promise<Map<string, string | null>> {
+  const { rows } = await db.query<{ manifest_key: string; manifest_etag: string | null; deleted: boolean }>(
+    `SELECT s.manifest_key, s.manifest_etag, s.deleted_at IS NOT NULL AS deleted
+           FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) AS k(o, w, h, s, m)
+           JOIN sessions.session_index s
+             ON s.org_id = k.o AND s.workspace_id = k.w AND s.harness = k.h AND s.session_id = k.s AND s.machine_id = k.m`,
+    [
+      manifests.map((r) => r.loc.prefix!.split("/").pop()!),
+      manifests.map((r) => r.loc.workspaceId),
+      manifests.map((r) => r.loc.harness),
+      manifests.map((r) => r.loc.sessionId),
+      manifests.map((r) => r.loc.machineId),
+    ],
+  );
+  return new Map(rows.filter((r) => !r.deleted).map((r) => [r.manifest_key, r.manifest_etag]));
 }
 
 /**
@@ -883,7 +920,7 @@ export async function reconcileRecent(deps: ReconcileDeps): Promise<ReconcileSum
   const deadline = now() + (deps.deadlineMs ?? RECONCILE_DEADLINE_MS);
   const summary: ReconcileSummary = { listed: 0, recent: 0, enqueued: 0, pages: 0, pointersChecked: 0, pointersGone: 0, complete: false };
 
-  if (deps.cursor === undefined) {
+  if (deps.cursor === undefined && deps.listOnly === undefined) {
     const { rows } = await deps.db.query<{ manifest_key: string }>(
       `SELECT manifest_key FROM sessions.session_index
         WHERE deleted_at IS NULL AND indexed_at >= $1::timestamptz AND manifest_key LIKE $2
@@ -902,37 +939,22 @@ export async function reconcileRecent(deps: ReconcileDeps): Promise<ReconcileSum
 
   let cursor = deps.cursor;
   do {
-    const page = await deps.store.list(objectKey(deps.keyPrefix), cursor);
+    const page = await deps.store.list(objectKey(deps.listOnly ?? deps.keyPrefix), cursor);
     summary.pages += 1;
-    const recent: { key: string; etag?: string; version?: string; loc: SessionLocation }[] = [];
+    const recent: ListedManifest[] = [];
     for (const item of page.items) {
-      const key = String(item.key);
-      if (!key.endsWith("/manifest.json")) continue;
+      if (!String(item.key).endsWith("/manifest.json")) continue;
       summary.listed += 1;
       if (item.lastModified.getTime() < since) continue;
-      const loc = parseSessionKey(key);
-      if (!loc || loc.rest !== "manifest.json" || !loc.prefix) continue;
-      recent.push({ key, ...(item.version.eTag ? { etag: item.version.eTag.replace(/^"|"$/g, "") } : {}), ...(item.version.version ? { version: item.version.version } : {}), loc });
+      const manifest = listedManifest(item);
+      if (manifest) recent.push(manifest);
     }
     summary.recent += recent.length;
     if (recent.length > 0) {
-      const { rows } = await deps.db.query<{ manifest_key: string; manifest_etag: string | null; deleted: boolean }>(
-        `SELECT s.manifest_key, s.manifest_etag, s.deleted_at IS NOT NULL AS deleted
-           FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) AS k(o, w, h, s, m)
-           JOIN sessions.session_index s
-             ON s.org_id = k.o AND s.workspace_id = k.w AND s.harness = k.h AND s.session_id = k.s AND s.machine_id = k.m`,
-        [
-          recent.map((r) => r.loc.prefix!.split("/").pop()!),
-          recent.map((r) => r.loc.workspaceId),
-          recent.map((r) => r.loc.harness),
-          recent.map((r) => r.loc.sessionId),
-          recent.map((r) => r.loc.machineId),
-        ],
-      );
-      const indexed = new Map(rows.map((r) => [r.manifest_key, r]));
+      const live = await livePointerEtags(deps.db, recent);
       for (const r of recent) {
-        const row = indexed.get(r.key);
-        if (row && !row.deleted && row.manifest_etag && row.manifest_etag === r.etag) continue;
+        const etag = live.get(r.key);
+        if (etag && etag === r.etag) continue;
         await deps.send(JSON.stringify({ [RECONCILE_BODY_KEY]: { key: r.key, etag: r.etag, version: r.version } }));
         summary.enqueued += 1;
       }
