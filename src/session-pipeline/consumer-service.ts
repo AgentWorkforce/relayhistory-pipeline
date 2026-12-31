@@ -1144,7 +1144,7 @@ export async function collectFreshnessSend(
   if (options.queue) await options.queue(byScope([...new Set(staleAlive.flatMap((body) => reconcileMeta(body)?.key ?? []))]));
   else for (const body of staleAlive) await send(body);
   const listed = await dedupe(tombKept);
-  const { owed, settled } = await tombstonesOwed(db, listed.flatMap((body) => reconcileMeta(body)?.key ?? []), freshness, options.removed);
+  const { owed, settled } = await tombstonesOwed(db, listed.flatMap((body) => reconcileMeta(body)?.key ?? []), freshness, options.removed, indexInPostgres);
   const tombAlive = indexInPostgres ? listed.filter((body) => !settled.has(reconcileMeta(body)?.key ?? "")) : listed;
   for (const body of tombAlive) await send(body);
   return {
@@ -1178,25 +1178,33 @@ function byScope(keys: readonly string[]): { key: string }[][] {
  * - Not owed, but sent: the session is stale, yet a pass already removed the rows (`removed`). A session that keeps
  *   getting uploads is stale on most ticks, and must not run ahead of the budget each time for a removal that is done.
  *
+ * A deleted machine that had another id form than every live one of its session has no trigger to go by, only `removed`.
+ * With the stored form it is listed for as long as the session has rows; with the original id, only while that id has
+ * rows, so on Postgres being listed again means it owes a removal again.
+ *
  * Unknown keys count as owed.
  */
 async function tombstonesOwed(
   db: SqlExecutor, keys: string[], stale: { sessions: ReadonlySet<string>; tenants: ReadonlySet<string>; overflow: boolean },
-  removed: ReadonlySet<string> = new Set(),
+  removed: ReadonlySet<string> = new Set(), indexInPostgres = true,
 ): Promise<{ owed: Map<string, boolean>; settled: Set<string> }> {
   const owed = new Map(keys.map((key) => [key, true]));
   const settled = new Set<string>();
   if (!keys.length || stale.overflow) return { owed, settled };
-  const { rows } = await db.query<{ k: string; o: string; w: string; s: string }>(
-    `SELECT t.manifest_key AS k, t.org_id AS o, t.workspace_id AS w, coalesce(t.canonical_session_id,t.session_id) AS s
-       FROM sessions.session_index t
+  const { rows } = await db.query<{ k: string; o: string; w: string; s: string; stored: boolean; live: string[] }>(
+    `SELECT t.manifest_key AS k, t.org_id AS o, t.workspace_id AS w, coalesce(t.canonical_session_id,t.session_id) AS s,
+            coalesce(t.canonical_session_id,t.session_id)=t.session_id AS stored,
+            array_agg(DISTINCT coalesce(l.canonical_session_id,l.session_id)) AS live
+       FROM sessions.session_index t JOIN sessions.session_index l
+         ON l.org_id=t.org_id AND l.workspace_id=t.workspace_id AND l.harness=t.harness AND l.deleted_at IS NULL
+        AND (l.session_id=t.session_id OR coalesce(l.canonical_session_id,l.session_id)=coalesce(t.canonical_session_id,t.session_id))
       WHERE t.manifest_key = ANY($1::text[]) AND t.deleted_at IS NOT NULL
-        AND EXISTS (SELECT 1 FROM sessions.session_index l
-              WHERE l.org_id=t.org_id AND l.workspace_id=t.workspace_id AND l.harness=t.harness AND l.deleted_at IS NULL
-                AND coalesce(l.canonical_session_id,l.session_id)=coalesce(t.canonical_session_id,t.session_id))`,
+      GROUP BY 1, 2, 3, 4, 5`,
     [keys]);
   for (const r of rows) {
-    const current = !stale.sessions.has(sessionTag(r.o, r.w, r.s));
+    const shared = r.live.includes(r.s);
+    if (!shared && !(removed.has(r.k) && (r.stored || !indexInPostgres))) continue;
+    const current = !(shared ? [r.s] : r.live).some((id) => stale.sessions.has(sessionTag(r.o, r.w, id)));
     // A tenant with live manifests only under another key prefix was not looked at.
     if (current && stale.tenants.has(sessionTag(r.o, r.w, ""))) settled.add(r.k);
     owed.set(r.k, !current && !removed.has(r.k));
@@ -1646,6 +1654,9 @@ export function composeSearchLanes(
   return { pointerLane, searchLane, ...(largeLane ? { largeLane } : {}), ...(certifyLane ? { certifyLane } : {}), fitted, handoff, ...(busy ? { busy } : {}) };
 }
 
+/** Long passes that end unfinished for another reason than size before a removal only takes its turn. */
+const MAX_LONG_REMOVAL_TRIES = 3;
+
 export interface ServiceTickDeps {
   db: HoopDb;
   config: { backendId: string; keyPrefix: string; lookbackMinutes: number; everyMinutes: number; searchBackend: ConsumerSearchBackend };
@@ -1667,6 +1678,7 @@ export interface ServiceTickDeps {
  * 2. Queue every stale session as a waiting row; send tombstones that owe a removal straight on.
  * 3. Run what was found: all pointers, then search passes until the deadline. While older work waits, no pass of what
  *    was found starts after half of the time. What does not fit waits.
+ *    A removal in a session too large to read whole gets one long pass out of turn, one such pass per tick, then waits too.
  * 4. Record the outcome, then how far the sweep came.
  * 5. Run waiting rows, oldest first, in small chunks until the deadline. A pass is never cut off, so what was found can
  *    run far past its half, and past the deadline. The waiting rows then still get as long as it took, at most half the
@@ -1687,6 +1699,9 @@ export function createServiceTick(deps: ServiceTickDeps): () => Promise<Consumer
   // be offered on every tick. Lost on a restart, which costs one more offer; the sweep does not use it.
   const offered = new Map<string, string>();
   const removed = new Set<string>();
+  // Removals in sessions too large to read whole: the long passes each has had here (consumer.ts SearchBudget.large).
+  // The removal stays owed all the same. Lost on a restart, which costs each one more pass at once, one per tick.
+  const longRemovals = new Map<string, { scope: SessionScope; tries: number; told: boolean }>();
 
   /**
    * The quick passes, as queue bodies. Neither one's failure is the tick's, or the other's. The sweep finds new and
@@ -1724,7 +1739,7 @@ export function createServiceTick(deps: ServiceTickDeps): () => Promise<Consumer
   };
 
   /** processBatch as the tick's consume step, under a search deadline. */
-  const consume = (deadline: (startedAt: number) => number, tombstones: ReadonlyMap<string, boolean>, requeued: string[]): ConsumerTickIo["consume"] =>
+  const consume = (deadline: (startedAt: number) => number, tombstones: ReadonlyMap<string, boolean>, requeued: string[], waiting = false): ConsumerTickIo["consume"] =>
     async (records) => {
       const left: (readonly string[])[] = [];
       const completed: SessionScope[] = [];
@@ -1735,10 +1750,24 @@ export function createServiceTick(deps: ServiceTickDeps): () => Promise<Consumer
           deadline,
           tombstones,
           defer: (messageIds) => { left.push(messageIds); },
-          live: (key) => { removed.delete(key); },
+          live: (key) => { removed.delete(key); longRemovals.delete(key); },
+          large: {
+            first: !waiting,
+            // No deleted manifest: a moved one, or one uploaded again since it was listed.
+            tries: (keys) => (!keys.length ? 0 : Math.min(...keys.map((key) => (removed.has(key) ? Infinity : longRemovals.get(key)?.tries ?? 0)))),
+            unfinished: (scope, keys, refused) => {
+              for (const key of keys) {
+                const held = longRemovals.get(key), tries = (held?.tries ?? 0) + 1;
+                longRemovals.set(key, { scope, tries: refused || tries >= MAX_LONG_REMOVAL_TRIES ? Infinity : tries, told: held?.told ?? false });
+              }
+            },
+          },
           completed: (scope, keys) => {
             completed.push(scope);
-            for (const key of keys) removed.add(key);
+            for (const key of keys) {
+              removed.add(key);
+              longRemovals.delete(key);
+            }
           },
           now: clock,
         },
@@ -1804,6 +1833,17 @@ export function createServiceTick(deps: ServiceTickDeps): () => Promise<Consumer
           );
           tombstones = collected.tombstones;
           for (const key of removed) if (!tombstones.has(key)) removed.delete(key);
+          let unfinished = 0;
+          for (const [key, held] of longRemovals) {
+            if (!tombstones.has(key)) longRemovals.delete(key);
+            else if (held.tries === Infinity) {
+              unfinished += 1;
+              if (!held.told) log.warn("pipeline consumer removal unfinished: a deleted machine's rows may still be indexed", {
+                stage: "search-index", org_id: held.scope.orgId, workspace_id: held.scope.workspaceId, harness: held.scope.harness, session_id: held.scope.sessionId });
+              held.told = true;
+            }
+          }
+          if (unfinished) log.info("pipeline consumer removals unfinished, taking turns in the queue", { count: unfinished });
           backlog = collected.stale > 0;
           if (collected.deferredSkipped) log.info("pipeline consumer tick defers backoff retries", { deferredSkipped: collected.deferredSkipped });
           return { stale: collected.stale, tombstoned: collected.tombstoned, overflow: collected.overflow };
@@ -1848,7 +1888,7 @@ export function createServiceTick(deps: ServiceTickDeps): () => Promise<Consumer
             return { enqueued: rows.length, complete: true };
           },
           checkFreshness: async () => ({ stale: 0, tombstoned: 0, overflow: false }),
-          consume: consume(() => deadline, new Map(), again),
+          consume: consume(() => deadline, new Map(), again, true),
           pending: [],
           requeued: again,
           now: clock,

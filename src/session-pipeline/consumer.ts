@@ -66,6 +66,7 @@ export interface RequeueOptions {
  * still written first. Past the deadline no further scope is started, and its messages go to `defer`: neither
  * failed nor requeued, only not run yet. Two exceptions: an urgent scope (see `searchQueue`) always runs, and at
  * least one other scope runs per batch, whatever the urgent ones cost. A running scope is never interrupted.
+ * An urgent scope too large to read whole is urgent only in part, see `large`.
  */
 export interface SearchBudget {
   /** The deadline (epoch ms) for a search stage that starts at `startedAt`. */
@@ -81,6 +82,20 @@ export interface SearchBudget {
   live?(manifestKey: string): void;
   /** A scope whose pass was complete, and its manifests that were deleted before it: their rows are gone. */
   completed?(scope: SessionScope, removed: readonly string[]): void;
+  /**
+   * How a session too large to read whole gets its removals. Its long pass often cannot finish them (a size refusal
+   * deletes nothing), so running it at once on every batch would cost minutes each time for no result. First, always
+   * and at once: a pass that stops before the long read, after erasing what needs no read. Then, with the batch's
+   * other scopes done, the long pass: in a batch of found work (`first`) one of them runs whatever the time, the one
+   * tried least; the others, and one whose `tries` are used up, only take a turn. Absent: every urgent scope runs whole.
+   */
+  large?: {
+    first: boolean;
+    /** Long passes the removal of these deleted manifests has had; Infinity once another one at once is no use. */
+    tries(removed: readonly string[]): number;
+    /** A pass that ended without completing the scope. `refused`: for its size, so the same source ends the same way. */
+    unfinished(scope: SessionScope, removed: readonly string[], refused: boolean): void;
+  };
   /** Default Date.now. */
   now?: () => number;
 }
@@ -440,21 +455,14 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }catch(error){log.warn("large scope job state unavailable",{stage:"large-read",...ids,...errorFields(error)})}
   }
   if (deps.search) {
-    const budget = deps.searchBudget;
+    const search = deps.search, budget = deps.searchBudget;
     const budgetNow = budget?.now ?? Date.now;
     const deadline = budget ? budget.deadline(budgetNow()) : 0;
     let ranOne = false;
     let deferred = 0;
-    for (const { scope, messageIds, manifestKey, covered, fresh, urgent, removed, debouncedAt } of budget ? searchQueue(scopes.values()) : scopes.values()) {
-      if (delegated.has(scopeId(scope)) || messageIds.every((id) => failed.has(id))) continue;
-      if (budget && !urgent) {
-        if (ranOne && budgetNow() >= deadline) {
-          budget.defer(messageIds);
-          deferred += 1;
-          continue;
-        }
-        ranOne = true;
-      }
+    type Entry = typeof scopes extends Map<string, infer E> ? E : never;
+    /** One scope's pass. `short`: it stops before a long read, and answers true when one is still owed. */
+    const pass = async ({ scope, messageIds, manifestKey, covered, fresh, urgent, removed, debouncedAt }: Entry, short = false): Promise<boolean> => {
       const started = Date.now();
       // SEARCH_INDEX_DEBOUNCE_SECONDS: only with a requeue binding, so a held scope always has a way back.
       const debounce: SearchIndexDebounce | undefined = deps.searchDebounceSeconds && deps.requeue && !urgent
@@ -473,15 +481,16 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         write_batches: phase.writeBatches,
       });
       try {
-        const result = await indexSearchScope(scope, { ...deps.search, metrics: phase, ...(debounce ? { debounce } : {}) });
+        const result = await indexSearchScope(scope, { ...search, metrics: phase, ...(debounce ? { debounce } : {}), ...(short ? { stopBeforeLongRead: true } : {}) });
         // Debounced, busy and handed-off results are not complete: nothing was applied.
         if (result.complete) budget?.completed?.(scope, removed);
+        if (short && result.deferred) return true;
         if (result.busy) {
           // The running pass may have read S3 before this event's write: run again later.
           if (!deps.requeue) throw new Error("scope busy and no requeue");
           await requeueAgain(deps.requeue);
           log.info("search index busy, requeued", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "scope_busy" });
-          continue;
+          return false;
         }
         if (result.debounced) {
           // SEARCH_INDEX_DEBOUNCE_SECONDS: a complete pass started less than the window ago. Come back once it is over;
@@ -493,7 +502,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
             reason: result.reasons.join(","), remaining_s: result.debounced.retryAfterSeconds, ...phaseFields(), duration_ms: Date.now() - started,
             ...lagFields(covered, messageIds, messages, now()),
           });
-          continue;
+          return false;
         }
         if (result.skipped) {
           // SEARCH_INDEX_SKIP_CURRENT_ENABLED: a complete pass already covers the live source set; done, not retried.
@@ -504,21 +513,22 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
             reason: result.reasons.join(","), ...phaseFields(), duration_ms: Date.now() - started,
             ...(result.reasons.includes(DEBOUNCE_COVERED) ? {} : lagFields(covered, messageIds, messages, now())),
           });
-          continue;
+          return false;
         }
         if (result.deferred && deps.largeHandoff) {
           // CONSUMER_SEARCH_LANES: the scope would stream or stage; the large-scope lane runs it, so this pass does not wait.
           deps.largeHandoff(manifestKey);
           log.info("search index handed to the large-scope lane", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "stream_deferred" });
-          continue;
+          return false;
         }
         if (result.deferred) {
           // This invocation already streamed a scope (streamSlot): stream this one in a later invocation.
           if (!deps.requeue) throw new Error("stream deferred and no requeue");
           await requeueAgain(deps.requeue);
           log.info("search index stream deferred, requeued", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "stream_deferred" });
-          continue;
+          return false;
         }
+        if (urgent && !result.complete) budget?.large?.unfinished(scope, removed, result.partial === true && result.reasons.includes("scope_too_large"));
         if (result.reasons.includes(LEGACY_PROVENANCE_INVALID))
           log.warn("canonical legacy evidence dropped", {
             stage: "search-index",
@@ -560,6 +570,35 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
           duration_ms: Date.now() - started,
         });
         for (const id of messageIds) failed.add(id);
+      }
+      return false;
+    };
+    // With the large-scope lane a long pass never runs here.
+    const large = deps.largeHandoff ? undefined : budget?.large;
+    const long: Entry[] = [];
+    for (const entry of budget ? searchQueue(scopes.values()) : scopes.values()) {
+      if (delegated.has(scopeId(entry.scope)) || entry.messageIds.every((id) => failed.has(id))) continue;
+      if (budget && !entry.urgent) {
+        if (ranOne && budgetNow() >= deadline) {
+          budget.defer(entry.messageIds);
+          deferred += 1;
+          continue;
+        }
+        ranOne = true;
+      }
+      if (await pass(entry, entry.urgent && large !== undefined)) long.push(entry);
+    }
+    if (budget && large) {
+      const queue = long.map((entry) => ({ entry, tries: large.tries(entry.removed) })).sort((a, b) => (a.tries === b.tries ? 0 : a.tries - b.tries));
+      for (const [i, { entry, tries }] of queue.entries()) {
+        const late = budgetNow() >= deadline;
+        if (large.first ? tries === Infinity || (i > 0 && late) : ranOne && late) {
+          budget.defer(entry.messageIds);
+          deferred += 1;
+          continue;
+        }
+        ranOne = true;
+        await pass(entry);
       }
     }
     if (deferred) log.info("search budget spent, scopes left for a later tick", { stage: "search-index", count: deferred });

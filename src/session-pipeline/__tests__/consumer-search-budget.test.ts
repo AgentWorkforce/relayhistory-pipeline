@@ -132,6 +132,40 @@ describe("processBatch search budget", () => {
     expect(live).toEqual(["s@live"]);
   });
 
+  test("a session too large to read whole: the short pass at once, the long one last, the least tried first", async () => {
+    let clock = T0;
+    const order: string[] = [], left: string[][] = [], ended: unknown[] = [];
+    const tries: Record<string, number> = { "x@gone": 1, "y@gone": 0, "spent@gone": Infinity };
+    passes((key) => (key.endsWith("gone") ? "deleted" : "indexed"), () => {});
+    spies.push(spyOn(searchIndexModule, "indexSearchScope").mockImplementation((async (scope: { sessionId: string }, d: { stopBeforeLongRead?: boolean }) => {
+      const big = ["x", "y", "spent"].includes(scope.sessionId);
+      order.push(`${d.stopBeforeLongRead ? "short" : "pass"}:${scope.sessionId}`);
+      if (big && d.stopBeforeLongRead) return { complete: false, deferred: true, reasons: [] };
+      clock += 10 * MINUTE;
+      return big ? { complete: false, partial: true, reasons: ["scope_too_large"] } : { complete: true, reasons: [] };
+    }) as never));
+    const run = (first: boolean, budget: number, keys = ["a", "spent@gone", "x@gone", "y@gone", "small@gone"]) => processBatch(records(...keys), deps({
+      deadline: (at) => at + budget, tombstones: new Map(), defer: (ids) => { left.push([...ids]); }, now: () => clock,
+      large: { first, tries: (k) => Math.min(...k.map((key) => tries[key] ?? 0)), unfinished: (scope, k, refused) => { ended.push([scope.sessionId, k, refused]); } },
+    }));
+    expect((await run(true, 0)).batchItemFailures).toEqual([]);
+    expect(order).toEqual(["short:spent", "short:x", "short:y", "short:small", "pass:a", "pass:y"]);
+    expect(left).toEqual([["x@gone"], ["spent@gone"]]);
+    expect(ended).toEqual([["y", ["y@gone"], true]]);
+    // Time left: the next one too, but not one whose tries are used up.
+    order.length = left.length = 0;
+    await run(true, 35 * MINUTE);
+    expect(order.slice(4)).toEqual(["pass:a", "pass:y", "pass:x"]);
+    expect(left).toEqual([["spent@gone"]]);
+    // Their turn in the queue: like any other scope, one at least.
+    order.length = left.length = 0;
+    await run(false, 0, ["spent@gone", "x@gone"]);
+    expect(order).toEqual(["short:spent", "short:x", "pass:x"]);
+    expect(left).toEqual([["spent@gone"]]);
+    await run(false, 0, ["a", "x@gone"]);
+    expect(order.slice(3)).toEqual(["short:x", "pass:a"]);
+  });
+
   test("removals run first and never wait; one other scope still runs", async () => {
     const out = await run(["a", "b", "gone", "moved", "erased", "settled"], {
       budget: 0, status: { gone: "deleted", moved: "moved", erased: "unchanged", settled: "deleted" },
