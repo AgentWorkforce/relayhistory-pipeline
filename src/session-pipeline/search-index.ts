@@ -204,6 +204,11 @@ export interface SearchIndexDeps {
    * never leaves several more to finish inside the margin. Absent: no such limit.
    */
   streamSlot?: { used: boolean };
+  /**
+   * The self-host tick only (consumer.ts SearchBudget.large): a scope that would stream or stage is recorded as owing a
+   * pass and returned `deferred`, before the long read. Ids only deleted machines carry are already erased by then.
+   */
+  stopBeforeLongRead?: boolean;
   /** Tests only: how often the streaming reader keeps its transaction busy (default 20 s). */
   streamKeepaliveMs?: number;
   /**
@@ -853,6 +858,17 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       deps.stream && !deps.outputFacts && (!deps.outputFactsStore || stagedFacts) && siblingKeys.length &&
       s3.partial && s3.admitted && s3.reasons.length === 1 && s3.reasons[0] === "scope_too_large"
     ) {
+      if (deps.stopBeforeLongRead) {
+        // Owing until the long pass, as that pass would record first: a removal must not wait behind a complete state.
+        await invalidateDirectoryEvents(tx, scope);
+        await io.record(scope, s3.revision, 0, false, at, pointerSnapshot.canonicalId);
+        if (pgFacts) {
+          const fScope = factsScope(scope, pointerSnapshot.canonicalId);
+          const prior = await pgFacts.previousState(fScope);
+          await pgFacts.recordState(fScope, { complete: false, at, range: prior.range, sourceVersion: Number(pointerSnapshot.epoch) });
+        }
+        return { manifests: s3.manifests, rows: 0, inserted: 0, deleted: 0, complete: false, deferred: true, reasons: ["long_read_deferred"] };
+      }
       if (deps.streamSlot?.used)
         return { manifests: s3.manifests, rows: 0, inserted: 0, deleted: 0, complete: false, deferred: true, reasons: ["stream_deferred"] };
       if (deps.streamSlot) deps.streamSlot.used = true;
