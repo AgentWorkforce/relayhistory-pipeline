@@ -1374,4 +1374,92 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
       await rm(root, { recursive: true, force: true });
     }
   }, 300_000);
+
+  test("the service tick e2e: a deleted machine's text goes, whichever id form its session had there", async () => {
+    const root = await mkdtemp(join(tmpdir(), "96bulls-consumer-forms-"));
+    try {
+      const store = createFsStore({ root });
+      const { wdb, tenantRunner, binding, pointer, search } = await composedWriter(store);
+      const at = "2026-06-01T10:00:00.000Z";
+      const event = (id: string): RelayhistoryStreamRecord => ({
+        kind: "session_event", origin_id: `origin-${id}`, record_id: id, revision: "1", operation: "upsert", received_at: at,
+        payload: { ts_ms: Date.parse(at), text: `text ${id}`, role: "assistant" },
+      });
+      const put = (session: string, machineId: string, original = session) =>
+        putSession(store, { prefix: "96bulls/pgtest", workspaceId: "w", machineId, harness: "h", sessionId: session, startDate: "2026-06-01" }, [event(`${session}-${machineId}`)], at, 1, original);
+      const service = (deps: typeof search) => createServiceTick({
+        db: wdb, config: { backendId: BACKEND, keyPrefix: "96bulls", lookbackMinutes: 30, everyMinutes: 5, searchBackend: "postgres" },
+        store: store as FolderStore, pointer, search: deps, tenantRunner,
+        partials: (tenant, after) => binding.state.partials(tenant, { limit: 1000, ...(after === undefined ? {} : { after }) }),
+      });
+      const tick = service(search);
+      const settle = async () => { for (let i = 0; i < 3; i++) expect(await tick()).toMatchObject({ failed: 0 }); };
+      const indexed = async (session: string) => (await writerRun(ORG, "w", (tx) => tx.query<{ session_id: string; content: string }>(
+        "SELECT session_id, content FROM search_index.transcript_events WHERE translate(session_id, '/:', '__')=$1 ORDER BY 1, 2", [session]))).rows.map((r) => `${r.session_id}: ${r.content}`);
+
+      const leave = (id: string, machineId: string) => binding.index.upsert([{
+        orgId: ORG, workspaceId: "w", tsMs: Date.parse(at), sessionId: id, source: "h", machineId, kind: "session_event", eventId: "left",
+        type: "", userId: "u", actorName: "", actorRole: "assistant", subagentId: "", projectId: "", taskTitle: "", taskRef: "", taskRefId: "", tags: [], filesTouched: [],
+        toolName: "", toolStatus: "", deliveryRecordId: "left", content: "left behind", fingerprint: "left", version: 1,
+      }]);
+
+      // Either machine may sort first, either may be uploaded first, and the last one may go too.
+      let n = 0;
+      for (const [original, stored] of [["m1", "m2"], ["m2", "m1"]] as const) for (const originalFirst of [true, false]) {
+        const session = `form${n += 1}_x`, id = `form${n}/x`, keys = new Map<string, string>();
+        for (const machine of originalFirst ? [original, stored] : [stored, original]) {
+          keys.set(machine, await put(session, machine, machine === original ? id : session));
+          await settle();
+        }
+        await store.delete(keys.get(original)!);
+        await settle();
+        expect(await indexed(session)).toEqual([`${session}: text ${session}-${stored}`]);
+
+        // A row an earlier release left behind, in a session it recorded as complete: found and removed with no new upload.
+        await leave(id, original);
+        expect(await indexed(session)).toContain(`${id}: left behind`);
+        await settle();
+        expect(await indexed(session)).toEqual([`${session}: text ${session}-${stored}`]);
+
+        await store.delete(keys.get(stored)!);
+        await settle();
+        expect(await indexed(session)).toEqual([]);
+      }
+
+      // An id a live machine carries is never cleared, neither the one it shares with the deleted machine nor another.
+      const gone = await put("live_x", "m1", "live/x");
+      await put("live_x", "m2", "live/x");
+      await settle();
+      await store.delete(gone);
+      await settle();
+      expect(await indexed("live_x")).toEqual(["live/x: text live_x-m2"]);
+      const other = await put("two_x", "m1", "two/x");
+      await put("two_x", "m2", "two:x");
+      await settle();
+      await store.delete(other);
+      await settle();
+      expect(await indexed("two_x")).toEqual(["two:x: text two_x-m2"]);
+      // Even when the live machine's own session is too large to read now: its text stays and the deleted text goes.
+      await put("big_x", "m1");
+      await settle();
+      const small = await put("big_x", "m2", "big/x");
+      await settle();
+      await leave("big/x", "m2");
+      await store.delete(small);
+      const cramped = service({ ...search, limits: { ...search.limits, maxScopeEvents: 0 } });
+      for (let i = 0; i < 3; i++) await cramped();
+      expect(await indexed("big_x")).toEqual(["big_x: text big_x-m1"]);
+      // A live machine carries it, but a pass reads the session under the first machine's id.
+      await put("three_x", "m2", "three/x");
+      const third = await put("three_x", "m3", "three/x");
+      await settle();
+      await put("three_x", "m1");
+      await settle();
+      await store.delete(third);
+      await settle();
+      expect(await indexed("three_x")).toEqual(expect.arrayContaining(["three/x: text three_x-m2", "three_x: text three_x-m1"]));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 300_000);
 });

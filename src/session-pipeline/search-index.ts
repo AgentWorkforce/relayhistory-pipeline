@@ -586,6 +586,26 @@ async function livePointerSnapshot(tx: SqlExecutor, scope: SessionScope): Promis
   return { keys: rows.map((r) => r.manifest_key), epoch: rows[0]?.event_epoch ?? "0", canonicalId:canonicalId??scope.sessionId };
 }
 
+/**
+ * Ids of this session that only deleted machines still carry. A pass scans and erases by the stored id and the one
+ * canonical id it reads, so a deleted machine that had another canonical form (`s/x` beside a live `s_x`) would keep
+ * its rows for good. An id any live pointer carries is left out: its rows may be a live machine's. So is the stored
+ * id, which the pass covers itself, and any id that does not encode to this session.
+ */
+async function retiredCanonicalIds(tx: SqlExecutor, scope: SessionScope, canonicalId: string): Promise<string[]> {
+  const { rows } = await tx.query<{ id: string }>(
+    `SELECT DISTINCT p.canonical_session_id AS id FROM sessions.session_index p
+      WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NOT NULL
+        AND p.canonical_session_id IS NOT NULL AND p.canonical_session_id<>ALL(ARRAY[$4,$5]::text[])
+        AND NOT EXISTS (SELECT 1 FROM sessions.session_index l
+              WHERE l.org_id=p.org_id AND l.workspace_id=p.workspace_id AND l.harness=p.harness AND l.deleted_at IS NULL
+                AND coalesce(l.canonical_session_id,l.session_id)=p.canonical_session_id)
+      ORDER BY 1`,
+    [scope.orgId, scope.workspaceId, scope.harness, scope.sessionId, canonicalId],
+  );
+  return rows.map((row) => row.id).filter((id) => layoutComponent(id) === scope.sessionId);
+}
+
 const SEARCH_SCOPE_CHANGED = Symbol("search_scope_changed");
 
 /** The pass found no committed state for the scope (§4.2): it acknowledges and writes nothing. */
@@ -767,6 +787,16 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       await invalidateDirectoryEvents(tx,scope);
       await io.record(scope,0,0,false,at,pointerSnapshot.canonicalId);
       return {manifests:0,rows:0,inserted:0,deleted:0,complete:false,reasons:["canonical_scope_still_live"]};
+    }
+    // Adapter binding only. Before the source read, so a session too large or not readable now still loses the rows.
+    if (deps.adapter) {
+      for (const id of await retiredCanonicalIds(tx, scope, pointerSnapshot.canonicalId)) {
+        // Scoped to that id alone: the stored id may hold a live machine's rows.
+        const retired = { ...scope, sessionId: id };
+        if (deps.staged) await eraseStagedReconcileRuns(tx, scope, [id]);
+        await io.erase(retired, id);
+        if (pgFacts) await pgFacts.erase(factsScope(retired, id));
+      }
     }
     // Committed-state guard (docs/handoffs/incremental-search-indexing.md §4.2), the managed search-jobs path only
     // (deps.committedGuard, set by search-jobs.ts runSearchJob): absence is not authority. A scope with no

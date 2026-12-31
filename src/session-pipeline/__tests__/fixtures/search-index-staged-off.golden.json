@@ -34,6 +34,16 @@
    ]
   },
   {
+   "sql": "SELECT DISTINCT p.canonical_session_id AS id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NOT NULL AND p.canonical_session_id IS NOT NULL AND p.canonical_session_id<>ALL(ARRAY[$4,$5]::text[]) AND NOT EXISTS (SELECT 1 FROM sessions.session_index l WHERE l.org_id=p.org_id AND l.workspace_id=p.workspace_id AND l.harness=p.harness AND l.deleted_at IS NULL AND coalesce(l.canonical_session_id,l.session_id)=p.canonical_session_id) ORDER BY 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream_parity",
+    "stream:parity"
+   ]
+  },
+  {
    "sql": "UPDATE sessions.session_directory d SET event_projection_ready=false WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND (d.session_id=$4 OR d.session_id IN ( SELECT coalesce(p.canonical_session_id,p.session_id) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4))",
    "params": [
     "org_stream",
@@ -113,6 +123,16 @@
     "org_stream",
     "ws_stream",
     "claude",
+    "stream:parity"
+   ]
+  },
+  {
+   "sql": "SELECT DISTINCT p.canonical_session_id AS id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NOT NULL AND p.canonical_session_id IS NOT NULL AND p.canonical_session_id<>ALL(ARRAY[$4,$5]::text[]) AND NOT EXISTS (SELECT 1 FROM sessions.session_index l WHERE l.org_id=p.org_id AND l.workspace_id=p.workspace_id AND l.harness=p.harness AND l.deleted_at IS NULL AND coalesce(l.canonical_session_id,l.session_id)=p.canonical_session_id) ORDER BY 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream_parity",
     "stream:parity"
    ]
   },
@@ -198,6 +218,16 @@
     "org_stream",
     "ws_stream",
     "claude",
+    "stream:parity"
+   ]
+  },
+  {
+   "sql": "SELECT DISTINCT p.canonical_session_id AS id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NOT NULL AND p.canonical_session_id IS NOT NULL AND p.canonical_session_id<>ALL(ARRAY[$4,$5]::text[]) AND NOT EXISTS (SELECT 1 FROM sessions.session_index l WHERE l.org_id=p.org_id AND l.workspace_id=p.workspace_id AND l.harness=p.harness AND l.deleted_at IS NULL AND coalesce(l.canonical_session_id,l.session_id)=p.canonical_session_id) ORDER BY 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream_parity",
     "stream:parity"
    ]
   },
@@ -1236,6 +1266,16 @@
    ]
   },
   {
+   "sql": "SELECT DISTINCT p.canonical_session_id AS id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NOT NULL AND p.canonical_session_id IS NOT NULL AND p.canonical_session_id<>ALL(ARRAY[$4,$5]::text[]) AND NOT EXISTS (SELECT 1 FROM sessions.session_index l WHERE l.org_id=p.org_id AND l.workspace_id=p.workspace_id AND l.harness=p.harness AND l.deleted_at IS NULL AND coalesce(l.canonical_session_id,l.session_id)=p.canonical_session_id) ORDER BY 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream_parity",
+    "stream:parity"
+   ]
+  },
+  {
    "adapter": "scanFingerprints",
    "args": [
     {
@@ -2101,6 +2141,16 @@
    ]
   },
   {
+   "sql": "SELECT DISTINCT p.canonical_session_id AS id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NOT NULL AND p.canonical_session_id IS NOT NULL AND p.canonical_session_id<>ALL(ARRAY[$4,$5]::text[]) AND NOT EXISTS (SELECT 1 FROM sessions.session_index l WHERE l.org_id=p.org_id AND l.workspace_id=p.workspace_id AND l.harness=p.harness AND l.deleted_at IS NULL AND coalesce(l.canonical_session_id,l.session_id)=p.canonical_session_id) ORDER BY 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream_parity",
+    "stream:parity"
+   ]
+  },
+  {
    "sql": "SELECT 1 AS stream_keepalive",
    "params": []
   },
@@ -2184,6 +2234,16 @@
     "org_stream",
     "ws_stream",
     "claude",
+    "stream:parity"
+   ]
+  },
+  {
+   "sql": "SELECT DISTINCT p.canonical_session_id AS id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NOT NULL AND p.canonical_session_id IS NOT NULL AND p.canonical_session_id<>ALL(ARRAY[$4,$5]::text[]) AND NOT EXISTS (SELECT 1 FROM sessions.session_index l WHERE l.org_id=p.org_id AND l.workspace_id=p.workspace_id AND l.harness=p.harness AND l.deleted_at IS NULL AND coalesce(l.canonical_session_id,l.session_id)=p.canonical_session_id) ORDER BY 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream_parity",
     "stream:parity"
    ]
   },
@@ -2273,6 +2333,16 @@
     "org_stream",
     "ws_stream",
     "claude",
+    "stream:parity"
+   ]
+  },
+  {
+   "sql": "SELECT DISTINCT p.canonical_session_id AS id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NOT NULL AND p.canonical_session_id IS NOT NULL AND p.canonical_session_id<>ALL(ARRAY[$4,$5]::text[]) AND NOT EXISTS (SELECT 1 FROM sessions.session_index l WHERE l.org_id=p.org_id AND l.workspace_id=p.workspace_id AND l.harness=p.harness AND l.deleted_at IS NULL AND coalesce(l.canonical_session_id,l.session_id)=p.canonical_session_id) ORDER BY 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream_parity",
     "stream:parity"
    ]
   },
@@ -2903,6 +2973,16 @@
    ]
   },
   {
+   "sql": "SELECT DISTINCT p.canonical_session_id AS id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NOT NULL AND p.canonical_session_id IS NOT NULL AND p.canonical_session_id<>ALL(ARRAY[$4,$5]::text[]) AND NOT EXISTS (SELECT 1 FROM sessions.session_index l WHERE l.org_id=p.org_id AND l.workspace_id=p.workspace_id AND l.harness=p.harness AND l.deleted_at IS NULL AND coalesce(l.canonical_session_id,l.session_id)=p.canonical_session_id) ORDER BY 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream_parity",
+    "stream:parity"
+   ]
+  },
+  {
    "sql": "SELECT 1 AS stream_keepalive",
    "params": []
   },
@@ -3359,6 +3439,16 @@
    ]
   },
   {
+   "sql": "SELECT DISTINCT p.canonical_session_id AS id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NOT NULL AND p.canonical_session_id IS NOT NULL AND p.canonical_session_id<>ALL(ARRAY[$4,$5]::text[]) AND NOT EXISTS (SELECT 1 FROM sessions.session_index l WHERE l.org_id=p.org_id AND l.workspace_id=p.workspace_id AND l.harness=p.harness AND l.deleted_at IS NULL AND coalesce(l.canonical_session_id,l.session_id)=p.canonical_session_id) ORDER BY 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream_parity",
+    "stream:parity"
+   ]
+  },
+  {
    "sql": "UPDATE sessions.session_directory d SET event_projection_ready=false WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND (d.session_id=$4 OR d.session_id IN ( SELECT coalesce(p.canonical_session_id,p.session_id) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4))",
    "params": [
     "org_stream",
@@ -3458,6 +3548,16 @@
    ]
   },
   {
+   "sql": "SELECT DISTINCT p.canonical_session_id AS id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NOT NULL AND p.canonical_session_id IS NOT NULL AND p.canonical_session_id<>ALL(ARRAY[$4,$5]::text[]) AND NOT EXISTS (SELECT 1 FROM sessions.session_index l WHERE l.org_id=p.org_id AND l.workspace_id=p.workspace_id AND l.harness=p.harness AND l.deleted_at IS NULL AND coalesce(l.canonical_session_id,l.session_id)=p.canonical_session_id) ORDER BY 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream_parity",
+    "stream:parity"
+   ]
+  },
+  {
    "sql": "UPDATE sessions.session_directory d SET event_projection_ready=false WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND (d.session_id=$4 OR d.session_id IN ( SELECT coalesce(p.canonical_session_id,p.session_id) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4))",
    "params": [
     "org_stream",
@@ -3553,6 +3653,16 @@
     "org_stream",
     "ws_stream",
     "claude",
+    "stream:parity"
+   ]
+  },
+  {
+   "sql": "SELECT DISTINCT p.canonical_session_id AS id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NOT NULL AND p.canonical_session_id IS NOT NULL AND p.canonical_session_id<>ALL(ARRAY[$4,$5]::text[]) AND NOT EXISTS (SELECT 1 FROM sessions.session_index l WHERE l.org_id=p.org_id AND l.workspace_id=p.workspace_id AND l.harness=p.harness AND l.deleted_at IS NULL AND coalesce(l.canonical_session_id,l.session_id)=p.canonical_session_id) ORDER BY 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream_parity",
     "stream:parity"
    ]
   },
