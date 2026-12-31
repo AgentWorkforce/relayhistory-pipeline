@@ -145,6 +145,23 @@ describe("processBatch search budget", () => {
 describe("deferred rows", () => {
   const at = new Date(T0);
 
+  test("a key given twice is one row: its first place, the last revision carried, whatever the order", async () => {
+    const db = await serviceDb();
+    await storeDeferred(db, B, [
+      [{ key: "a", etag: "a1" }, { key: "a", etag: "a2", version: "v2" }, { key: "a" }],
+      [{ key: "b" }, { key: "c", etag: "c1" }],
+      [{ key: "b", etag: "b1" }, { key: "a" }, { key: "c" }],
+    ], at);
+    expect((await rowsOf(db)).map((r) => [r.k, r.e, r.a])).toEqual([["a", "a2", 0], ["b", "b1", 0], ["c", "c1", 0]]);
+    expect((await loadPendingMap(db, B, ["a"])).get("a")).toMatchObject({ version: "v2" });
+    const places = (await rowsOf(db)).map((r) => r.at);
+    expect(places[1]).toBe(places[2]!);
+    expect(places[0]! < places[1]!).toBe(true);
+    // Again, over the stored rows: a new revision among the duplicates still starts a new cycle, once.
+    await storeDeferred(db, B, [[{ key: "a" }, { key: "a", etag: "a3" }, { key: "a" }]], at);
+    expect((await rowsOf(db))[0]).toMatchObject({ k: "a", e: "a3", at: places[0]! });
+  });
+
   test("waiting scores nothing: a failing key keeps its count and place, a dead one stays dead, a new revision starts over", async () => {
     const db = await serviceDb();
     const old = new Date(T0 - MINUTE);

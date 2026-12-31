@@ -560,11 +560,20 @@ export async function loadPendingWaiting(db: SqlExecutor, backendId: string): Pr
  * - a row with the same revision, or a body without one: the row is not touched, so a failing key keeps its count,
  *   a dead one stays dead, and every row keeps its revision and its place in the queue;
  * - a row with another revision: a new cycle on the new revision, as in scoreFailedAttempt, in the old place.
+ *
+ * A key given twice is one row (one INSERT cannot upsert a row twice): its first place in the queue, and the last
+ * revision a body carried, as runConsumerTick collapses bodies.
  */
 export async function storeDeferred(
   db: SqlExecutor, backendId: string, scopes: ConsumerTickSummary["deferredScopes"], now: Date,
 ): Promise<void> {
-  const rows = scopes.flatMap((metas, turn) => metas.map((meta) => ({ ...meta, turn })));
+  const byKey = new Map<string, { key: string; etag?: string; version?: string; turn: number }>();
+  scopes.forEach((metas, turn) => metas.forEach((meta) => {
+    const held = byKey.get(meta.key);
+    if (!held) byKey.set(meta.key, { ...meta, turn });
+    else if (meta.etag !== undefined || meta.version !== undefined) byKey.set(meta.key, { ...meta, turn: held.turn });
+  }));
+  const rows = [...byKey.values()];
   if (!rows.length) return;
   await db.query(
     `INSERT INTO sessions.search_consumer_pending AS p(backend_id,manifest_key,manifest_etag,manifest_version,attempts,next_at,last_error_code,dead,updated_at)
@@ -1130,7 +1139,9 @@ export async function collectFreshnessSend(
   const tombstones = await reconcileTombstonedScopes(db, runInTenant, backendId, keyPrefix, limit, gatedTomb.send, indexInPostgres);
   const freshness = await reconcileStaleProjections(db, partials, keyPrefix, gatedStale.send, waiting);
   const staleAlive = await dedupe(staleKept);
-  if (options.queue) await options.queue(byScope(staleAlive.flatMap((body) => reconcileMeta(body)?.key ?? [])));
+  // A manifest is listed once per stale session it belongs to: one stored under `s_x` whose canonical id is `s/x`
+  // belongs to both, and both are stale when another machine's manifest has no canonical id.
+  if (options.queue) await options.queue(byScope([...new Set(staleAlive.flatMap((body) => reconcileMeta(body)?.key ?? []))]));
   else for (const body of staleAlive) await send(body);
   const listed = await dedupe(tombKept);
   const { owed, settled } = await tombstonesOwed(db, listed.flatMap((body) => reconcileMeta(body)?.key ?? []), freshness, options.removed);
