@@ -88,6 +88,7 @@ jobs:
     runs-on: >-
       ${{ github.repository == 'AgentWorkforce/relayhistory-pipeline' &&
           github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          needs.approve.outputs.on_main == 'true' &&
           matrix.shard == 1 && vars.CI_PIPELINE_TEST_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
@@ -141,6 +142,7 @@ jobs:
     runs-on: >-
       ${{ github.repository == 'AgentWorkforce/relayhistory-pipeline' &&
           github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          needs.approve.outputs.on_main == 'true' &&
           vars.CI_PIPELINE_TEST_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:

@@ -105,7 +105,9 @@ describe("disposable Linux runner eligibility", () => {
         expect(runner).toContain("github.repository == 'AgentWorkforce/relayhistory-pipeline' &&");
         expect(runner).toContain("github.event_name == 'workflow_dispatch'");
         expect(runner).toContain("github.ref == 'refs/heads/main'");
-        if (file !== "fast-path") {
+        if (file === "fast-path") {
+          expect(runner).toContain("needs.approve.outputs.on_main == 'true' &&");
+        } else {
           expect(runner).toContain("github.event_name == 'push' && github.ref == 'refs/heads/main'");
           expect(runner).toContain("startsWith(github.ref, 'refs/heads/ci/')");
         }
