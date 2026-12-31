@@ -71,9 +71,10 @@ export interface RecentSessions {
 
 /**
  * Manifests in the recent day folders, written since `since`, that no live pointer names. The bound on the write time
- * is the sweep's: an older manifest whose pointer is tombstoned was erased, and must not be offered again. Folder listings only, so its cost follows the number
- * of machine and harness folders and recent sessions, not the number of objects. `turn` rotates which machines go
- * first, so a pass that keeps hitting its bound does not keep missing the same ones.
+ * is the sweep's: an older manifest whose pointer is tombstoned was erased, and must not be offered again. Folder
+ * listings only, so its cost follows the number of machine and harness folders and recent sessions, not the number of
+ * objects. `turn` rotates which machines go first, so a pass that keeps hitting its bound does not keep missing the
+ * same ones. A folder the store fails on is counted and left out, so one bad folder does not hide the others.
  */
 export async function recentSessions(deps: {
   store: FolderStore; db: SqlExecutor; keyPrefix: string; since: Date; deadline: number; now: () => number; turn?: number; maxListings?: number;
@@ -82,6 +83,8 @@ export async function recentSessions(deps: {
   const max = deps.maxListings ?? MAX_FOLDER_LISTINGS;
   let listings = 0;
   let bounded = false;
+  let errors = 0;
+  let failure: unknown;
   const stop = () => {
     if (listings >= max || now() >= deps.deadline) bounded = true;
     return bounded;
@@ -92,7 +95,12 @@ export async function recentSessions(deps: {
     do {
       if (stop()) break;
       listings += 1;
-      const page = await store.listFolder(objectKey(path), cursor);
+      const page = await store.listFolder(objectKey(path), cursor).catch((error) => {
+        errors += 1;
+        failure = error;
+        return undefined;
+      });
+      if (!page) break;
       out.folders.push(...page.folders);
       out.items.push(...page.items);
       cursor = page.nextCursor;
@@ -136,6 +144,7 @@ export async function recentSessions(deps: {
       if (manifest) manifests.push(manifest);
     }
   });
+  if (errors) log.warn("pipeline consumer recent-day pass: folders not read; the sweep covers them", { ...errorFields(failure), failed: errors, count: manifests.length });
   if (bounded) log.warn("pipeline consumer recent-day pass stopped at its bound; the sweep covers the rest", { listed: listings, count: manifests.length });
   return { manifests, listings, bounded };
 }

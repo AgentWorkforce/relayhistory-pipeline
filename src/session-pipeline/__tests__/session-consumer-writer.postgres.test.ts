@@ -1190,8 +1190,8 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
     return { wdb, tenantRunner, binding, pointer, search };
   }
 
-  /** One session's chunk and manifest; returns the manifest key. */
-  async function putSession(store: ObjectStore, location: SessionLocation, stream: RelayhistoryStreamRecord[], at: string, revision = 1): Promise<string> {
+  /** One session's chunk and manifest; returns the manifest key. `sessionId`: the original id in the manifest, when the key holds its stored form. */
+  async function putSession(store: ObjectStore, location: SessionLocation, stream: RelayhistoryStreamRecord[], at: string, revision = 1, sessionId = location.sessionId): Promise<string> {
     const source = new TextEncoder().encode(`${stream.map((r) => JSON.stringify(r)).join("\n")}\n`);
     const stored = new Uint8Array(zstdCompressSync(source));
     const sha = await sha256Hex(source);
@@ -1213,7 +1213,7 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
         epoch: 0, epochs: [{ epoch: 0, opened_at: at, reason: "initial", first_seq: chunk.seq, opened_by: "m" }],
         next_offset: source.byteLength, chunks: [chunk],
       },
-      extensions: { "96bulls": { user_id: "u" } },
+      extensions: { "96bulls": { user_id: "u", ...(sessionId === location.sessionId ? {} : { canonical_session_id: sessionId }) } },
     } as ManifestV1;
     const key = manifestKey(location);
     await store.put(objectKey(key), new TextEncoder().encode(JSON.stringify(manifest)), { contentType: "application/json" });
@@ -1337,6 +1337,39 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
       expect(await events("tick-old")).toBe(0);
       expect(await tick()).toMatchObject({ collected: 0, complete: true });
       expect((await admin.query("SELECT 1 FROM sessions.search_consumer_pending WHERE backend_id=$1", [BACKEND])).rows.length).toBe(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 300_000);
+
+  test("the service tick e2e: a session with its original id on one machine and the stored form on another, all stale", async () => {
+    const root = await mkdtemp(join(tmpdir(), "96bulls-consumer-mixed-"));
+    try {
+      const store = createFsStore({ root });
+      const { wdb, tenantRunner, binding, pointer, search } = await composedWriter(store);
+      const at = "2026-06-01T10:00:00.000Z";
+      const event = (id: string): RelayhistoryStreamRecord => ({
+        kind: "session_event", origin_id: `origin-${id}`, record_id: id, revision: "1", operation: "upsert", received_at: at,
+        payload: { ts_ms: Date.parse(at), text: `text ${id}`, role: "assistant" },
+      });
+      const loc = (sessionId: string, machineId: string): SessionLocation => ({ prefix: "96bulls/pgtest", workspaceId: "w", machineId, harness: "h", sessionId, startDate: "2026-06-01" });
+      await putSession(store, loc("mixed_x", "m1"), [event("a")], at, 1, "mixed/x");
+      await putSession(store, loc("mixed_x", "m2"), [event("b")], at);
+      const tick = createServiceTick({
+        db: wdb, config: { backendId: BACKEND, keyPrefix: "96bulls", lookbackMinutes: 30, everyMinutes: 5, searchBackend: "postgres" },
+        store: store as FolderStore, pointer, search, tenantRunner,
+        partials: (tenant, after) => binding.state.partials(tenant, { limit: 1000, ...(after === undefined ? {} : { after }) }),
+      });
+      await tick();
+      const forms = (await admin.query("SELECT coalesce(canonical_session_id,session_id) AS id FROM sessions.session_index WHERE session_id='mixed_x' AND deleted_at IS NULL ORDER BY 1")).rows.map((r) => r.id);
+      expect(forms).toEqual(["mixed/x", "mixed_x"]);
+      // As after a full re-index: every session owes a pass, this one under both ids.
+      await writerRun(ORG, "w", (tx) => tx.query("DELETE FROM search_index.projection_state WHERE backend_id=$1", [BACKEND]));
+      expect((await binding.state.partials({ orgId: ORG, workspaceId: "w" }, { limit: 100 })).sessions).toEqual(expect.arrayContaining(["mixed/x", "mixed_x"]));
+      await putSession(store, loc("beside", "m1"), [event("c")], at);
+      for (let i = 0; i < 3; i++) expect(await tick()).toMatchObject({ failed: 0 });
+      expect((await admin.query("SELECT 1 FROM sessions.session_index WHERE session_id='beside' AND deleted_at IS NULL")).rows.length).toBe(1);
+      expect((await admin.query("SELECT 1 FROM sessions.search_consumer_pending WHERE backend_id=$1 AND attempts>0", [BACKEND])).rows.length).toBe(0);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
