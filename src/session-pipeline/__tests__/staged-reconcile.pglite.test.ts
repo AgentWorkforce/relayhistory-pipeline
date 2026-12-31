@@ -668,6 +668,7 @@ describe("20261105062110 search reconcile staging", () => {
         async query<R>(text: string) {
           if (text.includes("pg_catalog.pg_attribute") && text.includes("recorded_catalog_title")) return { rows: [{ supported: false }] as R[] };
           if (text.includes("pg_try_advisory_xact_lock")) return { rows: [{ ok: true }] as R[] };
+          if (text.includes("p.canonical_session_id AS id")) return { rows: [] }; // no deleted machine with another id form
           if (text.includes("FROM sessions.session_index") && text.includes("deleted_at IS NULL"))
             return { rows: x.keys.map((manifest_key) => ({ manifest_key, canonical_id: x.canonicalId })) as R[] };
           if (text.includes("AS canonical_id FROM sessions.session_index")) return { rows: [{ canonical_id: x.canonicalId }] as R[] };
