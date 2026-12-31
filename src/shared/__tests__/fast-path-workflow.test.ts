@@ -84,3 +84,37 @@ describe("fast-path workflow", () => {
     }
   });
 });
+
+describe("disposable Linux runner eligibility", () => {
+  const common = ["unit-tests-shard", "unit-tests-aux"];
+  const allowed = {
+    ci: common,
+    "fast-path": common,
+    "pg-proof": ["consumer-credential-probe"],
+    "trusted-pipeline-flow": [],
+  };
+  for (const [file, ids] of Object.entries(allowed)) {
+    test(file, () => {
+      const source = readFileSync(new URL(`../../../.github/workflows/${file}.yml`, import.meta.url), "utf8");
+      const { jobs } = Bun.YAML.parse(source) as { jobs: Record<string, Job & { "runs-on"?: string }> };
+      const routed = Object.entries(jobs).filter(([, j]) => String(j["runs-on"]).includes("CI_PIPELINE_TEST_RUNNER"));
+      expect(routed.map(([id]) => id).sort()).toEqual([...ids].sort());
+      for (const [id, job] of routed) {
+        const runner = job["runs-on"]!;
+        if (id === "unit-tests-shard") expect(runner).toContain("matrix.shard == 1 && vars.CI_PIPELINE_TEST_RUNNER");
+        expect(runner).toContain("github.repository == 'AgentWorkforce/relayhistory-pipeline' &&");
+        expect(runner).toContain("github.event_name == 'workflow_dispatch'");
+        expect(runner).toContain("github.ref == 'refs/heads/main'");
+        if (file === "fast-path") {
+          expect(runner).toContain("needs.approve.outputs.on_main == 'true' &&");
+        } else {
+          expect(runner).toContain("github.event_name == 'push' && github.ref == 'refs/heads/main'");
+          expect(runner).toContain("startsWith(github.ref, 'refs/heads/ci/')");
+        }
+        expect(job.environment).toBeUndefined();
+        expect(job.permissions).toBeUndefined();
+        expect(JSON.stringify(job)).not.toContain("secrets.");
+      }
+    });
+  }
+});

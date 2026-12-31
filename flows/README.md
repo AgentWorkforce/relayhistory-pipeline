@@ -55,7 +55,7 @@ kept close to it so fixes can move both ways:
 
 ## Hosted full run
 
-The manual Trusted pipeline flow uses the repository's Blacksmith Linux runner
+The manual Trusted pipeline flow uses a GitHub-hosted Ubuntu 24.04 runner
 for the coordinator and Docker lanes, Blaxel for E2E, and the existing snapshot
 gate for CI and PG proof. Select main and supply the reviewed commit's full SHA.
 The workflow loads gate code from the main commit at dispatch and runs it with
@@ -67,3 +67,22 @@ credentialed CI. Candidate tests have Docker access on this disposable runner.
 Supply the snapshot push/dispatch token and Blaxel key as environment secrets
 `TRUSTED_FLOW_GITHUB_TOKEN` and `BL_API_KEY`, and set `BL_WORKSPACE` in the
 environment. Keep the token subject to the repository's main branch protection.
+
+### Test runner selection
+
+Leave `CI_PIPELINE_TEST_RUNNER` unset until a dedicated disposable Linux x64
+runner can run the Docker service and image tests inside an isolated guest.
+Use a repository-specific label. Never mount the host Docker socket. Verify
+that a second job starts with clean storage before enabling the label.
+
+One disposable slot handles shard 1, the auxiliary tests and the PostgreSQL
+credential probe. Other shards stay parallel on hosted runners. These jobs
+use this label on main pushes, dispatched `ci/*`
+snapshots and approved fast-path runs from main testing a commit on main.
+Review-branch fast-path checks stay hosted. Pull requests and schema
+release branches keep their existing hosted routing. Keep `CI_LINUX_RUNNER`
+hosted because deployments and publishing also use it. Unset the test label
+to restore hosted routing for new runs. Already queued jobs retain their labels.
+The three jobs serialize on one slot. Queue time counts against the 120-minute
+gate deadline. If the slot goes offline, cancel affected queued jobs manually
+before retrying with hosted routing.
