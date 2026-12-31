@@ -102,6 +102,10 @@ class ImageCopyTests(unittest.TestCase):
     PIN_SHA = "36d1e3d43c3be41a3074b5738122fc7cebcd72b9"
     INDEXER_REF = "refs/heads/release/schema-indexer-discovery-298c9bdb"
     INDEXER_SHA = "298c9bdbd52155ce769f6648ea478c679f7e144c"
+    BUDGET_REF = "refs/heads/release/schema-indexer-budget-50b6af9a"
+    BUDGET_SHA = "50b6af9a55ddccf2652cc3035c513afb8c71bccc"
+    SUMMARY_REF = "refs/heads/release/schema-summary-liveness-90072bb3"
+    SUMMARY_SHA = "90072bb3f33e139424c216929149c5a472756992"
 
     def branch_env(self):
         return {**self.env, "SOURCE_SHA": self.PIN_SHA, "SOURCE_REF": self.PIN_REF}
@@ -190,21 +194,27 @@ class ImageCopyTests(unittest.TestCase):
 
     def test_release_branch_pin_matches_the_release_checker(self):
         checker = (Path(__file__).parents[3] / "scripts/check-image-release.mjs").read_text()
-        pins = {self.PIN_REF: self.PIN_SHA, self.INDEXER_REF: self.INDEXER_SHA}
+        pins = {self.PIN_REF: self.PIN_SHA, self.INDEXER_REF: self.INDEXER_SHA, self.BUDGET_REF: self.BUDGET_SHA,
+                self.SUMMARY_REF: self.SUMMARY_SHA}
         self.assertEqual(module.RELEASE_BRANCH_SOURCES, pins)
         for ref, sha in pins.items():
             self.assertIn(f'ref: "{ref}",\n  sha: "{sha}",', checker)
 
-    def test_second_release_branch_writes_only_its_own_selfhost_tags(self):
-        calls, run = self.registry({})
-        module.copy_image({**self.env, "SOURCE_SHA": self.INDEXER_SHA, "SOURCE_REF": self.INDEXER_REF}, run, self.auth)
-        self.assertEqual({args[-1] for args, _ in calls}, {
-            f"docker://{repository}:selfhost-{self.INDEXER_SHA}" for repository in module.REPOSITORIES})
+    def test_staging_release_branches_write_only_their_own_selfhost_tags(self):
+        for ref, sha in ((self.INDEXER_REF, self.INDEXER_SHA), (self.BUDGET_REF, self.BUDGET_SHA),
+                         (self.SUMMARY_REF, self.SUMMARY_SHA)):
+            with self.subTest(ref=ref):
+                calls, run = self.registry({})
+                module.copy_image({**self.env, "SOURCE_SHA": sha, "SOURCE_REF": ref}, run, self.auth)
+                self.assertEqual({args[-1] for args, _ in calls}, {
+                    f"docker://{repository}:selfhost-{sha}" for repository in module.REPOSITORIES})
 
     def test_a_pinned_ref_with_another_pins_commit_never_calls_registry(self):
         def unexpected(*args, **kwargs):
             self.fail("Registry reached before validation")
-        for ref, sha in ((self.PIN_REF, self.INDEXER_SHA), (self.INDEXER_REF, self.PIN_SHA)):
+        for ref, sha in ((self.PIN_REF, self.INDEXER_SHA), (self.INDEXER_REF, self.PIN_SHA),
+                         (self.BUDGET_REF, self.INDEXER_SHA), (self.INDEXER_REF, self.BUDGET_SHA),
+                         (self.SUMMARY_REF, self.BUDGET_SHA), (self.BUDGET_REF, self.SUMMARY_SHA)):
             with self.assertRaises(RuntimeError):
                 module.copy_image({**self.env, "SOURCE_SHA": sha, "SOURCE_REF": ref}, unexpected, self.auth)
 

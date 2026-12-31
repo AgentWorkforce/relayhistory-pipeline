@@ -25,6 +25,8 @@ MAIN_REF = "refs/heads/main"
 RELEASE_BRANCH_SOURCES = {
     "refs/heads/release/schema-cut1-36d1e3d4": "36d1e3d43c3be41a3074b5738122fc7cebcd72b9",
     "refs/heads/release/schema-indexer-discovery-298c9bdb": "298c9bdbd52155ce769f6648ea478c679f7e144c",
+    "refs/heads/release/schema-indexer-budget-50b6af9a": "50b6af9a55ddccf2652cc3035c513afb8c71bccc",
+    "refs/heads/release/schema-summary-liveness-90072bb3": "90072bb3f33e139424c216929149c5a472756992",
 }
 
 

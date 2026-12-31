@@ -143,7 +143,7 @@ Repository visibility stays a separate owner decision; this path needs no change
 
 ## One-off release-branch source
 
-The publisher accepts exactly two sources that are not on main. They are pinned in
+The publisher accepts exactly four sources that are not on main. They are pinned in
 `RELEASE_BRANCH_SOURCES` (scripts/check-image-release.mjs) and mirrored in
 scripts/copy-reviewed-image.py:
 
@@ -163,6 +163,30 @@ reaches the end of the listing). It changes no migration.
 | ref    | `refs/heads/release/schema-indexer-discovery-298c9bdb` |
 | commit | `298c9bdbd52155ce769f6648ea478c679f7e144c` |
 | tree   | `873f629592d3fb1b07513cbee5a0be1a2af3d1cd` |
+| base   | `bda9ce714e9543930f3ca3942cf4a5da3fdf1b47` (on main) |
+
+The third replaces the second on the staging search indexer: `298c9bdb` plus
+the changes that limit search work per tick, look for new sessions under recent
+day folders in every tick, and erase the text of a deleted machine whose session
+also has another id form. It changes no migration, grant or environment variable.
+
+| field  | value |
+| ------ | ----- |
+| ref    | `refs/heads/release/schema-indexer-budget-50b6af9a` |
+| commit | `50b6af9a55ddccf2652cc3035c513afb8c71bccc` |
+| tree   | `6c94718c50fb1a5513b105e83059810a8ea68791` |
+| base   | `bda9ce714e9543930f3ca3942cf4a5da3fdf1b47` (on main) |
+
+The fourth is for the staging session summary worker, whose image was built from
+`bda9ce71`: that commit plus a backport of `8b34e8ca`, which bounds the read work of
+each delivery so a large session cannot stall the worker until its liveness probe
+restarts it. It changes no migration, grant or environment variable.
+
+| field  | value |
+| ------ | ----- |
+| ref    | `refs/heads/release/schema-summary-liveness-90072bb3` |
+| commit | `90072bb3f33e139424c216929149c5a472756992` |
+| tree   | `34a587cf684a9137d8061d89e36e1ff9757fb8d8` |
 | base   | `bda9ce714e9543930f3ca3942cf4a5da3fdf1b47` (on main) |
 
 Every other rule above is unchanged. The same `publish-image` workflow runs from
