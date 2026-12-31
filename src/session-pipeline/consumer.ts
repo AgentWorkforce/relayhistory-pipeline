@@ -28,6 +28,32 @@ export interface BatchResponse {
   batchItemFailures: { itemIdentifier: string }[];
 }
 
+/**
+ * A time limit on the search stage of one batch (the self-host consumer's tick only). Every pointer of the batch is
+ * still written first. Past the deadline no further scope is started, and its messages go to `defer`: neither
+ * failed nor requeued, only not run yet. Two exceptions: an urgent scope (see `searchQueue`) always runs, and at
+ * least one other scope runs per batch, whatever the urgent ones cost. A running scope is never interrupted.
+ */
+export interface SearchBudget {
+  /** The deadline (epoch ms) for a search stage that starts at `startedAt`. */
+  deadline(startedAt: number): number;
+  /**
+   * The tombstoned manifests re-sent in this batch, and whether their rows may still be in the index. True never
+   * waits, like a manifest this batch finds deleted or moved; false waits its turn (consumer-service.ts tombstonesOwed).
+   */
+  tombstones: ReadonlyMap<string, boolean>;
+  /** One call per scope left for a later batch, with all of its messages, in queue order. */
+  defer(messageIds: readonly string[]): void;
+  /** Default Date.now. */
+  now?: () => number;
+}
+
+/** Scopes that remove rows first (deleted, moved or tombstoned manifests), then the rest in batch order. */
+function searchQueue<T extends { urgent: boolean }>(scopes: Iterable<T>): T[] {
+  const all = [...scopes];
+  return [...all.filter((s) => s.urgent), ...all.filter((s) => !s.urgent)];
+}
+
 export interface ConsumerDeps {
   pointer: PointerDeps;
   /** Absent while the search index is switched off: only pointers are written. */
@@ -50,6 +76,8 @@ export interface ConsumerDeps {
    * pointer stage, which ignores such keys anyway. Absent: exactly the previous behavior.
    */
   bufferedFeed?: BufferedFeedDeps;
+  /** Absent on the hosted Lambda: every scope of the batch gets its search pass, in batch order, exactly as before. */
+  searchBudget?: SearchBudget;
 }
 
 const scopeId = (s: SessionScope) => JSON.stringify([s.orgId, s.workspaceId, s.harness, s.sessionId]);
@@ -78,7 +106,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }
   }
 
-  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string }>();
+  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; urgent: boolean }>();
   for (const { event, messageIds } of byKey.values()) {
     const started = Date.now();
     if (deps.bufferedFeed && isBufferedStageKey(event.key)) {
@@ -130,8 +158,12 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       });
       const id = scopeId(outcome.scope);
       const held = scopes.get(id);
-      if (held) held.messageIds.push(...messageIds);
-      else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey });
+      // A removed or moved manifest never waits for the search budget.
+      const urgent = deps.searchBudget?.tombstones.get(event.key) ?? (outcome.status === "deleted" || outcome.status === "moved");
+      if (held) {
+        held.messageIds.push(...messageIds);
+        held.urgent ||= urgent;
+      } else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey, urgent });
     } catch (error) {
       log.error("pointer index failed", { stage: "session-indexed", ...errorFields(error), duration_ms: Date.now() - started });
       for (const id of messageIds) failed.add(id);
@@ -168,8 +200,21 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }catch(error){log.warn("large scope job state unavailable",{stage:"large-read",...ids,...errorFields(error)})}
   }
   if (deps.search) {
-    for (const { scope, messageIds, manifestKey } of scopes.values()) {
+    const budget = deps.searchBudget;
+    const budgetNow = budget?.now ?? Date.now;
+    const deadline = budget ? budget.deadline(budgetNow()) : 0;
+    let ranOne = false;
+    let deferred = 0;
+    for (const { scope, messageIds, manifestKey, urgent } of budget ? searchQueue(scopes.values()) : scopes.values()) {
       if (delegated.has(scopeId(scope)) || messageIds.every((id) => failed.has(id))) continue;
+      if (budget && !urgent) {
+        if (ranOne && budgetNow() >= deadline) {
+          budget.defer(messageIds);
+          deferred += 1;
+          continue;
+        }
+        ranOne = true;
+      }
       const started = Date.now();
       const phase = searchIndexPhaseMetrics();
       const phaseFields = () => ({
@@ -243,6 +288,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         for (const id of messageIds) failed.add(id);
       }
     }
+    if (deferred) log.info("search budget spent, scopes left for a later tick", { stage: "search-index", count: deferred });
   }
   if (deps.replay) {
     for (const { scope, messageIds } of scopes.values()) {

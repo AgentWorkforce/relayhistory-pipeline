@@ -41,9 +41,13 @@ import {
   assertRuntimeIdentity,
   assertSearchTenantGate,
   collectFreshnessSend,
+  deletePending,
+  loadPendingDue,
+  loadPendingWaiting,
   makeDedupe,
   reconcileTombstonedScopes,
   runConsumerTick,
+  storeDeferred,
   writerComposition,
   writerTenantRunner,
   MAX_PENDING_ROWS,
@@ -734,6 +738,25 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
         tx.query<{ n: number }>(`SELECT count(*)::int AS n FROM search_index.projection_state WHERE backend_id=$1 AND session_id='wdead'`, [BACKEND]),
       );
       expect(left.rows[0]).toMatchObject({ n: 0 });
+    } finally {
+      client.release();
+    }
+  }, 120_000);
+
+  test("scopes left by the search budget are stored, loaded and gated as the role", async () => {
+    const client = await wpool.connect();
+    try {
+      const db = asSql(client);
+      const at = new Date("2026-11-01T12:00:00Z");
+      const left = [[{ key: "96bulls/pgtest/b1", etag: "e1" }, { key: "96bulls/pgtest/b2" }], [{ key: "96bulls/pgtest/a", version: "v1" }]];
+      await storeDeferred(db, BACKEND, left, at);
+      await storeDeferred(db, BACKEND, [[{ key: "96bulls/pgtest/a", version: "v2" }], [{ key: "96bulls/pgtest/b1" }]], new Date(at.getTime() + 60_000));
+      const later = new Date(at.getTime() + 120_000);
+      expect((await loadPendingDue(db, BACKEND, 10, later)).map((r) => [r.manifestKey, r.manifestEtag, r.manifestVersion, r.attempts])).toEqual([
+        ["96bulls/pgtest/b1", "e1", null, 0], ["96bulls/pgtest/b2", null, null, 0], ["96bulls/pgtest/a", null, "v2", 0]]);
+      expect((await loadPendingDue(db, BACKEND, 10, later, 1)).map((r) => r.manifestKey)).toEqual(["96bulls/pgtest/b1", "96bulls/pgtest/b2"]);
+      expect((await loadPendingWaiting(db, BACKEND)).size).toBe(3);
+      await deletePending(db, BACKEND, left.flat().map((r) => r.key));
     } finally {
       client.release();
     }
