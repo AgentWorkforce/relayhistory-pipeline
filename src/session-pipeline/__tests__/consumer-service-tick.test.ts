@@ -19,6 +19,7 @@ import {
   createServiceTick, loadHighWaterMark, loadReconcileCursor, MAX_ATTEMPTS, storeDeferred, storeHighWaterMark, storePending,
   storeReconcileCursor, writerComposition,
 } from "../consumer-service.ts";
+import * as discoveryModule from "../discovery.ts";
 import { checkPointers, recentDays, recentSessions, sweepNamespace, sweepSessions, type FolderStore } from "../discovery.ts";
 import * as pointerModule from "../pointer.ts";
 import { postgresSearchState } from "../postgres-search-state.ts";
@@ -340,7 +341,7 @@ describe("the pointer check", () => {
     expect(steps.length).toBe(3);
     expect(Math.max(...steps)).toBeLessThanOrEqual(12);
     // Out of time: nothing is skipped, the round stays where it was.
-    expect(await checkPointers({ store: w.listed.store, db, keyPrefix: KP, now: () => w.clock.at, deadline: w.clock.at, after: keys[3]! })).toEqual({ changed: [], gone: [], checked: 0, after: keys[3]! });
+    expect(await checkPointers({ store: w.listed.store, db, keyPrefix: KP, now: () => w.clock.at, deadline: w.clock.at, after: keys[3]! })).toEqual({ changed: [], gone: [], checked: 0, errors: 0, after: keys[3]! });
   }, 30_000);
 
   test("a changed manifest is handed over in the listed form of its revision", async () => {
@@ -352,6 +353,64 @@ describe("the pointer check", () => {
     (w.listed.store as { head: unknown }).head = async (key: never) => ({ ...(await head(key))!, version: { eTag: '"other-form"', version: "only-a-head-has-this" } });
     const out = await checkPointers({ store: w.listed.store, db, keyPrefix: KP, now: () => w.clock.at, deadline: w.clock.at + DAY });
     expect(out.changed.map((m) => [m.key, m.etag, m.version])).toEqual([[manifest("a"), w.listed.etag(manifest("a")), undefined]]);
+  }, 30_000);
+});
+
+describe("a store that fails on some manifests", () => {
+  async function indexed(w: ReturnType<typeof world>, n: number) {
+    const keys = Array.from({ length: n }, (_, i) => manifest(`p${i}`, "2026/01/01"));
+    for (const k of keys) w.listed.put(k);
+    await w.tick();
+    expect(w.wasReadable(keys[n - 1]!)).toBeDefined();
+    return keys;
+  }
+
+  test("one that always fails is counted, never taken for deleted, and does not stop the others or the round", async () => {
+    const w = world();
+    const keys = await indexed(w, 6);
+    w.listed.fail = (op, path) => { if (op === "head" && path === keys[1]) throw new Error("denied"); };
+    w.listed.remove(keys[4]!);
+    const check = (after?: string) => checkPointers({ store: w.listed.store, db, keyPrefix: KP, now: () => w.clock.at, deadline: w.clock.at + DAY, hot: 0, round: 2, ...(after ? { after } : {}) });
+    const first = await check();
+    expect(first).toEqual({ changed: [], gone: [], checked: 1, errors: 1, after: keys[1]! });
+    expect(await check(keys[3]!)).toMatchObject({ gone: [keys[4]!], checked: 2, errors: 0 });
+    // In the service: the deleted one is removed on the next tick, the failing one stays readable.
+    await w.tick();
+    const live = (await db.query<{ k: string }>("SELECT manifest_key k FROM sessions.session_index WHERE deleted_at IS NULL ORDER BY 1")).rows.map((r) => r.k);
+    expect(live).toEqual(keys.filter((k) => k !== keys[4]));
+  }, 30_000);
+
+  test("a changed manifest whose folder cannot be listed is an error, not a change; when nothing answers the round stays put", async () => {
+    const w = world();
+    const keys = await indexed(w, 4);
+    const check = (after?: string) => checkPointers({ store: w.listed.store, db, keyPrefix: KP, now: () => w.clock.at, deadline: w.clock.at + DAY, hot: 0, round: 2, ...(after ? { after } : {}) });
+    w.listed.put(keys[0]!);
+    w.listed.fail = (op) => { if (op === "folder") throw new Error("denied"); };
+    expect(await check()).toEqual({ changed: [], gone: [], checked: 1, errors: 1, after: keys[1]! });
+    w.listed.fail = () => { throw new Error("down"); };
+    expect(await check(keys[1]!)).toEqual({ changed: [], gone: [], checked: 0, errors: 2, after: keys[1]! });
+    // At the end of the round too: it does not wrap over manifests nobody looked at.
+    expect(await check(keys[2]!)).toEqual({ changed: [], gone: [], checked: 0, errors: 1, after: keys[2]! });
+  }, 30_000);
+
+  test("the pointer check goes on when the recent-day pass fails, and the service keeps its place in the round", async () => {
+    const w = world();
+    const keys = await indexed(w, 3);
+    w.listed.remove(keys[2]!);
+    w.listed.fail = (op) => { if (op === "folder") throw new Error("denied"); };
+    // The sweep reads the organizations with the same call, so its failure is the tick's; what was found is found again.
+    await w.tick().catch(() => undefined);
+    w.listed.fail = undefined;
+    const afters: (string | undefined)[] = [], answers = ["k1", undefined, "k2", "k2"];
+    spies.push(spyOn(discoveryModule, "recentSessions").mockImplementation(async () => { throw new Error("listing refused"); }));
+    spies.push(spyOn(discoveryModule, "checkPointers").mockImplementation(async (deps) => {
+      const after = answers[afters.length];
+      afters.push(deps.after);
+      return { changed: [], gone: [keys[2]!], checked: 1, errors: 0, ...(after === undefined ? {} : { after }) };
+    }));
+    for (let i = 0; i < 4; i++) await w.tick();
+    expect(afters).toEqual([undefined, "k1", undefined, "k2"]);
+    expect((await db.query("SELECT 1 FROM sessions.session_index WHERE manifest_key=$1 AND deleted_at IS NULL", [keys[2]!])).rows).toEqual([]);
   }, 30_000);
 });
 
@@ -466,6 +525,70 @@ describe("the search budget in the service tick", () => {
     expect(rows.filter((r) => fresh.includes(r.k)).every((r) => r.e === w.listed.etag(r.k) && r.a === 0)).toBe(true);
     for (let i = 0; i < 10; i++) await w.tick();
     expect([...w.searches].sort()).toEqual([...backlogOf(6), ...fresh].map(sessionOf).sort());
+  }, 60_000);
+
+  test("found work that runs past the deadline on every tick leaves the backlog a fair share of each", async () => {
+    const LONG = 8 * MINUTE;
+    const w = world({ searchCost: (s) => (s === "active" ? LONG : 10 * SECOND) });
+    await reindexed(w, backlogOf(60));
+    let ran = 0, ticks = 0;
+    while (ran < 60) {
+      if (++ticks > 10) throw new Error("the backlog starves");
+      w.listed.put(manifest("active"));
+      const polled = w.clock.at;
+      await w.tick();
+      const now = w.searches.filter((s) => s.startsWith("b")).length;
+      // Half the cadence is 15 passes, less the pointer stage of each chunk.
+      if (now < 60) expect(now - ran).toBeGreaterThanOrEqual(13);
+      // And no more than that: the next poll, which finds new sessions, waits for it.
+      expect(w.clock.at - polled).toBeLessThan(LONG + EVERY / 2 + MINUTE);
+      ran = now;
+    }
+    expect(w.searches.filter((s) => s === "active").length).toBe(ticks);
+  }, 60_000);
+
+  test("a found pass that only just passes the deadline is matched, not doubled: the waiting rows get what it took", async () => {
+    const w = world({ searchCost: (s) => (s.startsWith("n") ? 70 * SECOND : 5 * SECOND) });
+    await reindexed(w, backlogOf(80));
+    const polled = w.clock.at;
+    for (const s of ["n0", "n1", "n2", "n3"]) w.listed.put(manifest(s));
+    await w.tick();
+    expect(w.searches.filter((s) => s.startsWith("n")).length).toBe(3);
+    // 210 s of found work, then 150 s at most.
+    expect(w.clock.at - polled).toBeLessThan(7 * MINUTE);
+  }, 60_000);
+
+  test("a quiet session with a removed machine gets the pass that removes it, then none, after a restart too; an unfinished removal comes back", async () => {
+    let complete = false;
+    const w = world({ searchCost: (s) => (s === "quiet" ? 140 * SECOND : SECOND), complete: (s) => s !== "quiet" || complete });
+    const m1 = manifest("quiet", "2026/11/10", "m1"), m2 = manifest("quiet", "2026/11/10", "m2");
+    complete = true;
+    w.listed.put(m1);
+    w.listed.put(m2);
+    await w.tick();
+    await runner("o", "w", (tx) => state.record(tx as never, { orgId: "o", workspaceId: "w", harness: "h", sessionId: "quiet" } as never, { revision: 1, rows: 4, complete: true, at: new Date(w.clock.at), canonicalSessionId: "quiet" }));
+    const passes = () => w.searches.filter((s) => s === "quiet").length;
+    complete = false;
+    w.listed.remove(m2);
+    const before = passes();
+    for (let i = 0; i < 3; i++) {
+      if (i === 1) w.restart();
+      await w.tick();
+      // Not removed yet: a pass on every tick, and the tick is not complete.
+      expect(passes()).toBeGreaterThanOrEqual(before + i + 1);
+    }
+    complete = true;
+    await w.tick();
+    const done = passes();
+    for (let i = 0; i < 4; i++) {
+      if (i === 2) w.restart();
+      expect(await w.tick()).toMatchObject({ complete: true, tombstoned: 0 });
+    }
+    expect(passes()).toBe(done);
+    // Its other machine changes: one pass, and quiet again.
+    w.listed.put(m1);
+    for (let i = 0; i < 3; i++) await w.tick();
+    expect(passes()).toBe(done + 1);
   }, 60_000);
 
   test("a session with several machines gets one pass, also when its rows were queued in different ticks", async () => {
