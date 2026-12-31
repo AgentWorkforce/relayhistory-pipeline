@@ -139,11 +139,15 @@ const branchApi = (refs: any = [exactRef(), { ref: `${pin.ref}-other`, object: {
  const get = async (path: string) => { paths.push(path); return path.includes("/matching-refs/") ? refs : { name: branch, protected: false }; };
  return { get, paths };
 };
-test("pins exactly two dedicated release branch sources: exact ref, commit, tree and main base", () => {
+test("pins exactly four dedicated release branch sources: exact ref, commit, tree and main base", () => {
  expect(RELEASE_BRANCH_SOURCES).toEqual([{ ref: "refs/heads/release/schema-cut1-36d1e3d4",
   sha: "36d1e3d43c3be41a3074b5738122fc7cebcd72b9", tree: "848a6b01edf117cbcb3972c648dfd100958c0fbb",
   base: "947387dfb5021ac8fb1f71fae1e9eae878097bcd", publish: true }, { ref: "refs/heads/release/schema-indexer-discovery-298c9bdb",
   sha: "298c9bdbd52155ce769f6648ea478c679f7e144c", tree: "873f629592d3fb1b07513cbee5a0be1a2af3d1cd",
+  base: "bda9ce714e9543930f3ca3942cf4a5da3fdf1b47", publish: true }, { ref: "refs/heads/release/schema-indexer-budget-50b6af9a",
+  sha: "50b6af9a55ddccf2652cc3035c513afb8c71bccc", tree: "6c94718c50fb1a5513b105e83059810a8ea68791",
+  base: "bda9ce714e9543930f3ca3942cf4a5da3fdf1b47", publish: true }, { ref: "refs/heads/release/schema-summary-liveness-ec4df72d",
+  sha: "ec4df72da0bdb869493fd23c143db6d578ca3cb5", tree: "0bbdc464dc3dc30d218cb4afcb7b5819dc4d901d",
   base: "bda9ce714e9543930f3ca3942cf4a5da3fdf1b47", publish: true }]);
  expect(Object.isFrozen(RELEASE_BRANCH_SOURCES) && RELEASE_BRANCH_SOURCES.every(Object.isFrozen)).toBe(true);
  // Under the existing ci.yml push trigger, but never a schema-release slot anchor name.
