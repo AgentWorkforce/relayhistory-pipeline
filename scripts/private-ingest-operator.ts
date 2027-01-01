@@ -1618,6 +1618,57 @@ export async function operatorMain(argv = process.argv.slice(2)) {
     summary: result.summary,
   };
 }
+/** The bounded, redacted text of an unexpected (non-refusal) failure, so a throw inside
+ * Stacks.plan/apply is diagnosable from the job log. The name and message of the error and of
+ * each cause (at most 5) and the first stack frames only: every known secret value, bearer or
+ * authorization value, UUID and 32+ hex run is replaced, and the whole line is capped at 4 KiB.
+ * Run 53015825175 (2026-12-31) threw inside Stacks.apply after the state write and before any
+ * upload, and printed only "state_or_plan_failed". */
+export const OPERATOR_FAILURE_MAX_BYTES = 4096;
+export function operatorFailureText(
+  error: unknown,
+  secrets: readonly (string | undefined)[],
+): string {
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current !== undefined && current !== null; depth++) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (current instanceof Error) {
+      const frames = (current.stack ?? "")
+        .split("\n")
+        .filter((line) => /^\s+at /u.test(line))
+        .slice(0, 6)
+        .map((line) => line.trim())
+        .join(" | ");
+      parts.push(`${current.name}: ${current.message}${frames ? ` [${frames}]` : ""}`);
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      let text: string;
+      try {
+        text = typeof current === "string" ? current : JSON.stringify(current);
+      } catch {
+        text = Object.prototype.toString.call(current);
+      }
+      parts.push(`non-error: ${text}`);
+      break;
+    }
+  }
+  let text = parts.join(" <- caused by: ");
+  for (const secret of secrets)
+    if (typeof secret === "string" && secret.length >= 8) text = text.split(secret).join("[redacted-secret]");
+  text = text
+    .replace(/(bearer\s+)[^\s"',;]+/giu, "$1[redacted]")
+    .replace(/(authorization["']?\s*[:=]\s*["']?)[^\s"',;]+/giu, "$1[redacted]")
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu, "[uuid]")
+    .replace(/\b[0-9a-f]{32,}\b/giu, "[hex]")
+    .replace(/[\u0000-\u001f\u007f]/gu, " ");
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.byteLength > OPERATOR_FAILURE_MAX_BYTES)
+    text = bytes.subarray(0, OPERATOR_FAILURE_MAX_BYTES).toString("utf8").replace(/\uFFFD$/u, "") + " [truncated]";
+  return text;
+}
 if (import.meta.main)
   operatorMain()
     .then((result) => console.log(JSON.stringify(result)))
@@ -1628,5 +1679,14 @@ if (import.meta.main)
             ? error.code
             : "state_or_plan_failed"),
       );
+      if (!(error instanceof OperatorRefusal))
+        console.error(
+          "private ingest operator failure: " +
+            operatorFailureText(error, [
+              process.env.CLOUDFLARE_API_TOKEN,
+              process.env.PRIVATE_INGEST_STATE_TOKEN,
+              process.env.CLOUDFLARE_ACCOUNT_ID,
+            ]),
+        );
       process.exitCode = 1;
     });
