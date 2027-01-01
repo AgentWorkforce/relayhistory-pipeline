@@ -82,8 +82,14 @@ describe("LiveTail", () => {
     const { tail, first } = await opened(f);
     expect(first.events).toHaveLength(1);
     expect(first.events[0]).not.toHaveProperty("nativeKind");
+    const before = tail.cursor();
     await f.put("legacy-block", "Synthetic legacy block", { revision: 2 },
       { kind: "future_native_kind", ts_ms: T0 });
+    const advance = await tail.poll(signal);
+    expect(advance).not.toBeNull();
+    expect(advance!.events).toEqual([]);
+    expect(advance!.removed).toEqual([]);
+    expect(tail.cursor()).not.toBe(before);
     expect(await tail.poll(signal)).toBeNull();
   });
 
