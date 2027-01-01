@@ -43,9 +43,15 @@ describe("operatorFailureText", () => {
   test("bounds the output and stops on cause cycles", () => {
     const a = new Error("x".repeat(20000));
     (a as { cause?: unknown }).cause = a;
-    const text = operatorFailureText(a, []);
+    const cyclic = operatorFailureText(a, []);
+    expect(cyclic.split("caused by:").length).toBe(1);
+    let chain: Error | undefined;
+    for (let i = 0; i < 8; i++) chain = new Error(`q${i}`.repeat(1000), { cause: chain });
+    const text = operatorFailureText(chain, []);
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(OPERATOR_FAILURE_MAX_BYTES + 32);
-    expect(text.endsWith("[truncated]")).toBe(true);
+    // At most five errors of the chain, each message capped on its own.
+    expect(text.split("caused by:").length).toBe(5);
+    expect(text.split("[message truncated]").length).toBe(6);
   });
 
   test("describes non-Error rejections without throwing", () => {
@@ -58,5 +64,32 @@ describe("operatorFailureText", () => {
 
   test("strips control characters so one failure is one log line", () => {
     expect(operatorFailureText(new Error("a\nb\u001b[31mc"), [])).not.toMatch(/[\n\u001b]/u);
+  });
+});
+
+describe("operatorFailureText keeps the root cause and closes redaction gaps", () => {
+  test("a very long first message cannot hide the root cause", () => {
+    const root = new Error("ROOT CAUSE");
+    const top = new Error("s".repeat(9000), { cause: root });
+    const text = operatorFailureText(top, []);
+    expect(text).toContain("ROOT CAUSE");
+    expect(text).toContain("[message truncated]");
+  });
+
+  test("redacts Basic credentials, URL userinfo and the URL-encoded form of a secret", () => {
+    const secret = "tok+en/with=chars123";
+    const err = new Error(
+      `Authorization: Basic dXNlcjpwYXNz postgres://user:hunter22@db.example:5432/x ${encodeURIComponent(secret)}`,
+    );
+    const text = operatorFailureText(err, [secret]);
+    expect(text).not.toContain("dXNlcjpwYXNz");
+    expect(text).not.toContain("hunter22");
+    expect(text).not.toContain(encodeURIComponent(secret));
+  });
+
+  test("shows AggregateError members", () => {
+    const text = operatorFailureText(new AggregateError([new Error("first inner"), "second inner"], "several"), []);
+    expect(text).toContain("aggregate member: Error: first inner");
+    expect(text).toContain("aggregate member: second inner");
   });
 });

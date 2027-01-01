@@ -1625,6 +1625,8 @@ export async function operatorMain(argv = process.argv.slice(2)) {
  * Run 53015825175 (2026-12-31) threw inside Stacks.apply after the state write and before any
  * upload, and printed only "state_or_plan_failed". */
 export const OPERATOR_FAILURE_MAX_BYTES = 4096;
+/** Each error's message is capped on its own, so one long message cannot push the root cause past the line cap. */
+export const OPERATOR_FAILURE_PART_CHARS = 600;
 export function operatorFailureText(
   error: unknown,
   secrets: readonly (string | undefined)[],
@@ -1642,7 +1644,18 @@ export function operatorFailureText(
         .slice(0, 6)
         .map((line) => line.trim())
         .join(" | ");
-      parts.push(`${current.name}: ${current.message}${frames ? ` [${frames}]` : ""}`);
+      const message = current.message.length > OPERATOR_FAILURE_PART_CHARS
+        ? current.message.slice(0, OPERATOR_FAILURE_PART_CHARS) + " [message truncated]"
+        : current.message;
+      parts.push(`${current.name}: ${message}${frames ? ` [${frames}]` : ""}`);
+      if (current instanceof AggregateError)
+        for (const inner of current.errors.slice(0, 3))
+          parts.push(
+            "aggregate member: " +
+              (inner instanceof Error
+                ? `${inner.name}: ${inner.message.slice(0, OPERATOR_FAILURE_PART_CHARS)}`
+                : String(inner).slice(0, OPERATOR_FAILURE_PART_CHARS)),
+          );
       current = (current as { cause?: unknown }).cause;
     } else {
       let text: string;
@@ -1651,15 +1664,19 @@ export function operatorFailureText(
       } catch {
         text = Object.prototype.toString.call(current);
       }
-      parts.push(`non-error: ${text}`);
+      parts.push(`non-error: ${text.slice(0, OPERATOR_FAILURE_PART_CHARS)}`);
       break;
     }
   }
   let text = parts.join(" <- caused by: ");
   for (const secret of secrets)
-    if (typeof secret === "string" && secret.length >= 8) text = text.split(secret).join("[redacted-secret]");
+    if (typeof secret === "string" && secret.length >= 8)
+      for (const form of new Set([secret, encodeURIComponent(secret)]))
+        text = text.split(form).join("[redacted-secret]");
   text = text
     .replace(/(bearer\s+)[^\s"',;]+/giu, "$1[redacted]")
+    .replace(/(basic\s+)[^\s"',;]+/giu, "$1[redacted]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s\/@:"']+:[^\s\/@"']+@/giu, "$1[redacted]@")
     .replace(/(authorization["']?\s*[:=]\s*["']?)[^\s"',;]+/giu, "$1[redacted]")
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu, "[uuid]")
     .replace(/\b[0-9a-f]{32,}\b/giu, "[hex]")
