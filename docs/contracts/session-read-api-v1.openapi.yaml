@@ -868,6 +868,10 @@ components:
         source: {type: string}
         kind: {type: string}
         type: {type: string}
+        nativeKind:
+          type: string
+          enum: [text, thinking, tool_use, tool_result]
+          description: "Optional recorded session_event block kind from a verified raw canonical or buffered object. Absent for legacy or unknown metadata and index-only reads; it does not change role, content, or privacy classification."
         ts: {type: string, format: date-time}
         actorName: {type: [string, "null"]}
         actorRole: {type: [string, "null"]}

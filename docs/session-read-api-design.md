@@ -20,6 +20,12 @@ Phase A gives agents (MCP) and Skip a Neon-free path first. It is the hottest co
 
 Anything Phase A cannot answer exactly gets **`501 unsupported_by_backend`** with a `reason`, and Cloud falls back to relayhistory. The service never sends a best-effort answer.
 
+### Recorded native block kinds
+
+Object-backed event reads may include optional `nativeKind` (`text`, `thinking`, `tool_use`, or `tool_result`) from the retained `session_event` payload. Canonical pages, owner-buffered pages, live events and the explicit canonical adapter preserve this metadata without changing `kind`, `type`, role, IDs, timestamps, content, pagination or privacy checks. Missing, malformed and unknown metadata is omitted; legacy and index-only rows keep their existing response. `nativeKind` is independent of the public-sharing `contentKind` privacy classification and is not included in public-share events.
+
+This is a read-time addition, not a schema migration or a reader-selection change. `source=claude` alone does not select canonical objects: the existing service, directory, age and canonical-read gates still apply. Historical rows can expose the field only when their verified raw object retains it; no deployed configuration or backfill completeness is implied. Live clients continue merging revisions by `(machineId, source, kind, eventId)`, including metadata-only revisions.
+
 ## 1. Hosting
 
 > **Superseded (2026-11-01): the API moves to a Cloudflare Worker,** `packages/session-read-worker`, so that no Lambda is on the request path. The account's Lambda concurrency limit is 10, and the Lambda runs without reserved concurrency. The Worker runs the same `src/session-read-api` code. Supabase is reached through Hyperdrive; the reasons are in `sessions-pipeline-cloud:hosted-ops/preserved/runbooks/sessions-prod-session-read-worker.md`. The Lambda below stays deployed only until the Worker is `on` for every route.
