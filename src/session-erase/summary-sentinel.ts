@@ -25,8 +25,13 @@ export function newSummarySentinelBody(): Uint8Array {
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
   return new TextEncoder().encode(`{"erased":1,"n":"${nonce}"}`);
 }
-/** Every sentinel body has this length (a constant prefix plus a fixed-width nonce). */
-export const SUMMARY_SENTINEL_SIZE = newSummarySentinelBody().byteLength;
+/**
+ * Every sentinel body has this length (a constant prefix plus a fixed-width nonce). Computed from a
+ * fixed-width placeholder, never from newSummarySentinelBody(): this module is in the session-ingest
+ * Worker bundle, and the Workers runtime refuses random values in global scope at script startup,
+ * so calling it here made Cloudflare reject the upload (private-ingest deploy 53015825175).
+ */
+export const SUMMARY_SENTINEL_SIZE = new TextEncoder().encode(`{"erased":1,"n":"${"0".repeat(32)}"}`).byteLength;
 export const SUMMARY_SENTINEL_CONTENT_TYPE = "application/json";
 
 /** True when stored object metadata marks the sentinel. */

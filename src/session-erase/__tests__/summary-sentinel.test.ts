@@ -623,3 +623,17 @@ describe("conditional put adapters", () => {
     await expect(put({ ifNoneMatch: true })).rejects.toMatchObject({ code: "store_not_versioned" });
   });
 });
+
+test("SUMMARY_SENTINEL_SIZE matches every fresh body and is computed without random values at import", async () => {
+  const { spyOn } = await import("bun:test");
+  const spy = spyOn(crypto, "getRandomValues");
+  try {
+    const mod = await import(`../summary-sentinel.ts?startup=${Date.now()}`);
+    // The Workers runtime refuses random values in global scope at script startup (Cloudflare
+    // rejected the session-ingest upload, private-ingest deploy 53015825175): importing must not call it.
+    expect(spy).toHaveBeenCalledTimes(0);
+    for (let i = 0; i < 8; i++) expect(mod.newSummarySentinelBody().byteLength).toBe(mod.SUMMARY_SENTINEL_SIZE);
+  } finally {
+    spy.mockRestore();
+  }
+});
