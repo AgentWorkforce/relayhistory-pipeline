@@ -26,7 +26,7 @@ const ID: CanonicalIdentity = { orgId: TENANT.orgId, workspaceId: TENANT.workspa
 const signal = new AbortController().signal;
 const T0 = 1_761_955_200_000;
 
-async function fixture() {
+async function fixture(now?: () => Date) {
   const fs = scratchStore();
   cleanup.push(fs.done);
   const reads = { gets: 0, heads: 0 };
@@ -45,7 +45,7 @@ async function fixture() {
   const put = async (id: string, text: string, over: Record<string, unknown> = {}, payload: Record<string, unknown> | null = {}, origin?: string) => {
     const p = await prepareDelivery(TENANT, await batch(
       [record({ record_id: id, payload: payload === null ? null : { role: "assistant", text, ts_ms: T0 + ++n * 1000, ...payload }, ...over } as never)], { batch_id: `b-${++n}`, ...(origin ? { origin_id: origin } : {}) } as never));
-    await writeBatchObjects({ store: fs.store, keyRoot: "96bulls", sleep: async () => {} },
+    await writeBatchObjects({ store: fs.store, keyRoot: "96bulls", sleep: async () => {}, ...(now ? { now } : {}) },
       { orgId: TENANT.orgId, workspaceId: TENANT.workspaceId, userId: TENANT.userId, originId: p.originId, batchDigest: p.batchDigest, records: p.records });
   };
   const state = { pointers: [] as CanonicalPointer[], fenced: false, erased: false };
@@ -76,7 +76,7 @@ async function opened(f: Awaited<ReturnType<typeof fixture>>, cursor?: string) {
 
 describe("LiveTail", () => {
   test("legacy absent and unknown native metadata do not produce a display revision", async () => {
-    const f = await fixture();
+    const f = await fixture(() => new Date(T0));
     await f.put("legacy-block", "Synthetic legacy block", { revision: 1 }, { ts_ms: T0 });
     await f.index();
     const { tail, first } = await opened(f);
@@ -88,7 +88,7 @@ describe("LiveTail", () => {
   });
 
   test("a native-kind-only revision emits even when all legacy display fields are unchanged", async () => {
-    const f = await fixture();
+    const f = await fixture(() => new Date(T0));
     await f.put("native-block", "Synthetic block", { revision: 1 }, { kind: "text", ts_ms: T0 });
     await f.index();
     const { tail, first } = await opened(f);
