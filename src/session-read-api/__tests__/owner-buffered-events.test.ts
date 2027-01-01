@@ -644,3 +644,17 @@ describe("readOwnerBufferedEvents: bounded-concurrency stage fetch", () => {
     }
   });
 });
+
+test("gated owner-buffered session events preserve native metadata and every legacy field", async () => {
+  const kinds = ["text", "thinking", "tool_use", "tool_result"] as const;
+  const batches: Batch[] = [{ records: kinds.map((kind, i) => ({
+    record_id: `native-${i}`, kind: "session_event",
+    payload: { kind, role: "assistant", text: `Synthetic native block ${i}`, ts_ms: TS + i },
+  })) }];
+  const legacy = sorted(await canonicalRows(store(), batches));
+  const buffered = sorted(await bufferedRows(store(), batches));
+  expect(buffered).toHaveLength(4);
+  expect(buffered.map(row => row.native_kind)).toEqual([...kinds]);
+  const withoutMetadata = buffered.map(({ native_kind, ...row }) => row);
+  expect(withoutMetadata).toEqual(legacy);
+});

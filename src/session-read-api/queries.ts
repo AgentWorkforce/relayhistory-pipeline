@@ -24,6 +24,7 @@
  */
 import { arrayLiteral, tuple, type QueryParams } from "../session-pipeline/vendor/search-index/clickhouse.ts";
 import type { EventPosition } from "./cursor.ts";
+import type { NativeKind } from "./native-kind.ts";
 import type { SearchCursor, SearchMode } from "@rhc/search-index/contracts.ts";
 
 export const EVENTS_TABLE = "transcript_events";
@@ -321,6 +322,8 @@ FROM (${windowed}) ORDER BY ${ord}`;
 }
 
 export interface EventRow {
+  /** Ephemeral metadata from a verified object row; never a SQL/index column. */
+  native_kind?: NativeKind;
   org_id: string;
   workspace_id: string;
   ts_ms: number | string;

@@ -75,6 +75,37 @@ async function opened(f: Awaited<ReturnType<typeof fixture>>, cursor?: string) {
 }
 
 describe("LiveTail", () => {
+  test("legacy absent and unknown native metadata do not produce a display revision", async () => {
+    const f = await fixture();
+    await f.put("legacy-block", "Synthetic legacy block", { revision: 1 }, { ts_ms: T0 });
+    await f.index();
+    const { tail, first } = await opened(f);
+    expect(first.events).toHaveLength(1);
+    expect(first.events[0]).not.toHaveProperty("nativeKind");
+    await f.put("legacy-block", "Synthetic legacy block", { revision: 2 },
+      { kind: "future_native_kind", ts_ms: T0 });
+    expect(await tail.poll(signal)).toBeNull();
+  });
+
+  test("a native-kind-only revision emits even when all legacy display fields are unchanged", async () => {
+    const f = await fixture();
+    await f.put("native-block", "Synthetic block", { revision: 1 }, { kind: "text", ts_ms: T0 });
+    await f.index();
+    const { tail, first } = await opened(f);
+    expect(first.events).toHaveLength(1);
+    expect(first.events[0]!.nativeKind).toBe("text");
+    await f.put("native-block", "Synthetic block", { revision: 2 }, { kind: "thinking", ts_ms: T0 });
+    const next = await tail.poll(signal);
+    expect(next).not.toBeNull();
+    expect(next!.events).toHaveLength(1);
+    expect(next!.events[0]!.nativeKind).toBe("thinking");
+    const { nativeKind: beforeKind, ...before } = first.events[0]!;
+    const { nativeKind: afterKind, ...after } = next!.events[0]!;
+    expect(after).toEqual(before);
+    expect(next!.removed).toEqual([]);
+    expect(await tail.poll(signal)).toBeNull();
+  });
+
   test("shows a stored chunk before any indexing has caught up, reading only that chunk", async () => {
     const f = await fixture();
     await f.put("r1", "one"); await f.index();

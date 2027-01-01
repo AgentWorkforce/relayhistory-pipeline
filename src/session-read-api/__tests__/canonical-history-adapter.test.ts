@@ -241,3 +241,22 @@ test("deadline abort is typed retryable and does not trigger another backend", a
     retryable: true,
   });
 });
+
+test("canonical adapter preserves only recorded native kinds without changing legacy fields", async () => {
+  for (const kind of ["text", "thinking", "tool_use", "tool_result"]) {
+    const raw = { ...row, kind: "session_event", record: { payload: { kind } } };
+    const fetcher = async () => response({ rows: [{ table: "convergence_events", row: raw }] });
+    const page = await readCanonicalHistoryPage(config, input, fetcher);
+    expect(page.events).toHaveLength(1);
+    expect(page.events[0]!.nativeKind).toBe(kind);
+    const { nativeKind, ...rest } = page.events[0]!;
+    const legacy = await readCanonicalHistoryPage(config, input, async () =>
+      response({ rows: [{ table: "convergence_events", row: { ...raw, record: {} } }] }));
+    expect(rest).toEqual(legacy.events[0]!);
+  }
+  for (const record of [null, [], {}, { payload: null }, { payload: { kind: "reasoning" } }]) {
+    const page = await readCanonicalHistoryPage(config, input, async () =>
+      response({ rows: [{ table: "convergence_events", row: { ...row, kind: "session_event", record } }] }));
+    expect(page.events[0]).not.toHaveProperty("nativeKind");
+  }
+});

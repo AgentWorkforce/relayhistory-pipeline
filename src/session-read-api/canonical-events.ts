@@ -6,6 +6,7 @@ import type { CanonicalRows } from "./session-timing-source.ts";
 import { projectedToNeonRow } from "./canonical-projection.ts";
 import { toIndexRow } from "../session-pipeline/vendor/search-index/rows.ts";
 import { eventRowFromIndex } from "./owner-buffered.ts";
+import { withNativeKind } from "./native-kind.ts";
 import { keyOf, readBufferedEventPage, type EventPage, type Liveness } from "./page.ts";
 import { decodeBackendCursor, decodeCursor, encodeCursor } from "./cursor.ts";
 import type { EventQuery } from "./queries.ts";
@@ -80,8 +81,8 @@ export async function canonicalEventPage(deps: CanonicalEventsDeps, liveness: Pi
           (row.org_id !== undefined && row.org_id !== identity.orgId) ||
           (row.workspace_id !== undefined && row.workspace_id !== identity.workspaceId))
         throw new CanonicalReadError("tenant_mismatch");
-      const converted = eventRowFromIndex(toIndexRow(projectedToNeonRow(row,
-        { ...identity, harness: identity.source }, "", deps.originLabels === true), 0));
+      const converted = withNativeKind(eventRowFromIndex(toIndexRow(projectedToNeonRow(row,
+        { ...identity, harness: identity.source }, "", deps.originLabels === true), 0)), row);
       if (!converted.event_id || !converted.machine_id || !Number.isSafeInteger(converted.ts_ms))
         throw new CanonicalReadError("event_invalid");
       return converted;

@@ -43,6 +43,7 @@ import { canonicalManifestIdentity } from "../shared/manifest-identity.ts";
 import { CANONICAL_MANIFEST_BYTES, CanonicalReadError, checkedCanonicalPointers, type CanonicalDeps, type CanonicalIdentity, type CanonicalPointer } from "./canonical.ts";
 import { manifestUserId, projectEventRows, streamManifestRecords } from "./canonical-projection.ts";
 import { eventRowFromIndex } from "./owner-buffered.ts";
+import { withNativeKind } from "./native-kind.ts";
 import { shapeRow, type ShapedEvent } from "./page.ts";
 
 /** `b96l1:` is taken: Cloud wraps events cursors in it. */
@@ -531,12 +532,13 @@ export class LiveTail {
         { sessionId: this.identity.sessionId, machineId: canonicalManifestIdentity(s.manifest).machineId, userId: manifestUserId(s.manifest) },
         0, (row) => owners.get(JSON.stringify([row.machine_id, row.delivery_record_id])), this.deps.originLabels === true);
       if ("error" in projected) throw new LiveResync(projected.error instanceof PipelineError ? projected.error.code : "projection_failed");
-      for (const { indexRow } of projected.events) {
+      for (const { row, indexRow } of projected.events) {
         if (indexRow.org_id !== this.identity.orgId || indexRow.workspace_id !== this.identity.workspaceId ||
             indexRow.session_id !== this.identity.sessionId || indexRow.source !== this.identity.source) throw new CanonicalReadError("tenant_mismatch");
         const key = { machineId: indexRow.machine_id, source: indexRow.source, kind: indexRow.kind, eventId: indexRow.event_id };
+        const event = shapeRow(withNativeKind(eventRowFromIndex(indexRow), row), this.maxContent);
         out.set(JSON.stringify([key.machineId, key.source, key.kind, key.eventId]),
-          { key, fingerprint: `${indexRow.ts} ${indexRow.fingerprint}`, event: shapeRow(eventRowFromIndex(indexRow), this.maxContent) });
+          { key, fingerprint: `${indexRow.ts} ${indexRow.fingerprint}${event.nativeKind === undefined ? "" : ` ${event.nativeKind}`}`, event });
       }
     }
     return out;

@@ -63,6 +63,7 @@
  * to decide that a canonical session wins over a buffered one of the same id.
  */
 import type { TenantRunner } from "./liveness.ts";
+import { withNativeKind } from "./native-kind.ts";
 import { TenantMismatchError } from "./page.ts";
 import { canonicalLiveTurns } from "./canonical-turns.ts";
 import { projectEventRows } from "./canonical-projection.ts";
@@ -1706,10 +1707,10 @@ function bufferedEventRows(scope: BufferedScope, source: string, sessionId: stri
   for (const group of groups) {
     const projected = projectEventRows(group.records, projectionScope, { sessionId, machineId: liveMachineId(ws, group.origin, scope.userId), userId: scope.userId }, version);
     if ("error" in projected) throw new BufferedProjectionFailed((projected.error as { code?: unknown })?.code === undefined ? "projection_failed" : String((projected.error as { code: unknown }).code));
-    for (const { indexRow } of projected.events) {
+    for (const { row, indexRow } of projected.events) {
       if (indexRow.org_id !== scope.orgId || indexRow.workspace_id !== ws || indexRow.user_id !== scope.userId ||
           indexRow.session_id !== sessionId || indexRow.source !== source || !machines.has(indexRow.machine_id)) throw new TenantMismatchError();
-      byKey.set(JSON.stringify([indexRow.machine_id, indexRow.source, indexRow.kind, indexRow.event_id]), scrubEventRow(eventRowFromIndex(indexRow)));
+      byKey.set(JSON.stringify([indexRow.machine_id, indexRow.source, indexRow.kind, indexRow.event_id]), scrubEventRow(withNativeKind(eventRowFromIndex(indexRow), row)));
     }
   }
   return [...byKey.values()];

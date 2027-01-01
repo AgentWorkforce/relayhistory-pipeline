@@ -2,6 +2,7 @@
  * Bounded History-side adapter for the dormant canonical replay endpoint.
  * It is an explicit provider call, never a fallback from/to the public CH route.
  */
+import { nativeKindOf } from "./native-kind.ts";
 import {
   CONTENT_TRUNCATION_NOTE,
   type ShapedEvent,
@@ -245,6 +246,7 @@ function shaped(
     content = `${content.slice(0, input.maxContent)}${CONTENT_TRUNCATION_NOTE}`;
     contentTruncated = true;
   }
+  const nativeKind = nativeKindOf(row);
   return {
     eventId: row.event_id as string,
     userId: nullableString(row.user_id),
@@ -252,6 +254,7 @@ function shaped(
     source: row.source as string,
     kind: row.kind as string,
     type: nullableString(row.type) ?? (row.kind as string),
+    ...(nativeKind === undefined ? {} : { nativeKind }),
     ts: date.toISOString(),
     actorName: nullableString(row.actor_name),
     actorRole: nullableString(row.actor_role),

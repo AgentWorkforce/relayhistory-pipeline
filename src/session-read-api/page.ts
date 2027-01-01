@@ -11,6 +11,7 @@
 import { ClickHouseError, type ClickHouseClient } from "../session-pipeline/vendor/search-index/clickhouse.ts";
 import { SearchIndexError, assertPosition, comparePositions, compareSearchCursors, validSearchScore, type SearchCursor, type SearchHit } from "@rhc/search-index/contracts.ts";
 import type { SearchServiceBinding } from "../session-pipeline/search-adapter.ts";
+import { knownNativeKind, type NativeKind } from "./native-kind.ts";
 import { encodeBufferedCursor, encodeCursor, encodeRelevanceCursor, type EventPosition } from "./cursor.ts";
 import type { BufferedSearchGate, DropReason } from "./buffered-search-gate.ts";
 import {
@@ -63,6 +64,8 @@ export interface Liveness {
 export const keyOf = (k: SessionKey) => `${k.source}\u0000${k.sessionId}`;
 
 export interface ShapedEvent {
+  /** Recorded native block kind, when retained by the canonical source. */
+  nativeKind?: NativeKind;
   eventId: string;
   userId: string | null;
   sessionId: string;
@@ -114,6 +117,7 @@ export function shapeRow(row: EventRow, maxContent?: number): ShapedEvent {
     content = `${content.slice(0, maxContent)}${CONTENT_TRUNCATION_NOTE}`;
     contentTruncated = true;
   }
+  const nativeKind = row.kind === "session_event" ? knownNativeKind(row.native_kind) : undefined;
   return {
     eventId: row.event_id,
     userId: nullable(row.user_id),
@@ -121,6 +125,7 @@ export function shapeRow(row: EventRow, maxContent?: number): ShapedEvent {
     source: row.source,
     kind: row.kind,
     type: row.type || row.kind,
+    ...(nativeKind === undefined ? {} : { nativeKind }),
     ts: new Date(Number(row.ts_ms)).toISOString(),
     actorName: nullable(row.actor_name),
     actorRole: nullable(row.actor_role),
