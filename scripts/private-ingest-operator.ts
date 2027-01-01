@@ -1622,8 +1622,8 @@ export async function operatorMain(argv = process.argv.slice(2)) {
  * Stacks.plan/apply is diagnosable from the job log. The name and message of the error and of
  * each cause (at most 5) and the first stack frames only: every known secret value, bearer or
  * authorization value, UUID and 32+ hex run is replaced, and the whole line is capped at 4 KiB.
- * Run 53015825175 (2026-12-31) threw inside Stacks.apply after the state write and before any
- * upload, and printed only "state_or_plan_failed". */
+ * Run 53015825175 (2026-12-31) threw inside Stacks.apply after the state write, when Cloudflare rejected the
+ * upload at script startup (summary-sentinel.ts), and printed only "state_or_plan_failed". */
 export const OPERATOR_FAILURE_MAX_BYTES = 4096;
 /** Each error's message is capped on its own, so one long message cannot push the root cause past the line cap. */
 export const OPERATOR_FAILURE_PART_CHARS = 600;
