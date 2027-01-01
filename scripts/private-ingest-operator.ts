@@ -1627,10 +1627,30 @@ export async function operatorMain(argv = process.argv.slice(2)) {
 export const OPERATOR_FAILURE_MAX_BYTES = 4096;
 /** Each error's message is capped on its own, so one long message cannot push the root cause past the line cap. */
 export const OPERATOR_FAILURE_PART_CHARS = 600;
+/** Redacts known secrets (and their URL-encoded form), credentials, UUIDs and 32+ hex runs. */
+function redactFailureText(text: string, secrets: readonly (string | undefined)[]): string {
+  for (const secret of secrets)
+    if (typeof secret === "string" && secret.length >= 8)
+      for (const form of new Set([secret, encodeURIComponent(secret)]))
+        text = text.split(form).join("[redacted-secret]");
+  return text
+    .replace(/(bearer\s+)[^\s"',;]+/giu, "$1[redacted]")
+    .replace(/(basic\s+)[^\s"',;]+/giu, "$1[redacted]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s\/@:"']+:[^\s\/@"']+@/giu, "$1[redacted]@")
+    .replace(/(authorization["']?\s*[:=]\s*["']?)[^\s"',;]+/giu, "$1[redacted]")
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu, "[uuid]")
+    .replace(/\b[0-9a-f]{32,}\b/giu, "[hex]")
+    .replace(/[\u0000-\u001f\u007f]/gu, " ");
+}
 export function operatorFailureText(
   error: unknown,
   secrets: readonly (string | undefined)[],
 ): string {
+  // Redact each full message BEFORE capping it, so a secret straddling the cap cannot leak a prefix.
+  const capped = (raw: string, marker: string) => {
+    const clean = redactFailureText(raw, secrets);
+    return clean.length > OPERATOR_FAILURE_PART_CHARS ? clean.slice(0, OPERATOR_FAILURE_PART_CHARS) + marker : clean;
+  };
   const parts: string[] = [];
   const seen = new Set<unknown>();
   let current: unknown = error;
@@ -1644,17 +1664,15 @@ export function operatorFailureText(
         .slice(0, 6)
         .map((line) => line.trim())
         .join(" | ");
-      const message = current.message.length > OPERATOR_FAILURE_PART_CHARS
-        ? current.message.slice(0, OPERATOR_FAILURE_PART_CHARS) + " [message truncated]"
-        : current.message;
+      const message = capped(current.message, " [message truncated]");
       parts.push(`${current.name}: ${message}${frames ? ` [${frames}]` : ""}`);
       if (current instanceof AggregateError)
         for (const inner of current.errors.slice(0, 3))
           parts.push(
             "aggregate member: " +
               (inner instanceof Error
-                ? `${inner.name}: ${inner.message.slice(0, OPERATOR_FAILURE_PART_CHARS)}`
-                : String(inner).slice(0, OPERATOR_FAILURE_PART_CHARS)),
+                ? `${inner.name}: ${capped(inner.message, " [truncated]")}`
+                : capped(String(inner), " [truncated]")),
           );
       current = (current as { cause?: unknown }).cause;
     } else {
@@ -1664,23 +1682,12 @@ export function operatorFailureText(
       } catch {
         text = Object.prototype.toString.call(current);
       }
-      parts.push(`non-error: ${text.slice(0, OPERATOR_FAILURE_PART_CHARS)}`);
+      parts.push(`non-error: ${capped(text, " [truncated]")}`);
       break;
     }
   }
-  let text = parts.join(" <- caused by: ");
-  for (const secret of secrets)
-    if (typeof secret === "string" && secret.length >= 8)
-      for (const form of new Set([secret, encodeURIComponent(secret)]))
-        text = text.split(form).join("[redacted-secret]");
-  text = text
-    .replace(/(bearer\s+)[^\s"',;]+/giu, "$1[redacted]")
-    .replace(/(basic\s+)[^\s"',;]+/giu, "$1[redacted]")
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s\/@:"']+:[^\s\/@"']+@/giu, "$1[redacted]@")
-    .replace(/(authorization["']?\s*[:=]\s*["']?)[^\s"',;]+/giu, "$1[redacted]")
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu, "[uuid]")
-    .replace(/\b[0-9a-f]{32,}\b/giu, "[hex]")
-    .replace(/[\u0000-\u001f\u007f]/gu, " ");
+  // Final pass over the joined line (stack frames are not capped per part).
+  let text = redactFailureText(parts.join(" <- caused by: "), secrets);
   const bytes = Buffer.from(text, "utf8");
   if (bytes.byteLength > OPERATOR_FAILURE_MAX_BYTES)
     text = bytes.subarray(0, OPERATOR_FAILURE_MAX_BYTES).toString("utf8").replace(/\uFFFD$/u, "") + " [truncated]";

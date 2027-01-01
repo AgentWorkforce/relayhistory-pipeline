@@ -93,3 +93,24 @@ describe("operatorFailureText keeps the root cause and closes redaction gaps", (
     expect(text).toContain("aggregate member: second inner");
   });
 });
+
+describe("operatorFailureText redacts before capping", () => {
+  const SECRET = "Zk9pQ2xVbW5YcUF3RXJUeVVpT3BBc0RmR2hKa0xtTm9QcVI"; // 47 chars, not hex
+  const HEX = "0123456789abcdef0123456789abcdef01234567";
+  const leaks = (text: string, value: string) => {
+    for (let len = 8; len <= value.length; len++)
+      for (let start = 0; start + len <= value.length; start++)
+        if (text.includes(value.slice(start, start + len))) return value.slice(start, start + len);
+    return null;
+  };
+  test("a secret or hex id straddling the per-message cap leaks no 8-character piece", () => {
+    for (const [value, secrets] of [[SECRET, [SECRET]], [HEX, []]] as const)
+      for (let offset = 600 - value.length - 2; offset <= 602; offset++) {
+        const msg = "m".repeat(Math.max(0, offset)) + " " + value + " tail";
+        const top = new Error(msg, { cause: new Error(msg) });
+        const agg = new AggregateError([new Error(msg), msg], msg);
+        for (const err of [top, agg, msg])
+          expect(leaks(operatorFailureText(err, secrets), value)).toBeNull();
+      }
+  });
+});
