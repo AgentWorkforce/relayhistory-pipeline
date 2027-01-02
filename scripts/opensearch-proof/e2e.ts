@@ -152,6 +152,8 @@ function fakeMetadata(live: () => string[]) {
         return { rows: [{ version: false, projected_at: false }] as R[] };
       if (text.includes("pg_try_advisory_xact_lock")) return { rows: [{ ok: true }] as R[] };
       if (text.includes("event_projection_sources")) return { rows: [{ written: true }] as R[] };
+      // search-index.ts retiredCanonicalIds: ids only deleted machines carry. This scope never had another id.
+      if (text.includes("p.canonical_session_id AS id") && text.includes("deleted_at IS NOT NULL")) return { rows: [] as R[] };
       if (text.includes("FROM sessions.session_index") && text.includes("deleted_at IS NULL"))
         return { rows: live().map((manifest_key) => ({ manifest_key, canonical_id: scope.sessionId })) as R[] };
       if (text.includes("AS canonical_id FROM sessions.session_index")) return { rows: [{ canonical_id: scope.sessionId }] as R[] };
